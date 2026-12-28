@@ -9,7 +9,7 @@
 #ifndef HV_TLB_BITS
 #define HV_TLB_BITS 14
 #endif
-#define CPU_BASE_PAGES ((1 << HV_TLB_BITS) * 4 * 32 / 4096)
+#define CPU_BASE_PAGES ((1 << HV_TLB_BITS) * 4 * 16 / 4096)
 
     .text
     .p2align 2

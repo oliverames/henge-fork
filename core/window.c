@@ -337,13 +337,15 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
     int done = 0;
     HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
     if (va && va < w->size && !m->watch_va && !m->watch_pa) {
-        int r0 = !hv_tlb_is_none(e->read_tag) && e->read_tag + HV_TLB_ADJ == va;
-        int w0 = !hv_tlb_is_none(e->write_tag) && e->write_tag + HV_TLB_ADJ == va;
+        uint64_t tag0 = e->tag;
+        int r0 = hv_tlb_is_r(tag0) && hv_tlb_tag_va(tag0) == va;
+        int w0 = hv_tlb_is_rw(tag0) && hv_tlb_tag_va(tag0) == va;
         if (!(write ? w0 : r0)) hv_tlb_refill(cpu, va, (uint32_t)(write ? 1 : 0));
     }
     lock(w);
-    int r_ok = !hv_tlb_is_none(e->read_tag) && e->read_tag + HV_TLB_ADJ == va;
-    int w_ok = !hv_tlb_is_none(e->write_tag) && e->write_tag + HV_TLB_ADJ == va;
+    uint64_t tag = e->tag;
+    int r_ok = hv_tlb_is_r(tag) && hv_tlb_tag_va(tag) == va;
+    int w_ok = hv_tlb_is_rw(tag) && hv_tlb_tag_va(tag) == va;
     if (va && va < w->size && !m->watch_va && !m->watch_pa && (write ? w_ok : r_ok)) {
         const uint8_t *host = (const uint8_t *)(uintptr_t)(va + (uint64_t)e->addend);
         HvRam *ram = ram_with(m, host);

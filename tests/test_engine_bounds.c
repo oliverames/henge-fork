@@ -87,7 +87,7 @@ static int empty_entries(void) {
     for (uint32_t slot = 0; slot < HV_TLB_SIZE; slot++)
         for (int t = 0; t < 4; t++) {
             HvTlbEntry *e = hv_tlb_ent(&c, slot, t);
-            uint64_t tags[2] = {e->read_tag, e->write_tag};
+            uint64_t tags[2] = {e->tag, e->tag | 1ull};
             for (int i = 0; i < 2; i++)
                 bad += ((tags[i] >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1)) == slot ||
                        (((tags[i] + 0x3fff) >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1)) == slot;
