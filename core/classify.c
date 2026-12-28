@@ -41,6 +41,7 @@ static HvInsnKind classify_system(uint32_t insn) {
             /* CLREX, DSB, DMB, ISB; the DSB nXS forms (op2 1) are not advertised. */
             return op2 == 2 || (op2 >= 4 && op2 <= 6) ? HV_INSN_BARRIER : HV_INSN_UNDEFINED;
         }
+        if (insn == 0xd500401fu) return HV_INSN_COPY; /* CFINV (FEAT_FlagM) */
         if (l == 0 && crn == 4) return HV_INSN_SYSREG; /* MSR (immediate) to PSTATE */
         return HV_INSN_UNDEFINED; /* WFET, WFIT (CRn 1) among them: not advertised */
     }
