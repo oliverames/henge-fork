@@ -320,15 +320,27 @@ static void put_ijc_jump_reg(Emit *e, int check, int src) {
         to_exit = e->n;
         put(e, 0x35000000u | 6);                            /* cbnz w6, exit (src still holds the VA) */
     }
-    /* The tag, VA ^ salt, also picks the slot (hv_ijc_index), so each address
-       space's copy of shared library code gets its own slots. */
+    /* The tag, VA ^ salt, also picks the slot (hv_ijc_index). Because salt is zero
+       in bits 47..0, src ^ (src >> 16) ^ (src >> 46) runs in parallel with loading salt and tab. */
     uint32_t salt = HV_CPU_IJC_SALT + 8 * (e->flags & HV_BLOCK_EL1);
-    put(e, LDR_X(6, 28, salt));
-    put(e, 0xca000000u | 6 << 16 | (uint32_t)src << 5 | 15); /* eor x15, src, x6: the tag */
-    put(e, 0xca400000u | 15 << 16 | 16 << 10 | 15 << 5 | 7); /* eor x7, x15, x15, lsr #16 */
-    put(e, 0xca400000u | 15 << 16 | 46 << 10 | 7 << 5 | 7);  /* eor x7, x7, x15, lsr #46 */
-    put(e, UBFM_X(7, 7, 2, 2 + HV_IJC_BITS - 2));           /* ubfx x7, x7, #2, #bits - 1: the set */
-    put(e, LDR_X(6, 28, HV_CPU_IJC_TAB + 8 * (e->flags & (HV_IJC_TABLES - 1))));
+    uint32_t tab = HV_CPU_IJC_TAB + 8 * (e->flags & (HV_IJC_TABLES - 1));
+    if (src != 15) {
+        put(e, 0xca400000u | (uint32_t)src << 16 | 16 << 10 | (uint32_t)src << 5 | 7); /* eor x7, src, src, lsr #16 */
+        put(e, LDR_X(15, 28, salt));
+        put(e, LDR_X(6, 28, tab));
+        put(e, 0xca400000u | (uint32_t)src << 16 | 46 << 10 | 7 << 5 | 7);             /* eor x7, x7, src, lsr #46 */
+        put(e, 0xca400000u | 15 << 16 | 46 << 10 | 7 << 5 | 7);                        /* eor x7, x7, x15, lsr #46 */
+        put(e, 0xca000000u | 15 << 16 | (uint32_t)src << 5 | 15);                      /* eor x15, src, x15: the tag */
+        put(e, UBFM_X(7, 7, 2, 2 + HV_IJC_BITS - 2));                                  /* ubfx x7, x7, #2, #bits - 1: the set */
+    } else {
+        put(e, 0xca400000u | 15 << 16 | 16 << 10 | 15 << 5 | 7);                       /* eor x7, x15, x15, lsr #16 */
+        put(e, LDR_X(6, 28, salt));
+        put(e, 0xca400000u | 15 << 16 | 46 << 10 | 7 << 5 | 7);                        /* eor x7, x7, x15, lsr #46 */
+        put(e, 0xca400000u | 6 << 16 | 46 << 10 | 7 << 5 | 7);                         /* eor x7, x7, x6, lsr #46 */
+        put(e, 0xca000000u | 6 << 16 | 15 << 5 | 15);                                  /* eor x15, x15, x6: the tag */
+        put(e, UBFM_X(7, 7, 2, 2 + HV_IJC_BITS - 2));
+        put(e, LDR_X(6, 28, tab));
+    }
     put(e, ADD_LSL(6, 6, 7, 5));
     put(e, LDP_X(7, 6, 6, 0));                              /* way 0: x7 = tag, x6 = target in one load */
     put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);            /* eor x7, x7, x15 */
@@ -2718,6 +2730,15 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                         delta[rd] = next_d;
                         continue;
                     }
+                }
+            }
+            /* 64-bit MOV Xd, Xm (ORR Xd, XZR, Xm): keep Xd in Xm's group with the same offset delta. */
+            if ((insn & 0xffe0ffe0u) == 0xaa0003e0u) {
+                int rm = (insn >> 16) & 31;
+                if (rm < 31 && cur[rm] >= 0) {
+                    cur[rd] = cur[rm];
+                    delta[rd] = delta[rm];
+                    continue;
                 }
             }
             KILL(rd);

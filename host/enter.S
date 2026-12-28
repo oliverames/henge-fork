@@ -386,10 +386,9 @@ _hv_xjump_thunk:
     cbnz x15, 6f
     ldr x6, [x6, #8]
     br x6
-6:  ldr x15, [x6, #16]
+6:  ldp x15, x6, [x6, #16]
     eor x15, x15, x7
     cbnz x15, 1f
-    ldr x6, [x6, #24]
     br x6
 1:  // a miss: as hv_ijc_thunk, then leave if the block is not made yet
     ldr x7, [x28, #CPU_REFILL_RET]
@@ -588,10 +587,9 @@ _hv_ret_miss_thunk:
     cbnz x7, 1f
     ldr x6, [x6, #8]
     br x6
-1:  ldr x7, [x6, #16]
+1:  ldp x7, x6, [x6, #16]
     eor x7, x7, x15
     cbnz x7, 2f
-    ldr x6, [x6, #24]
     br x6
 2:  ldr x7, [x28, #0x128]
 // hv_ijc_miss_thunk: tag x15 is not in the branch cache of a block with flags x7.
