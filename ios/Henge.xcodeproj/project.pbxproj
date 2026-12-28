@@ -15,6 +15,7 @@
 		17B4712D6F1E7460A635390D /* RSDPortScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 991FA32736D4B4085CD530EA /* RSDPortScanner.swift */; };
 		17CBD3E5562F89E2A8A6BB1A /* InstallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 008C2380D50D9C5C29D2A4A5 /* InstallView.swift */; };
 		1B13E3EEF24ECAE7B579409F /* Sharing.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0573A97D3E9B88296B09324 /* Sharing.swift */; };
+		21C9F2364157789CAF86F952 /* AppIconSidebar.icon in Resources */ = {isa = PBXBuildFile; fileRef = C0F503D59EFDE571755D957C /* AppIconSidebar.icon */; };
 		29BA7B3AC31B71C59AEF9DAC /* JITBootstrap.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3D67F933BB5D5FB0DB0CB20 /* JITBootstrap.swift */; };
 		3412FBC0FA733B93AD6248E3 /* TXMDetection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E90C983107BE91A08F2618B /* TXMDetection.swift */; };
 		3501B6BD765E0A90F59CEB5D /* Entitlements.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9458546F575805B8B3BB8280 /* Entitlements.swift */; };
@@ -33,6 +34,7 @@
 		69DCA1A19F48B01D044B6E95 /* JITPairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF9F4546F889C462A61DBAF9 /* JITPairing.swift */; };
 		6DCDF5769B30343E460C6267 /* PhysicalMouseButtons.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6347741B04C5FA876E4EB674 /* PhysicalMouseButtons.swift */; };
 		6EA3C487EC91920A9182E5DF /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 9BE904F1491A24361E07A9B5 /* Assets.xcassets */; };
+		701E4FB66A57E32026ECFFE7 /* AppIconFrosted.icon in Resources */ = {isa = PBXBuildFile; fileRef = F14A1C0E4745DE4610A4ADDE /* AppIconFrosted.icon */; };
 		746B354F16E814F14DB86A36 /* EngineTuning.swift in Sources */ = {isa = PBXBuildFile; fileRef = A88A0A31E4AF1BA22A20F071 /* EngineTuning.swift */; };
 		7C482EB728B220DF590132D3 /* ExternalDisplaySceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5632235531971344255CB99 /* ExternalDisplaySceneDelegate.swift */; };
 		7D9C6824AFB2D9BC9DD74816 /* DeviceIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F30897B8059BB7BB32545D1 /* DeviceIdentity.swift */; };
@@ -48,6 +50,7 @@
 		A203AC18456A0E16F4B0D17F /* MouseBluetooth.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8DC55ED35E377C543B260A16 /* MouseBluetooth.swift */; };
 		A24EC250926D3B2F14CB7477 /* MacApps.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB84CF0F324DC06A2476DC81 /* MacApps.swift */; };
 		A7309045FA13CE44D8E0AB53 /* MacScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AAD00C76B550A4E173F1600 /* MacScreen.swift */; };
+		A7FC1E9F80DD8882EC9E8830 /* AppIconChoice.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88518019A89BE3947F7833D8 /* AppIconChoice.swift */; };
 		ABA15BD97286B8309F446B2E /* DisplayRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10C63E3DA2C0CDB58C4916B6 /* DisplayRouter.swift */; };
 		AC7041EF7630AD1A9B242334 /* LICENSE-idevice-MIT.txt in Resources */ = {isa = PBXBuildFile; fileRef = 5CE24771D31A949AC21DA76F /* LICENSE-idevice-MIT.txt */; };
 		AE389525FC41454538946D31 /* RSDPortResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30CCFCC8CAC8AA6027F13D51 /* RSDPortResolver.swift */; };
@@ -143,6 +146,7 @@
 		7C6DBCD964DFF71DDC7E0018 /* StoppedMacView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoppedMacView.swift; sourceTree = "<group>"; };
 		7CBA4B4D12094C4B3FA6FD68 /* ExternalMacDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalMacDisplay.swift; sourceTree = "<group>"; };
 		7CFB9F148DECE45801909E2A /* LICENSE-StikJIT-MPL-2.0.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "LICENSE-StikJIT-MPL-2.0.txt"; sourceTree = "<group>"; };
+		88518019A89BE3947F7833D8 /* AppIconChoice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppIconChoice.swift; sourceTree = "<group>"; };
 		8DC55ED35E377C543B260A16 /* MouseBluetooth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MouseBluetooth.swift; sourceTree = "<group>"; };
 		8E193EBCC4426989933FE722 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = AppIcon.icon; sourceTree = "<group>"; };
 		8E90C983107BE91A08F2618B /* TXMDetection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TXMDetection.swift; sourceTree = "<group>"; };
@@ -160,6 +164,7 @@
 		B5C273A028C9C8DA1A67AB6E /* Machines.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Machines.swift; sourceTree = "<group>"; };
 		BB20CF4CD925E71B7003B291 /* RemotePairingChoice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemotePairingChoice.swift; sourceTree = "<group>"; };
 		BF8002139C35065B5401ECA2 /* Henge.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Henge.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		C0F503D59EFDE571755D957C /* AppIconSidebar.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = AppIconSidebar.icon; sourceTree = "<group>"; };
 		C5632235531971344255CB99 /* ExternalDisplaySceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalDisplaySceneDelegate.swift; sourceTree = "<group>"; };
 		CF64CD92D6B3417EDEF68C7E /* henge-tl.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "henge-tl.h"; sourceTree = "<group>"; };
 		D112ABDFAB69B2BC714F8519 /* LICENSES-rppairing-crates.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "LICENSES-rppairing-crates.txt"; sourceTree = "<group>"; };
@@ -170,6 +175,7 @@
 		E8CD434100531EF349A2BE04 /* RangedDownload.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RangedDownload.swift; sourceTree = "<group>"; };
 		EB84CF0F324DC06A2476DC81 /* MacApps.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacApps.swift; sourceTree = "<group>"; };
 		EF9F4546F889C462A61DBAF9 /* JITPairing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JITPairing.swift; sourceTree = "<group>"; };
+		F14A1C0E4745DE4610A4ADDE /* AppIconFrosted.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = AppIconFrosted.icon; sourceTree = "<group>"; };
 		F3D67F933BB5D5FB0DB0CB20 /* JITBootstrap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JITBootstrap.swift; sourceTree = "<group>"; };
 		F40152BE3118E36DCA7684CF /* henge-ios-jit.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "henge-ios-jit.h"; sourceTree = "<group>"; };
 		F4D5576AF8AD8225A2146E9F /* BootDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BootDisplay.swift; sourceTree = "<group>"; };
@@ -239,6 +245,9 @@
 			children = (
 				6A20B1B0732DCD31C36D6AF4 /* AccountCompatibility.swift */,
 				8E193EBCC4426989933FE722 /* AppIcon.icon */,
+				88518019A89BE3947F7833D8 /* AppIconChoice.swift */,
+				F14A1C0E4745DE4610A4ADDE /* AppIconFrosted.icon */,
+				C0F503D59EFDE571755D957C /* AppIconSidebar.icon */,
 				9BE904F1491A24361E07A9B5 /* Assets.xcassets */,
 				A17CD4DF57D36DE39932CF8E /* Autopilot.swift */,
 				F4D5576AF8AD8225A2146E9F /* BootDisplay.swift */,
@@ -422,6 +431,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				B140FFA37E63B5B805C8AF36 /* AppIcon.icon in Resources */,
+				701E4FB66A57E32026ECFFE7 /* AppIconFrosted.icon in Resources */,
+				21C9F2364157789CAF86F952 /* AppIconSidebar.icon in Resources */,
 				6EA3C487EC91920A9182E5DF /* Assets.xcassets in Resources */,
 				57A2518CAC48CEE6DD315D83 /* LICENSE-StikJIT-MPL-2.0.txt in Resources */,
 				AC7041EF7630AD1A9B242334 /* LICENSE-idevice-MIT.txt in Resources */,
@@ -510,6 +521,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				C2492AB6661F01EDBCEF3697 /* AccountCompatibility.swift in Sources */,
+				A7FC1E9F80DD8882EC9E8830 /* AppIconChoice.swift in Sources */,
 				B3F6BD9D674FD16A0F95621F /* Autopilot.swift in Sources */,
 				68AF8EACC2866384123E8037 /* BootDisplay.swift in Sources */,
 				DDEAA579961CA60877686048 /* BootROM.swift in Sources */,
@@ -667,6 +679,7 @@
 		639CCEA2401BB28F431865C9 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES = "AppIconFrosted AppIconSidebar";
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = "$(HENGE_ENTITLEMENTS)";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
@@ -756,6 +769,7 @@
 		A6D7241AADAD724035F7AE49 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES = "AppIconFrosted AppIconSidebar";
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = "$(HENGE_ENTITLEMENTS)";
 				CODE_SIGN_IDENTITY = "iPhone Developer";

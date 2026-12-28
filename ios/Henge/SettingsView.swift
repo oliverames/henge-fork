@@ -165,6 +165,10 @@ struct SettingsView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)
+                if UIApplication.shared.supportsAlternateIcons {
+                    Section("App Icon") { AppIconPicker() }
+                        .listRowBackground(Desk.card)
+                }
                 Section("Log") {
                     ShareLink(item: HengeLog.logFileURL) { Label("Share henge.log", systemImage: "square.and.arrow.up") }
                 }

@@ -6,6 +6,11 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### New app icon
+- Two overlapping windows, redrawn in vector for Liquid Glass, with macOS 27's window proportions.
+  Settings > App Icon also offers Frosted and Sidebar versions. This fork always keeps all three
+  icons as they are, whether or not upstream takes them.
+
 ### The screen is a Magic Trackpad 2
 - The session's trackpad is no longer a relative mouse: the engine presents it to the Mac as
   a Magic Trackpad 2 (Apple's vendor multitouch format) on the xHCI USB bus, so the guest's

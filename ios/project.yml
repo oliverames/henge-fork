@@ -31,12 +31,19 @@ targets:
           - "Info.plist"
           - "Henge.entitlements"
           - "Henge.personal.entitlements"
-          - "AppIcon.icon/**"
-          - "AppIcon.icon"
+          - "*.icon/**"
+          - "*.icon"
       - path: Henge/Resources
         buildPhase: resources
-      # Icon Composer's document: the app icon, which iOS renders in Liquid Glass.
+      # Icon Composer's documents, which iOS renders in Liquid Glass: the app icon, and the ones
+      # Settings offers instead (AppIconChoice.swift).
       - path: Henge/AppIcon.icon
+        type: file
+        buildPhase: resources
+      - path: Henge/AppIconFrosted.icon
+        type: file
+        buildPhase: resources
+      - path: Henge/AppIconSidebar.icon
         type: file
         buildPhase: resources
       # The messages the app and its JIT helper exchange.
@@ -48,6 +55,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(HENGE_BUNDLE_IDENTIFIER)
         PRODUCT_NAME: Henge
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "AppIconFrosted AppIconSidebar"
         CODE_SIGN_STYLE: Automatic
         INFOPLIST_FILE: Henge/Info.plist
         CODE_SIGN_ENTITLEMENTS: $(HENGE_ENTITLEMENTS)
