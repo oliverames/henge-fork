@@ -1978,13 +1978,13 @@ static uint32_t surface_page_entry(HvPvgLite *lite, uint32_t list, uint64_t n, u
     }
     surface->surface_w = (uint32_t)sw, surface->surface_h = (uint32_t)sh;
     uint64_t n = surface->length >> 14;
-    vm_address_t base = 0;
+    vm_address_t vm_base = 0;
     uint32_t page0 = n ? surface_page_entry(lite, list, n, 0) : 0;
-    if (!page0 || vm_allocate(mach_task_self(), &base, surface->length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+    if (!page0 || vm_allocate(mach_task_self(), &vm_base, surface->length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
         [self complain:[NSString stringWithFormat:@"surface %llu has no pages", mapping]];
         return nil;
     }
-    surface->mapped = (uint8_t *)base;
+    surface->mapped = (uint8_t *)vm_base;
     for (uint64_t i = 0; i < n;) {
         uint32_t page = surface_page_entry(lite, list, n, i);
         uint8_t *src = page ? hv_pvg_lite_phys(lite, (uint64_t)(page >> 2) << 14, 0x4000) : NULL;
@@ -2000,7 +2000,7 @@ static uint32_t surface_page_entry(HvPvgLite *lite, uint32_t list, uint64_t n, u
             if (next != src + (run << 14)) break;
             run++;
         }
-        vm_address_t to = base + (i << 14);
+        vm_address_t to = vm_base + (i << 14);
         vm_prot_t cur, max;
         vm_remap(mach_task_self(), &to, (vm_size_t)(run << 14), 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
         i += run;

@@ -49,6 +49,7 @@ void hv_ijc_reset(HvCpu *cpu, int kernel);
    thread, or with every CPU stopped. */
 struct HvPerCpu;
 void hv_ijc_empty(struct HvPerCpu *p, uint32_t tables);
+void hv_ijc_drop_code_range(HvCpu *cpu, const void *lo, const void *hi);
 /* The indirect-branch cache slot of a tag (VA ^ salt); translated code computes the same. */
 /* The cache is two-way: a tag's set is two entries, this one (way 0, the one
    filled last) and the next. */

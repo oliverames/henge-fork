@@ -313,6 +313,38 @@ void hv_ijc_empty(HvPerCpu *p, uint32_t tables) {
     p->ijc_tables_used &= ~tables;
 }
 
+/* Drop only IJC and return-table entries pointing into an evicted JIT segment [lo, hi).
+   Preserves surviving segments' branch predictions while leaving zero dangling code pointers. */
+void hv_ijc_drop_code_range(HvCpu *cpu, const void *lo, const void *hi) {
+    uintptr_t lo_a = (uintptr_t)lo, hi_a = (uintptr_t)hi;
+    HvPerCpu *p = cpu->pc_state;
+    if (p) {
+        size_t nslots = HV_IJC_TABLE_BYTES / 16;
+        for (int t = 0; t < HV_IJC_TABLES; t++) {
+            if (!(p->ijc_tables_used & (1u << t))) continue;
+            uint64_t *tab = p->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8);
+            for (size_t i = 0; i < nslots; i++) {
+                uintptr_t code = (uintptr_t)tab[i * 2 + 1];
+                if (code >= lo_a && code < hi_a) {
+                    tab[i * 2] = i < 2 ? ijc_none(0) : 0;
+                    tab[i * 2 + 1] = 0;
+                }
+            }
+        }
+    }
+    size_t ret_n = HV_RET_TAB_BYTES / 16;
+    for (int t = 0; t < HV_IJC_TABLES; t++) {
+        uint64_t *rt = (uint64_t *)cpu->ret_tab[t];
+        for (size_t i = 0; i < ret_n; i++) {
+            uintptr_t code = (uintptr_t)rt[i * 2 + 1];
+            if (code >= lo_a && code < hi_a) {
+                rt[i * 2] = i == 0 ? 4 : 0;
+                rt[i * 2 + 1] = 0;
+            }
+        }
+    }
+}
+
 static void ijc_clear(HvCpu *cpu, int kernel) {
     if (!cpu->pc_state) return;
     memset(cpu->pc_state->ijc_hint[kernel], 0, sizeof cpu->pc_state->ijc_hint[kernel]);

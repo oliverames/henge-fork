@@ -128,10 +128,9 @@ void hv_evict_blocks(HvMachine *m) {
     if (m->stats_interval) reset_retrans();
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i]) {
-            /* hv_ijc_reset advances both salts (IJC and ret_tab), making every prior entry unreachable
-               until salt wrap (which clears the tables): skip the multi-tens-of-MB memset here. */
-            hv_ijc_reset(m->cpus[i], 0);
-            hv_ijc_reset(m->cpus[i], 1);
+            /* Clear only entries pointing into the evicted segment [lo, hi), keeping the
+               surviving segments' branch and return predictions warm and leaving zero stale pointers. */
+            hv_ijc_drop_code_range(m->cpus[i], lo, hi);
             memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
         }
     /* Phase 0: drop only the blocks in the evicted segment and unlink them from the hash table. */
