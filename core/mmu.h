@@ -83,6 +83,8 @@ void *hv_xjump_refill(HvCpu *cpu, uint32_t slot_idx);              /* refill iTL
    (try again); -1: the target has to do it itself. */
 int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid);       /* just the cached branch targets in the page */
 int hv_tlbi_drop_remote_va_leaf(HvCpu *target, uint64_t va, int asid, int leaf);
+/* Lock-free remote TLBI ASIDE1IS when target is running a different ASID: 1 done, 0 raced (retry), -1 target must do it. */
+int hv_tlbi_drop_remote_asid(HvCpu *target, uint16_t asid);
 /* The same for npages pages from va in one go (big range TLBIs; HV_RANGE_DROP sets how big). */
 int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int asid);
 int hv_tlbi_drop_remote_range_leaf(HvCpu *target, uint64_t va, uint64_t npages, int asid, int leaf);
