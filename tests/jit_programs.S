@@ -235,6 +235,13 @@ PROGRAM stolen
     br x15
     add x6, x6, #99
 8:  add x6, x6, x7
+    // 4-way stolen reg stress (madd with 4 distinct stolen regs: x18, x28, x6, x7) + x28 cache chain.
+    add x28, x6, x7
+    eor x28, x28, x15, lsl #2
+    movk x28, #0x4321, lsl #16
+    add x18, x28, x6
+    madd x18, x28, x6, x7
+    add x6, x18, x28
 END stolen
 
 PROGRAM pcrel
