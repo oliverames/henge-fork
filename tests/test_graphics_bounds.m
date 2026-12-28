@@ -51,6 +51,7 @@ static unsigned commands_run;
 void hv_pvg_lite_command(HvPvgLite *p, const uint32_t *command, uint32_t length) { commands_run++; }
 static uint32_t stamps, last_stamp;
 void hv_pvg_lite_complete(HvPvgLite *p, uint32_t channel, uint32_t stamp) { stamps++, last_stamp = stamp; }
+void hv_pvg_lite_mapper_done(HvPvgLite *p, uint64_t index) { (void)p; (void)index; }
 int hv_pvg_trace_on(void) { return 0; }
 
 /* n zeroed bytes that end where readable memory does */
