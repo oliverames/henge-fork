@@ -1030,9 +1030,9 @@ static void put_call(Emit *e, uint64_t ret, int x15_live) {
 /* The other half: a return. A miss goes through the indirect-branch cache. */
 static void put_return(Emit *e) {
     uint32_t tab = HV_CPU_RET_TAB + (e->flags & (HV_IJC_TABLES - 1)) * HV_RET_TAB_BYTES;
-    put(e, UBFM_X(7, 30, 2, 2 + HV_RET_BITS - 1));                        /* ubfx x7, x30, #2, #bits */
-    put(e, ADD_LSL(7, 28, 7, 4));
-    put(e, 0x91400000u | (tab >> 12) << 10 | 7 << 5 | 7);                 /* add x7, x7, #tab, lsl #12 */
+    put(e, 0x91400000u | (tab >> 12) << 10 | 28 << 5 | 7);                 /* add x7, x28, #tab, lsl #12 (parallel with ubfx) */
+    put(e, UBFM_X(6, 30, 2, 2 + HV_RET_BITS - 1));                         /* ubfx x6, x30, #2, #bits */
+    put(e, ADD_LSL(7, 7, 6, 4));
     put(e, 0xa9400000u | 6 << 10 | 7 << 5 | 15);                          /* ldp x15, x6, [x7] */
     put(e, LDR_X(7, 28, HV_CPU_RET_SALT + 8 * (e->flags & HV_BLOCK_EL1)));
     put(e, 0xca000000u | 30 << 16 | 7 << 5 | 7);                          /* eor x7, x7, x30 */
@@ -1814,6 +1814,7 @@ static void put_load_field(Emit *e, int rt, uint32_t off) {
         put(e, LDR_X(rt, 28, off));
         return;
     }
+    rc_flush_all(e);
     uint8_t s = 15; /* free scratch: the spill below is empty */
     spill(e, &s, 1);
     put(e, LDR_X(s, 28, off));
@@ -1826,6 +1827,7 @@ static void put_store_field(Emit *e, int rt, uint32_t off) {
         put(e, STR_X(rt, 28, off)); /* 31 stores XZR */
         return;
     }
+    rc_flush_all(e);
     uint8_t s = 15; /* free scratch: the spill below is empty */
     spill(e, &s, 1);
     put(e, LDR_X(s, 28, slot_of(rt)));
@@ -1840,6 +1842,7 @@ static void put_native_sysreg(Emit *e, uint32_t insn, int read) {
         put(e, insn);
         return;
     }
+    rc_flush_all(e);
     uint8_t s = 15; /* free scratch: the spill below is empty */
     spill(e, &s, 1);
     if (read) {
@@ -1854,6 +1857,7 @@ static void put_native_sysreg(Emit *e, uint32_t insn, int read) {
 
 /* MRS/MSR of a PSTATE bit kept in cpu->pstate_extra at the same position as in the register. */
 static void put_pstate_bit(Emit *e, int rt, int bit, int read) {
+    rc_flush_all(e);
     uint32_t used = 1u << rt;
     uint8_t s[3];
     for (int i = 0; i < 3; i++) s[i] = pick(&used);
@@ -2036,6 +2040,7 @@ static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) 
     if (type == 0) return 0; /* the kernel's own path: leave it to the helper */
     int rt = insn & 0x1f;
     if (rt == 31) return 1;
+    rc_flush_all(e);
     if (!(e->flags & HV_BLOCK_EL1)) {
         put(e, 0xb9400000u | (HV_CPU_EL0_CNT / 4) << 10 | 28 << 5 | 6); /* ldr w6, [x28, #el0_cnt] */
         put(e, 0x36000000u | (physical ? 0u : 1u) << 19 | 6);         /* tbz w6, #enable, helper (patched) */
@@ -2076,6 +2081,7 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
         return 1;
     case SR(3, 3, 4, 4, 0): /* FPCR */
         if (fp_ok && !read) { /* only the bits the guest has (HV_FPCR_BITS), through x15, which is free */
+            rc_flush_all(e);
             int from = is_stolen(rt) ? 15 : rt;
             if (from != rt) put(e, LDR_X(15, 28, slot_of(rt)));
             put(e, 0x92702800u | (uint32_t)from << 5 | 15);     /* and x15, from, #HV_FPCR_BITS */
@@ -2127,6 +2133,7 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
         if (read) put_load_field(e, rt, HV_CPU_VBAR_EL1);
         else if (rt == 31) put_store_field(e, 31, HV_CPU_VBAR_EL1);
         else {
+            rc_flush_all(e);
             uint8_t s = 15;
             spill(e, &s, 1);
             int r = rt;
@@ -2147,6 +2154,7 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
             if (rt == 31) {
                 put(e, 0xb9000000u | (HV_CPU_EL0_CNT / 4) << 10 | 28u << 5 | 31u);
             } else {
+                rc_flush_all(e);
                 uint8_t s = 15;
                 spill(e, &s, 1);
                 int r = rt;
@@ -2195,6 +2203,7 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
     case SR(3, 3, 0, 0, 1): /* CTR_EL0 */
         if (!read) return 0;
         if (!el1) {
+            rc_flush_all(e);
             put(e, LDR_X(6, 28, HV_CPU_SCTLR_EL1));
             put(e, 0x36000000u | (15u << 19) | 6); /* tbz x6, #15, ool (UCT) */
             put_ool(e, (Ool){.kind = OOL_MRS, .pc = pc, .insn = insn});
@@ -2208,6 +2217,7 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
     case SR(3, 3, 14, 0, 0): /* CNTFRQ_EL0 */
         if (!read) return 0;
         if (!el1) {
+            rc_flush_all(e);
             put(e, 0xb9400000u | (HV_CPU_EL0_CNT / 4) << 10 | 28 << 5 | 6); /* ldr w6, [x28, #el0_cnt] */
             put(e, 0x34000006u);                                             /* cbz w6, ool */
             put_ool(e, (Ool){.kind = OOL_MRS, .pc = pc, .insn = insn});
@@ -2310,8 +2320,8 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         translate_mem(e, insn, pc);
         return 0;
     case HV_INSN_SYSREG:
-        rc_flush_all(e);
         if (translate_sysreg_inline(e, insn, pc)) return 0;
+        rc_flush_all(e);
         if (((insn >> 21) & 1) && ((insn >> 19) & 3)) { /* MRS */
             put_helper(e, pc, insn, HV_OP_MRS);
             return 0;

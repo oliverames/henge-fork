@@ -947,13 +947,11 @@ const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *av
     HvTlbEntry *t = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), hv_tlb_table(cpu, cpu->el));
     if (t->exec_tag == hv_exec_key(va & ~PAGE_MASK, t->addend)) {
         uint8_t *host = (uint8_t *)(uintptr_t)(va + t->addend);
-        for (int i = 0; i < cpu->m->nram; i++) {
-            HvRam *r = &cpu->m->ram[i];
-            if ((uint64_t)(host - r->host) < r->size) {
-                *pa = r->pa + (uint64_t)(host - r->host);
-                *avail = (uint32_t)(((1ull << HV_TLB_PAGE_BITS) - (va & PAGE_MASK)) / 4);
-                return (const uint32_t *)host;
-            }
+        HvRam *r = ram_of_host(cpu->m, host);
+        if (r) {
+            *pa = r->pa + (uint64_t)(host - r->host);
+            *avail = (uint32_t)(((1ull << HV_TLB_PAGE_BITS) - (va & PAGE_MASK)) / 4);
+            return (const uint32_t *)host;
         }
     }
     HvWalk w;
@@ -1159,9 +1157,7 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
         if (m->stats_interval) m->stats.light_walks++;
     }
     const uint8_t *host = (const uint8_t *)(uintptr_t)(va + (uint64_t)e->addend);
-    HvRam *ram = NULL;
-    for (int i = 0; i < m->nram; i++)
-        if ((uint64_t)(host - m->ram[i].host) < m->ram[i].size) ram = &m->ram[i];
+    HvRam *ram = ram_of_host(m, host);
     if (!ram) return 0;
     uint64_t pa = ram->pa + (uint64_t)(host - ram->host);
     uint32_t gen = __atomic_load_n(&ram->page_gen[(pa - ram->pa) >> HV_TLB_PAGE_BITS], __ATOMIC_ACQUIRE);
