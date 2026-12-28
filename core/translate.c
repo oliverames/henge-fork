@@ -120,7 +120,7 @@ typedef struct {
     uint8_t grole[HV_MAX_BLOCK_INSNS];  /* 1: its first access, 2: a later one */
     int32_t goff[HV_MAX_BLOCK_INSNS];   /* the access's address minus the base at the group's first */
     uint8_t is_gend[HV_MAX_BLOCK_INSNS]; /* 1 if a live group's fallback copy rejoins at after[i] */
-    uint32_t after[HV_MAX_BLOCK_INSNS]; /* where each instruction's translation ends */
+    uint32_t after[HV_MAX_BLOCK_INSNS + 1]; /* where each instruction's translation ends; [ntrans] is after trailing rc_flush */
     uint32_t cur_i;
     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
     int pin_grp;                        /* group index when host x15 holds base_at_first + lo + addend, else -1 */
@@ -1615,6 +1615,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     int win_bits = hv_window_enabled();
     uint8_t sp_tmp[4];
     int win = win_bits && !role && !e->in_cold && !e->flat && g_el == 0 && (op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_PAIR) &&
+              !(op.kind == HV_MEM_PAIR && op.load && !op.vec && (op.rt == op.rn || op.rt2 == op.rn)) &&
               !vec_kind && !rmw && !op.align && !e->slow_mem && !need_spill(s, 3, sp_tmp);
     /* A pair's host address goes in its own register: Lfull needs the guest one again. When that is A, T
        (free after the addend) holds it instead, unless T stands in for Rt. */
@@ -2908,7 +2909,7 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
         }
         rc_flush_all(e);
         put(e, B_OP);
-        plink(e, e->n - 1, e->in_cold && !e->flat, e->after[end], 0);
+        plink(e, e->n - 1, e->in_cold && !e->flat, g->end < ntrans ? e->after[g->end] : e->after[ntrans], 0);
     }
     e->slow_mem = saved_slow;
     return 0;
@@ -2972,7 +2973,10 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     }
     if (!ended) {
         rc_flush_all(e);
+        e->after[i] = e->n;
         put_branch_exit(e, b->va + 4ull * i, 1);
+    } else {
+        e->after[i] = e->n;
     }
     b->ninsns = i;
     uint32_t inline_words = e->n;

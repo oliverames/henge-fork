@@ -148,24 +148,36 @@ void hv_evict_blocks(HvMachine *m) {
     m->slot_trash_head = 0;
     uint32_t *ss = m->seg_slots[seg];
     uint32_t nss = m->seg_slots_len[seg];
+    uint8_t self_tseg = (uint8_t)(seg + 1u);
     for (uint32_t i = 0; i < nss; i++) {
+        if (i + 8 < nss) {
+            uint32_t pf = ss[i + 8];
+            __builtin_prefetch(&m->slot_tseg[pf], 1, 0);
+            __builtin_prefetch(&m->slot_xpa[pf], 0, 0);
+            __builtin_prefetch(&m->slots[pf], 1, 0);
+        }
         uint32_t idx = ss[i];
-        if (m->slot_tseg[idx]) hv_slot_tlist_unlink(m, idx);
+        uint8_t ts = m->slot_tseg[idx];
+        /* Self-segment chains live on tseg_head[seg], which is drained immediately below; skip unlinking them here. */
+        if (ts && ts != self_tseg) hv_slot_tlist_unlink(m, idx);
         if (m->slot_xpa[idx]) hv_slot_xlist_unlink(m, idx);
         m->slots[idx] = 0;
-        m->slot_site[idx] = 0;
-        m->slot_stub[idx] = 0;
-        m->slot_cond[idx] = 0;
-        m->slot_xa[idx] = 0;
         m->slot_free[nfree++] = idx;
     }
     m->seg_slots_len[seg] = 0;
     for (uint32_t k = m->tseg_head[seg]; k;) {
         uint32_t idx = k - 1u;
         k = m->slot_tnext[idx];
+        if (k) {
+            uint32_t nk = k - 1u;
+            __builtin_prefetch(&m->slot_tnext[nk], 0, 0);
+            __builtin_prefetch(&m->slots[nk], 1, 0);
+            __builtin_prefetch(&m->slot_site[nk], 0, 0);
+        }
         m->slot_tnext[idx] = 0;
         m->slot_tprev[idx] = 0;
         m->slot_tseg[idx] = 0;
+        if (!m->slots[idx]) continue; /* owned by seg itself and already freed above */
         m->slots[idx] = 0;
         if (m->slot_xpa[idx]) hv_slot_xlist_unlink(m, idx);
         uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
@@ -339,6 +351,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     }
 
     if (m->flush_pending) goto flush_unlocked;
+retry_translate:
     /* Writes to this page must take the slow path from now on so we notice them:
        before its code is read (so a write after that, or the IC IVAU after it,
        invalidates what we make), and without the lock (it may scan every CPU's
@@ -348,8 +361,9 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         m->stats.code_protects++;
         for (int i = 0; i < m->ncpus; i++) /* in every CPU's TLB, or a write from another CPU goes unnoticed */
             if (m->cpus[i]) hv_tlb_protect_code_page(m->cpus[i], ram, pg);
-        gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
     }
+    uint32_t wseq = __atomic_load_n(&ram->write_seq[pg], __ATOMIC_ACQUIRE);
+    gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
     /* Translate without the lock, into this thread's buffer... */
     HvBlock nb = {.va = va, .pa = pa, .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)};
     uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
@@ -385,6 +399,20 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     if (m->flush_pending) {
         hv_translate_discard_slots(m);
         goto flush;
+    }
+    {
+        uint32_t lo = (uint32_t)((pa & ((1u << HV_TLB_PAGE_BITS) - 1)) >> 8);
+        uint32_t hi = (uint32_t)(((pa + (uint64_t)(nb.ninsns ? nb.ninsns : 1) * 4 - 1) & ((1u << HV_TLB_PAGE_BITS) - 1)) >> 8);
+        uint64_t smask = ~0ull << lo;
+        if (hi < 63) smask &= (1ull << (hi + 1)) - 1;
+        __atomic_fetch_or(&ram->code_sub[pg], smask, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&ram->write_seq[pg], __ATOMIC_SEQ_CST) != wseq ||
+            __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) != gen ||
+            !__atomic_load_n(&ram->code_pages[pg], __ATOMIC_SEQ_CST)) {
+            hv_translate_discard_slots(m);
+            pthread_mutex_unlock(&m->tr_mu);
+            goto retry_translate;
+        }
     }
     uint32_t seg = hv_translate_placed_seg();
     uint32_t tc = m->seg_chunk_tail[seg];

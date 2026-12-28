@@ -30,6 +30,7 @@ final class DisplayRouter: ObservableObject {
     /// Where the Mac's picture is on the device, in points from its top left, and the device's whole size: what the
     /// autopilot's "check" draws the Mac's screen into, with the panel's corners.
     var picture: CGRect = .zero
+    var cornerRadius: CGFloat = 0
     var full: CGSize = .zero
     var isRetina: Bool { retina }
     /// The size asked of macOS last.

@@ -1130,11 +1130,14 @@ static int ijc_note_page(const HvBlock *b) {
 }
 
 void hv_ijc_drop_code_page(HvCpu *cpu, uint64_t v) {
-    ret_new(cpu, 0);
-    ret_new(cpu, 1);
-    if (v == 1 || !cpu->pc_state) return;
+    if (v == 1 || !cpu->pc_state) {
+        ret_new(cpu, 0);
+        ret_new(cpu, 1);
+        return;
+    }
     uint64_t page = v & ~(uint64_t)PAGE_MASK;
     int kernel = (page >> 55) & 1;
+    ret_new(cpu, kernel);
     if (kernel) {
         ijc_clear_page(cpu, page, 1, cpu->ijc_salt[1], 1);
         return;
@@ -1602,30 +1605,33 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
         }
         /* Writable entries: all their hints, one fence, then each page's code check (write_guard, batched: one fence per
            switch instead of one per entry; every entry is in place before the fence and checked after it). */
-        uint16_t pend[HV_STASH_CAP];
+        struct { uint16_t slot; const uint8_t *code_pg; } pend[HV_STASH_CAP];
         uint32_t npend = 0;
         for (uint32_t j = 0; j < r->n; j++) {
             const HvTlbEntry *from = &r->ent[j];
             if (hv_tlb_is_none(from->read_tag) && hv_tlb_is_none(from->write_tag) && hv_tlb_is_none(from->exec_tag))
                 continue; /* its page had a TLBI while it was put aside (stash_drop_va) */
-            HvTlbEntry *e = hv_tlb_at(cpu, r->slot[j]);
+            uint16_t scode = r->slot[j];
+            HvTlbEntry *e = hv_tlb_at(cpu, scode);
             *e = *from;
-            if (cpu->nuser_fills < HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = r->slot[j];
+            if (cpu->nuser_fills < HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = scode;
             cpu->nuser_fills++; /* past HV_USER_FILLS: the next flush scans the whole TLB */
             if (!hv_tlb_is_none(e->write_tag)) {
                 const uint8_t *host = (const uint8_t *)(uintptr_t)(from->write_tag + HV_TLB_ADJ + from->addend);
                 HvRam *ram = ram_of_host(m, host);
                 if (!ram) e->write_tag = empty_tag(cpu, e);
-                else write_hint(cpu, ram, (uint64_t)(host - ram->host) >> HV_TLB_PAGE_BITS, r->slot[j]), pend[npend++] = (uint16_t)j;
+                else {
+                    uint64_t pg = (uint64_t)(host - ram->host) >> HV_TLB_PAGE_BITS;
+                    write_hint(cpu, ram, pg, scode);
+                    pend[npend].slot = scode;
+                    pend[npend++].code_pg = &ram->code_pages[pg];
+                }
             }
         }
         if (npend) __atomic_thread_fence(__ATOMIC_SEQ_CST);
         for (uint32_t q = 0; q < npend; q++) {
-            const HvTlbEntry *from = &r->ent[pend[q]];
-            const uint8_t *host = (const uint8_t *)(uintptr_t)(from->write_tag + HV_TLB_ADJ + from->addend);
-            HvRam *ram = ram_of_host(m, host);
-            if (ram && __atomic_load_n(&ram->code_pages[(uint64_t)(host - ram->host) >> HV_TLB_PAGE_BITS], __ATOMIC_RELAXED))
-                hv_tlb_at(cpu, r->slot[pend[q]])->write_tag = hv_tlb_none(r->slot[pend[q]]);
+            if (__atomic_load_n(pend[q].code_pg, __ATOMIC_RELAXED))
+                hv_tlb_at(cpu, pend[q].slot)->write_tag = hv_tlb_none(pend[q].slot);
         }
         if (m->stats_interval) m->stats.stash_hits++;
         if (m->stats_interval) m->stats.stash_entries += r->n;

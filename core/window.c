@@ -159,13 +159,18 @@ int hv_window_reserve(HvMachine *m, int ncpus) {
     return 0;
 }
 
-void hv_window_detach(HvCpu *cpu) {
-    HvWindow *w = cpu->pc_state ? cpu->pc_state->win : NULL;
+void hv_window_free_percpu(struct HvPerCpu *pc) {
+    HvWindow *w = pc ? pc->win : NULL;
     if (!w) return;
-    cpu->pc_state->win = NULL;
-    cpu->win_base = 0;
+    pc->win = NULL;
     munmap(w->base, w->size + WGUARD);
     free(w);
+}
+
+void hv_window_detach(HvCpu *cpu) {
+    if (!cpu) return;
+    hv_window_free_percpu(cpu->pc_state);
+    cpu->win_base = 0;
 }
 
 void hv_window_drop_all(HvCpu *cpu) {
@@ -270,9 +275,16 @@ static int map_page(HvWindow *w, uint64_t va, const uint8_t *host_page, int rw) 
     if (w->n >= MAXPAGES) drop_all_locked(w);
     vm_address_t dst = (vm_address_t)(uintptr_t)(w->base + va);
     vm_prot_t cur, max;
-    if (vm_remap(mach_task_self(), &dst, WPAGE, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
-                 (vm_address_t)(uintptr_t)host_page, FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS)
+    kern_return_t kr = vm_remap(mach_task_self(), &dst, WPAGE, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+                                (vm_address_t)(uintptr_t)host_page, FALSE, &cur, &max, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS) {
+        static int remap_err_logged;
+        if (!remap_err_logged) {
+            remap_err_logged = 1;
+            fprintf(stderr, "henge: window vm_remap failed: kr=%d va=%llx host=%p\n", kr, (unsigned long long)va, (const void *)host_page);
+        }
         return -1;
+    }
     if (!rw && mprotect(w->base + va, WPAGE, PROT_READ)) {
         unmap_page(w, va);
         return -1;
@@ -308,11 +320,13 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
     int done = 0;
     HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
     if (va && va < w->size && !m->watch_va && !m->watch_pa) {
-        int r0 = e->read_tag + HV_TLB_ADJ == va, w0 = e->write_tag + HV_TLB_ADJ == va;
+        int r0 = !hv_tlb_is_none(e->read_tag) && e->read_tag + HV_TLB_ADJ == va;
+        int w0 = !hv_tlb_is_none(e->write_tag) && e->write_tag + HV_TLB_ADJ == va;
         if (!(write ? w0 : r0)) hv_tlb_refill(cpu, va, (uint32_t)(write ? 1 : 0));
     }
     lock(w);
-    int r_ok = e->read_tag + HV_TLB_ADJ == va, w_ok = e->write_tag + HV_TLB_ADJ == va;
+    int r_ok = !hv_tlb_is_none(e->read_tag) && e->read_tag + HV_TLB_ADJ == va;
+    int w_ok = !hv_tlb_is_none(e->write_tag) && e->write_tag + HV_TLB_ADJ == va;
     if (va && va < w->size && !m->watch_va && !m->watch_pa && (write ? w_ok : r_ok)) {
         const uint8_t *host = (const uint8_t *)(uintptr_t)(va + (uint64_t)e->addend);
         HvRam *ram = ram_with(m, host);

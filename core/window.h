@@ -9,12 +9,14 @@
 /* HV_EL0_WINDOW=bits: guest user memory mapped straight into this process (see window.c). */
 
 struct HvMachine;
+struct HvPerCpu;
 
 int hv_window_enabled(void);                  /* bits, or 0 */
 /* Up front, before any code is translated: every CPU's window, or none (the knob goes off). */
 int hv_window_reserve(struct HvMachine *m, int ncpus);
 int hv_window_attach(HvCpu *cpu);             /* cpu's window (made if missing: tests), emptied; 0 on success or when off */
 void hv_window_detach(HvCpu *cpu);
+void hv_window_free_percpu(struct HvPerCpu *pc); /* release a per-CPU window on machine teardown */
 void hv_window_drop_all(HvCpu *cpu);
 /* Every page but those in the 32 MB chunks set in keep (bit c: lo + c * 32 MB), as a process switch keeps them. */
 void hv_window_drop_except(HvCpu *cpu, uint64_t lo, const uint64_t *keep, uint32_t nchunks);

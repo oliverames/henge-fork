@@ -38,6 +38,10 @@
    segments of one direction, skipping `off` bytes of them, `len` bytes in all.
    Returns 0, or -1 on a host error or a buffer outside guest RAM. */
 static int seg_io(HvVirtioBlk *b, const HvVirtqElem *e, int writable, uint32_t off, uint64_t disk_off, uint32_t len) {
+    struct iovec iov[64];
+    struct { uint64_t addr; uint32_t len; } dma[64];
+    int niov = 0, ndma = 0;
+    uint64_t batch_off = disk_off, batch_len = 0;
     for (int s = 0; s < e->nseg && len; s++) {
         const HvVirtqSeg *g = &e->seg[s];
         if (g->write != writable) continue;
@@ -47,16 +51,42 @@ static int seg_io(HvVirtioBlk *b, const HvVirtqElem *e, int writable, uint32_t o
         }
         uint32_t n = g->len - off;
         if (n > len) n = len;
-        void *p = hv_phys_ptr(b->vio.m, g->addr + off, n);
+        uint8_t *p = hv_phys_ptr(b->vio.m, g->addr + off, n);
         if (!p) return -1;
-        int r = writable ? hv_disk_read(b->disk, disk_off, p, n) : hv_disk_write(b->disk, disk_off, p, n);
-        if (writable && r == 0) hv_dma_written(b->vio.m, g->addr + off, n);
-        if (r != 0) return -1;
-        disk_off += n;
+        if (niov > 0 && (uint8_t *)iov[niov - 1].iov_base + iov[niov - 1].iov_len == p) {
+            iov[niov - 1].iov_len += n;
+        } else {
+            if (niov == 64) {
+                int r = writable ? hv_disk_readv(b->disk, batch_off, iov, niov, batch_len)
+                                 : hv_disk_writev(b->disk, batch_off, iov, niov, batch_len);
+                if (r != 0) return -1;
+                if (writable)
+                    for (int k = 0; k < ndma; k++) hv_dma_written(b->vio.m, dma[k].addr, dma[k].len);
+                batch_off += batch_len;
+                batch_len = 0;
+                niov = ndma = 0;
+            }
+            iov[niov++] = (struct iovec){.iov_base = p, .iov_len = n};
+        }
+        if (writable) {
+            if (ndma > 0 && dma[ndma - 1].addr + dma[ndma - 1].len == g->addr + off) dma[ndma - 1].len += n;
+            else dma[ndma++] = (typeof(dma[0])){.addr = g->addr + off, .len = n};
+        }
+        batch_len += n;
         len -= n;
         off = 0;
     }
-    return len ? -1 : 0;
+    if (len) return -1;
+    if (niov) {
+        int r = niov == 1 ? (writable ? hv_disk_read(b->disk, batch_off, iov[0].iov_base, iov[0].iov_len)
+                                      : hv_disk_write(b->disk, batch_off, iov[0].iov_base, iov[0].iov_len))
+                          : (writable ? hv_disk_readv(b->disk, batch_off, iov, niov, batch_len)
+                                      : hv_disk_writev(b->disk, batch_off, iov, niov, batch_len));
+        if (r != 0) return -1;
+        if (writable)
+            for (int k = 0; k < ndma; k++) hv_dma_written(b->vio.m, dma[k].addr, dma[k].len);
+    }
+    return 0;
 }
 
 static uint32_t readable(const HvVirtqElem *e) {

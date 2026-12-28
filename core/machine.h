@@ -16,6 +16,8 @@ typedef struct HvRam {
     uint8_t *code_pages; /* one byte per 16 KB page: a translated block came from here (2^pages_log2 of them) */
     uint32_t pages_log2;
     uint32_t *page_gen;  /* per page: bumped to invalidate the blocks translated from it */
+    uint64_t *code_sub;  /* per 16 KB page: 64-bit bitmap of 256-byte chunks holding translated blocks */
+    uint32_t *write_seq; /* per 16 KB page: bumped by writes to code pages to synchronize with code_sub */
     /* Per page and CPU: up to three TLB entries (slot << 2 | table, plus 1;
        16 bits each) that mapped the page writable, or HV_WHINT_MANY when there
        were more. When the page becomes code only those are dropped, not a whole

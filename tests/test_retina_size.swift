@@ -42,6 +42,43 @@ struct RetinaSizeTests {
         check("iPhone, whole panel", RetinaSize.panel(nativePixels: size(1206, 2622), nativeScale: 3), (2616, 1200))
         check("iPhone, landscape space", RetinaSize.live(points: size(874, 402), nativeScale: 3), (2616, 1200))
 
+        // Rounded corner clearance: MacBook Pro-style continuous corners that sit completely inside the physical bezel.
+        let duoCorners = RetinaSize.corners(panelRadius: 59, nativeScale: 3, panelWidth: 951, retina: true)
+        if abs(duoCorners.cornerRadius - 40.0 / 3.0) < 0.01 && duoCorners.inset == 15 {
+            print("ok   Duo inner corners (Retina): r=\(String(format: "%.2f", duoCorners.cornerRadius)) pt, inset=\(Int(duoCorners.inset)) pt")
+        } else {
+            failures += 1
+            print("FAIL Duo inner corners (Retina): got r=\(duoCorners.cornerRadius), inset=\(duoCorners.inset)")
+        }
+        // Verify geometric zero-clipping: diagonal distance from outer corner center <= outer radius R.
+        let diag = (59.0 - duoCorners.cornerRadius - duoCorners.inset) * 2.0.squareRoot() + duoCorners.cornerRadius
+        if diag <= 59.0 {
+            print("ok   Duo inner corners fit inside R=59 bezel (max corner reach \(String(format: "%.2f", diag)) <= 59.00)")
+        } else {
+            failures += 1
+            print("FAIL Duo inner corners clip bezel: reach \(diag) > 59.0")
+        }
+        check("Duo inner Retina with R=59 corners", RetinaSize.panel(nativePixels: duoInner, nativeScale: 3, cornerRadius: 59), (2760, 1912))
+        check("Duo inner Retina with R=59 + side strip", RetinaSize.panel(nativePixels: duoInner, nativeScale: 3, strip: 84, cornerRadius: 59), (2552, 1912))
+
+        // iPad Pro 13" (R=18 pt <= 20 macOS pt safe radius): zero inset, matches physical panel corner radius.
+        let ipadCorners = RetinaSize.corners(panelRadius: 18, nativeScale: 2, panelWidth: 1366, retina: true)
+        if ipadCorners.inset == 0 && ipadCorners.cornerRadius == 18 {
+            print("ok   iPad Pro corners: r=18 pt, inset=0 pt")
+        } else {
+            failures += 1
+            print("FAIL iPad Pro corners: got r=\(ipadCorners.cornerRadius), inset=\(ipadCorners.inset)")
+        }
+        check("12.9 iPad Pro with R=18 corners", RetinaSize.panel(nativePixels: ipad13, nativeScale: 2, cornerRadius: 18), (2728, 2048))
+
+        // Flat / external display (R=0): zero corner radius and zero inset.
+        if RetinaSize.corners(panelRadius: 0, nativeScale: 2, panelWidth: 1920, retina: true) == .none {
+            print("ok   External display corners: none")
+        } else {
+            failures += 1
+            print("FAIL External display corners: expected .none")
+        }
+
         print(failures == 0 ? "retina size: all passed" : "retina size: \(failures) failed")
         exit(failures == 0 ? 0 : 1)
     }

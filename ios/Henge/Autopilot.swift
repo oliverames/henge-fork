@@ -215,14 +215,15 @@ enum Autopilot {
         let sx = picture.width * scale / CGFloat(mac.width), sy = picture.height * scale / CGFloat(mac.height)
         HengeLog.log("check", "mode \(mac.width)x\(mac.height), asked \(asked), device \(Int(full.width))x\(Int(full.height)) pt at \(Int(scale))x, picture \(Int(picture.minX)),\(Int(picture.minY)) \(Int(picture.width))x\(Int(picture.height)) pt")
         HengeLog.log("check", String(format: "device px per Mac px: %.3f across, %.3f down%@", sx, sy, abs(sx - sy) > 0.01 ? " (STRETCHED)" : ""))
-        // The corner arc, in the Mac's pixels: how much of the Mac's screen it hides at the corners, at the
-        // middle of a 24 pt menu bar (macOS's own on a Mac without a notch, 2x on Retina).
-        let rMac = radius * scale / sx
-        let inset = max(0, min(picture.minX, picture.minY)) * scale / sx // picture inside the panel: the arc starts further out
-        let r = max(0, rMac - inset)
+        // The Mac picture's own continuous corner radius (MacBook Pro-style) and whether the physical bezel clips it.
+        let macR = display.cornerRadius
+        let picInset = min(min(picture.minX, picture.minY), min(full.width - picture.maxX, full.height - picture.maxY))
+        let needInset = radius > macR ? (radius - macR) * (1 - 1 / 2.0.squareRoot()) : 0
+        let bezelClip = max(0, needInset - picInset) * scale / sx
+        let rMac = macR * scale / sx
         let barMiddle: CGFloat = display.isRetina ? 24 : 12
-        let hidden = r > barMiddle ? r - (r * r - (r - barMiddle) * (r - barMiddle)).squareRoot() : 0
-        HengeLog.log("check", String(format: "corner radius %.0f pt = %.0f Mac px; at the menu bar's middle (y %.0f) the first %.0f Mac px of each side are hidden; diagonal depth %.0f Mac px", radius, r, barMiddle, hidden, r * (1 - 1 / 2.0.squareRoot())))
+        let hidden = rMac > barMiddle ? rMac - (rMac * rMac - (rMac - barMiddle) * (rMac - barMiddle)).squareRoot() : 0
+        HengeLog.log("check", String(format: "panel corner %.0f pt, Mac corner %.1f pt (%.0f Mac px), inset %.0f pt (need %.1f pt, bezel clip %.0f Mac px); at menu bar mid (y %.0f) %.0f Mac px curved", radius, macR, rMac, picInset, needInset, bezelClip, barMiddle, hidden))
         guard let image = MacPreview.capture(width: mac.width, height: mac.height) else { HengeLog.log("check", "no screen to read"); return }
         let pointer = pointerOnDevice(mac: mac, picture: picture)
         let format = UIGraphicsImageRendererFormat()
@@ -242,8 +243,16 @@ enum Autopilot {
             UIColor.black.setFill()
             ctx.fill(CGRect(origin: .zero, size: full))
             UIBezierPath(roundedRect: CGRect(origin: .zero, size: full), cornerRadius: radius).addClip()
-            UIImage(cgImage: image).draw(in: picture)
-            if let pointer { pointer.image.draw(in: pointer.rect) }
+            if macR > 0 {
+                ctx.cgContext.saveGState()
+                UIBezierPath(roundedRect: picture, cornerRadius: macR).addClip()
+                UIImage(cgImage: image).draw(in: picture)
+                if let pointer { pointer.image.draw(in: pointer.rect) }
+                ctx.cgContext.restoreGState()
+            } else {
+                UIImage(cgImage: image).draw(in: picture)
+                if let pointer { pointer.image.draw(in: pointer.rect) }
+            }
             ui?.draw(in: CGRect(origin: .zero, size: full), blendMode: .lighten, alpha: 1)
         }
         let url = docs.appendingPathComponent("\(name).png")
