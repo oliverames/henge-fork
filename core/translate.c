@@ -328,19 +328,23 @@ static void put_ijc_jump(Emit *e, int check) {
     put(e, UBFM_X(7, 7, 2, 2 + HV_IJC_BITS - 2));           /* ubfx x7, x7, #2, #bits - 1: the set */
     put(e, LDR_X(6, 28, HV_CPU_IJC_TAB + 8 * (e->flags & (HV_IJC_TABLES - 1))));
     put(e, ADD_LSL(6, 6, 7, 5));
-    put(e, LDR_X(7, 6, 0));                                 /* way 0's tag */
+    put(e, LDP_X(7, 6, 6, 0));                              /* way 0: x7 = tag, x6 = target in one load */
     put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);            /* eor x7, x7, x15 */
     uint32_t to_way1 = e->n;
     put(e, CBNZ_X(7));
-    put(e, LDR_X(6, 6, 8));
     put(e, BR_X(6));                                        /* hit: x0, x1 are the guest's */
     if (!p0) cold_on(e);
     link_here(e, to_way1, p0);
-    put(e, LDR_X(7, 6, 16));                                /* way 1's */
+    /* Way 0 missed: recompute set pointer in cold code and check way 1 with one LDP. */
+    put(e, 0xca400000u | 15 << 16 | 16 << 10 | 15 << 5 | 7); /* eor x7, x15, x15, lsr #16 */
+    put(e, 0xca400000u | 15 << 16 | 46 << 10 | 7 << 5 | 7);  /* eor x7, x7, x15, lsr #46 */
+    put(e, UBFM_X(7, 7, 2, 2 + HV_IJC_BITS - 2));
+    put(e, LDR_X(6, 28, HV_CPU_IJC_TAB + 8 * (e->flags & (HV_IJC_TABLES - 1))));
+    put(e, ADD_LSL(6, 6, 7, 5));
+    put(e, LDP_X(7, 6, 6, 16));                             /* way 1: x7 = tag, x6 = target */
     put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);
     uint32_t to_miss = e->n;
     put(e, CBNZ_X(7));
-    put(e, LDR_X(6, 6, 24));
     put(e, BR_X(6));
     patch_branch(&e->w[to_miss], (int64_t)e->n - to_miss);  /* miss: x15 is the tag, so the VA is x15 ^ salt */
     if (compact(e)) {
@@ -995,18 +999,32 @@ static int use_ras(const Emit *e) {
     return !hv_knob[HV_K_NO_RAS] && !e->no_ijc; /* HV_NO_RAS: every return through the indirect-branch cache */
 }
 
-static void put_call(Emit *e, uint64_t ret) {
+static void put_call(Emit *e, uint64_t ret, int x15_live) {
     uint32_t off = HV_CPU_RET_TAB + (e->flags & (HV_IJC_TABLES - 1)) * HV_RET_TAB_BYTES + (((uint32_t)ret >> 2) & ((1u << HV_RET_BITS) - 1)) * 16;
     uint32_t to_l = e->n;
     put(e, 0x94000000u); /* bl L */
     put_branch_exit(e, ret, 1);
     patch_branch(&e->w[to_l], (int64_t)e->n - to_l);
     put(e, 0x91400000u | (off >> 12) << 10 | 28 << 5 | 7);                /* add x7, x28, #off, lsl #12 */
-    put(e, STR_X(30, 7, (off & 0xfff) + 8));
-    put_lit(e, 30, ret);
-    put(e, LDR_X(6, 28, HV_CPU_RET_SALT + 8 * (e->flags & HV_BLOCK_EL1)));
-    put(e, 0xca000000u | 30 << 16 | 6 << 5 | 6);                          /* eor x6, x6, x30 */
-    put(e, STR_X(6, 7, off & 0xfff));
+    if (!x15_live) {
+        /* Write {tag, H} with a single 16-byte STP so put_return's 16-byte LDP gets clean store-to-load forwarding. */
+        uint32_t lo = off & 0xfff;
+        if (lo > 496) {
+            put(e, 0x91000000u | lo << 10 | 7 << 5 | 7);                  /* add x7, x7, #lo */
+            lo = 0;
+        }
+        put(e, MOV_X(15, 30));                                            /* x15 = H */
+        put_lit(e, 30, ret);
+        put(e, LDR_X(6, 28, HV_CPU_RET_SALT + 8 * (e->flags & HV_BLOCK_EL1)));
+        put(e, 0xca000000u | 30 << 16 | 6 << 5 | 6);                      /* eor x6, x6, x30 */
+        put(e, STP_X(6, 15, 7, lo));
+    } else {
+        put(e, STR_X(30, 7, (off & 0xfff) + 8));
+        put_lit(e, 30, ret);
+        put(e, LDR_X(6, 28, HV_CPU_RET_SALT + 8 * (e->flags & HV_BLOCK_EL1)));
+        put(e, 0xca000000u | 30 << 16 | 6 << 5 | 6);                      /* eor x6, x6, x30 */
+        put(e, STR_X(6, 7, off & 0xfff));
+    }
 }
 
 /* The other half: a return. A miss goes through the indirect-branch cache. */
@@ -1079,7 +1097,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         e->pin_grp = -1;
         uint64_t target = pc + (sext(insn & 0x3ffffff, 26) << 2);
         if (insn >> 31) {
-            if (use_ras(e)) put_call(e, pc + 4);
+            if (use_ras(e)) put_call(e, pc + 4, 0);
             else put_const_to(e, 30, pc + 4);
         }
         put_branch_exit(e, target, 1);
@@ -1177,7 +1195,7 @@ static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
     rc_reset(e);
     e->pin_grp = -1;
     if (opc == 1) {                                         /* BLR: after reading Rn */
-        if (use_ras(e)) put_call(e, pc + 4);
+        if (use_ras(e)) put_call(e, pc + 4, 1);
         else put_lit(e, 30, pc + 4);
     }
     put_ijc_jump(e, 1);
@@ -1521,11 +1539,12 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     uint32_t slow = ~0u;
     /* HV_EL0_WINDOW (window.c): user memory is mapped at win_base + VA, so the access runs on that address
        when the VA is below 2^bits. A page not mapped there faults; the handler maps it if the TLB entry
-       allows the access, or else sends the context to Lfull, the usual TLB path, through the ADR XZR
-       marker that follows the access (it reads the marker's target). */
+       allows the access, or else sends the context to Lfull (in the cold section), the usual TLB path,
+       through the ADR XZR marker that follows the access. */
     int win_bits = hv_window_enabled();
-    int win = win_bits && !role && g_el == 0 && (op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_PAIR) && !vec_kind && !rmw &&
-              !op.align && !e->slow_mem;
+    uint8_t sp_tmp[4];
+    int win = win_bits && !role && !e->in_cold && !e->flat && g_el == 0 && (op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_PAIR) &&
+              !vec_kind && !rmw && !op.align && !e->slow_mem && !need_spill(s, 3, sp_tmp);
     /* A pair's host address goes in its own register: Lfull needs the guest one again. When that is A, T
        (free after the addend) holds it instead, unless T stands in for Rt. */
     int host = A;
@@ -1533,14 +1552,14 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         if (!op.vec && is_stolen(op.rt)) win = 0;
         else host = T;
     }
-    uint32_t win_full = 0, win_skip = 0;
+    uint32_t win_cbnz = 0, win_access = 0, win_adr = 0;
     if (win) {
         put(e, UBFM_X(U, addr, (uint32_t)win_bits, 63)); /* lsr U, addr, #bits */
-        win_skip = e->n;
-        put(e, CBZ_X(U)); /* to the window access, over Lfull */
-        win_full = e->n;
-    }
-    if (!role) {
+        win_cbnz = e->n;
+        put(e, CBNZ_X(U)); /* not-taken branch to cold Lfull */
+        put(e, LDR_X(T, 28, HV_CPU_WIN_BASE));
+        win_access = e->n;
+    } else if (!role) {
     int32_t tlb = put_tlb_slot(e, T, addr, el_idx);
     if (op.store) put(e, LDP_X_S(T, U, T, tlb + 8)); /* T = addend (+8), U = write_tag (+16) */
     else put(e, LDP_X_S(U, T, T, tlb));              /* U = read_tag (+0), T = addend (+8) */
@@ -1568,14 +1587,6 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                      .retry = retry, .rflags = rflags,
                      .flags = (can_refill ? 1u << 9 : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3});
     slow = e->nool - 1;
-    }
-    uint32_t win_join = 0;
-    if (win) {
-        win_join = e->n;
-        put(e, B_OP); /* Lfull's way to the access */
-        link_here(e, win_skip, e->in_cold);
-        put(e, LDR_X(T, 28, HV_CPU_WIN_BASE));
-        plink(e, win_join, e->in_cold, e->n, e->in_cold);
     }
     /* Single loads and stores take [addr, addend] directly (T holds addend); the rest want the host address in host. */
     int reg_offset = op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_LITERAL || op.kind == HV_MEM_LDRA;
@@ -1649,9 +1660,9 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         break;
     }
     put(e, out);
-    if (win) { /* adr xzr, Lfull: executes as nothing; the fault handler reads where it points */
-        int64_t off = ((int64_t)win_full - (int64_t)e->n) * 4;
-        put(e, 0x10000000u | ((uint32_t)off & 3) << 29 | ((uint32_t)(off >> 2) & 0x7ffff) << 5 | 31u);
+    if (win) { /* adr xzr, Lfull_cold: executes as nothing; the fault handler reads where it points */
+        win_adr = e->n;
+        put(e, 0x1000001fu);
     }
 
     if (rmw) {
@@ -1682,7 +1693,36 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         if (base_stolen && !sp_base) put(e, STR_X(T, 28, slot_of(op.rn)));
     }
     unspill(e, s, 3);
-    if (slow != ~0u) e->ool[slow].join = e->n;
+    if (win) {
+        uint32_t win_join_hot = e->n;
+        cold_on(e);
+        uint32_t cold_full = e->n;
+        plink(e, win_cbnz, 0, cold_full, 1);
+        plink(e, win_adr, 0, cold_full, 1);
+        int32_t tlb = put_tlb_slot(e, T, addr, el_idx);
+        if (op.store) put(e, LDP_X_S(T, U, T, tlb + 8));
+        else put(e, LDP_X_S(U, T, T, tlb));
+        put(e, SUB_X(U, addr, U));
+        if (op.bytes > HV_TLB_ADJ + 1) put_add_imm(e, U, U, op.bytes - 1 - HV_TLB_ADJ);
+        put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
+        put(e, CBNZ_X(U));
+        int can_refill = op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64;
+        uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
+        put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
+                         .recheck = hv_knob[HV_K_RECHECK] && op.bytes <= HV_TLB_ADJ, .addr = (uint8_t)addr,
+                         .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
+                         .retry = cold_full, .rflags = rflags,
+                         .flags = (can_refill ? 1u << 9 : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3});
+        slow = e->nool - 1;
+        put(e, B_OP);
+        plink(e, e->n - 1, 1, win_access, 0);
+        e->ool[slow].join = e->n;
+        put(e, B_OP);
+        plink(e, e->n - 1, 1, win_join_hot, 0);
+        cold_off(e);
+    } else if (slow != ~0u) {
+        e->ool[slow].join = e->n;
+    }
 }
 
 /* DC ZVA: zero the 64-byte block holding Xt, on the host's own copy when the
