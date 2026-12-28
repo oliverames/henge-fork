@@ -472,11 +472,11 @@ static uint64_t cross_addend(Emit *e, uint64_t target) {
     if (off < 0) off = getenv("HV_NO_XCHAIN") != NULL;
     HvCpu *cpu = hv_self;
     if (off || !cpu || e->no_ijc || !e->m->chain) return 0;
-    /* This CPU's TLB first: an entry there is the mapping now. */
-    int table = !(e->flags & HV_BLOCK_EL1) ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1;
-    const HvTlbEntry *te = hv_tlb_ent(cpu, (target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+    /* Dedicated iTLB (table 3) first: an entry there is the mapping now. */
+    uint64_t el = (e->flags & HV_BLOCK_EL1) ? 1ull : 0ull;
+    const HvTlbEntry *te = hv_tlb_ent(cpu, (target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 3);
     uint64_t tpage = target & ~((1ull << HV_TLB_PAGE_BITS) - 1);
-    if (te->exec_tag == hv_exec_key(tpage, te->addend)) return (uint64_t)te->addend;
+    if (te->exec_tag == hv_exec_key(tpage | el, te->addend)) return (uint64_t)te->addend;
     HvWalk w;
     hv_mmu_walk(cpu, target, HV_ACC_EXEC, (e->flags & HV_BLOCK_EL1) ? 1 : 0, &w);
     if (w.fsc || w.block_size < (1ull << HV_TLB_PAGE_BITS)) return 0;
@@ -542,18 +542,18 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     }
     uint32_t to_miss = ~0u;
     if (xa) {
-        /* The target page's fetch tag: its VA and addend, against what they were.
-           Entry `code` sits at x28 - (code + 1) * 32, and exec_tag is at +24 inside it. */
-        int table = !(e->flags & HV_BLOCK_EL1) ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1;
-        uint32_t code = hv_tlb_code((uint32_t)(target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+        /* The target page's fetch tag in the dedicated iTLB (table 3): its VA|el and addend,
+           against what they were. Entry `code` sits at x28 - (code + 1) * 32, exec_tag at +24. */
+        uint64_t el = (e->flags & HV_BLOCK_EL1) ? 1ull : 0ull;
+        uint32_t code = hv_tlb_code((uint32_t)(target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 3);
         uint32_t down = (((code + 1u) * 32u) + 4095u) & ~4095u;
         uint32_t pos = down - (code + 1u) * 32u + 24u;
         put(e, 0xd1400000u | (down >> 12) << 10 | 28 << 5 | 7);  /* sub x7, x28, #down */
         put(e, LDR_X(7, 7, pos));
-        put_lit(e, 15, hv_exec_key(target & ~((1ull << HV_TLB_PAGE_BITS) - 1), (int64_t)xa));
+        put_lit(e, 15, hv_exec_key((target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | el, (int64_t)xa));
         put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);            /* eor x7, x7, x15 */
         to_miss = e->n;
-        put(e, CBNZ_X(7));                                      /* not mapped so now: the branch cache */
+        put(e, CBNZ_X(7));                                      /* not mapped so now: refill iTLB / branch cache */
     }
     /* Chaining rewrites this B to go straight to the target block (one aligned
        B may be rewritten while other CPUs run it); until then, or when the

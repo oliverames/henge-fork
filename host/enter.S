@@ -555,11 +555,26 @@ _hv_chain_slot_thunk:
     ldr x15, [x15, #8]
     b _hv_exit_thunk
 
-// hv_xjump_slot_thunk: exit x7 goes to a page that is not mapped as it was.
+// hv_xjump_slot_thunk: exit x7 missed its iTLB exec_tag check. Refill iTLB (and jump
+// straight to the chained block if the page mapping still matches) so subsequent calls
+// take the direct B instead of looping through the IJC forever.
 _hv_xjump_slot_thunk:
+    str x7, [x28, #0x130]         // spill[3]: free at a block's end
+    BEFORE_C
+    mov w1, w7
+    bl _hv_xjump_refill
+    AFTER_C
+    cbz x6, 1f
+    tbz x6, #0, 2f
+    bic x6, x6, #1
+    isb
+2:  br x6
+1:  ldr x7, [x28, #0x130]
     ldr x15, [x28, #CPU_SLOT_INFO]
-    add x7, x15, x7, lsl #4
-    b _hv_xjump_thunk
+    add x15, x15, x7, lsl #4
+    ldr x15, [x15, #8]
+    str xzr, [x28, #CPU_MISS_SITE]
+    b _hv_exit_thunk
 
 // hv_ret_miss_thunk: to the guest VA in x15 through the branch cache of a block with flags x7.
 _hv_ret_miss_thunk:

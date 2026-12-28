@@ -72,6 +72,7 @@ void hv_ijc_fill(HvCpu *cpu, struct HvBlock *b);
 int hv_ijc_fill_checked(HvCpu *cpu, struct HvBlock *b); /* only if the TLB still maps it (0: not cached) */
 void *hv_ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags);
 void *hv_ijc_resolve_asm(HvCpu *cpu, uint64_t va, uint32_t flags); /* bit 0 set if caller must run ISB */
+void *hv_xjump_refill(HvCpu *cpu, uint32_t slot_idx);              /* refill iTLB on cross-page exec_tag miss */
 /* Another CPU's TLBI of one page: drop target's entries for it from here. 1 if
    that is enough (no page walk of target's raced it), 0 if target must do it
    itself and be waited for. Its branch cache is still target's own business. */
