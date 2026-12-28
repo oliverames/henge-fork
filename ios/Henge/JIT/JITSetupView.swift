@@ -316,6 +316,7 @@ struct JITSetupFlow: View {
                       done: jit.prepared || attached)
                 point(2, "Tap **Enable JIT**. Henge's helper attaches and a Mac can start.", done: attached)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(16).hengeCard()
 
             if jit.busy {
@@ -324,21 +325,51 @@ struct JITSetupFlow: View {
                     Text(jit.status ?? "Working…").font(.system(size: 14)).foregroundStyle(Theme.text)
                     Spacer(minLength: 0)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(16).hengeCard(high: true)
             } else if attached {
-                outcome("JIT is on. a Mac can start.", ok: true)
+                outcome("JIT is on. A Mac can start.", ok: true)
             } else if let error = jit.error {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 12) {
                     outcome(error, ok: false)
-                    if jit.advice?.actions.contains(.pairAgain) == true {
-                        Button(OnDevicePairing.isSupported ? "Pair again" : "Import a new pairing file") {
-                            path = [OnDevicePairing.isSupported ? .pairOnDevice : .importFile]
+                    let showPair = jit.advice?.actions.contains(.pairAgain) == true
+                    let showVPN = jit.advice?.actions.contains(.connectLocalDevVPN) == true
+                    if showPair || showVPN {
+                        VStack(spacing: 0) {
+                            if showPair {
+                                Button {
+                                    path = [OnDevicePairing.isSupported ? .pairOnDevice : .importFile]
+                                } label: {
+                                    HStack {
+                                        Text(OnDevicePairing.isSupported ? "Pair again" : "Import a new pairing file")
+                                        Spacer()
+                                        Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.textDim)
+                                    }
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(Theme.accent)
+                                    .padding(.horizontal, 16).padding(.vertical, 13)
+                                    .contentShape(Rectangle())
+                                }
+                            }
+                            if showPair && showVPN {
+                                Divider().padding(.leading, 16)
+                            }
+                            if showVPN {
+                                Button { LocalDevVPN.open() } label: {
+                                    HStack {
+                                        Text(LocalDevVPN.actionTitle)
+                                        Spacer()
+                                        Image(systemName: "arrow.up.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.textDim)
+                                    }
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(Theme.accent)
+                                    .padding(.horizontal, 16).padding(.vertical, 13)
+                                    .contentShape(Rectangle())
+                                }
+                            }
                         }
-                        .font(.system(size: 14, weight: .semibold))
-                    }
-                    if jit.advice?.actions.contains(.connectLocalDevVPN) == true {
-                        Button(LocalDevVPN.actionTitle) { LocalDevVPN.open() }
-                            .font(.system(size: 14, weight: .semibold))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .hengeCard()
                     }
                 }
             } else if let status = jit.status {
@@ -503,7 +534,7 @@ struct JITSetupFlow: View {
         @ViewBuilder content: () -> Content,
         @ViewBuilder actions: () -> Actions) -> some View {
         ZStack {
-            Theme.backdrop
+            Theme.backdrop.ignoresSafeArea()
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     Image(systemName: symbol)
@@ -516,13 +547,15 @@ struct JITSetupFlow: View {
                         .fixedSize(horizontal: false, vertical: true)
                     content()
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 22).padding(.top, 8).padding(.bottom, 24)
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 12) { actions() }
+                .frame(maxWidth: .infinity)
                 .padding(.horizontal, 22).padding(.top, 10).padding(.bottom, 16)
-                .background(Theme.backdrop)
+                .background(Theme.backdrop.ignoresSafeArea(edges: [.bottom, .leading, .trailing]))
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
