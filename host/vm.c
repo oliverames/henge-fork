@@ -41,6 +41,7 @@ static os_unfair_lock display_lock = OS_UNFAIR_LOCK_INIT;
 static CFTypeRef display_layer;
 static int display_layer_set;
 static _Atomic(HvPvgLite *) display_pvg; /* published only when the board is ready */
+static _Atomic int vm_thermal_state;
 static HvDisk disk = {.fd = -1, .wfd = -1}, aux = {.fd = -1, .wfd = -1};
 static int machine_created, signals_installed;
 static uint64_t boot_args_offset;
@@ -289,6 +290,31 @@ uint64_t hv_vm_gpu_frames(void) {
     return pvg ? hv_pvg_lite_gpu_frames(pvg) : 0;
 }
 
+static int thermal_governor_enabled(void) {
+    const char *env = getenv("HV_THERMAL_GOVERNOR");
+    if (env && *env) return atoi(env) != 0;
+#if TARGET_OS_IPHONE
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+static int thermal_hz_div_for_state(int state) {
+    if (!thermal_governor_enabled()) return 1;
+    return state >= 2 ? 2 : 1;
+}
+
+void henge_vm_set_thermal(int state) {
+    if (state < 0) state = 0;
+    if (state > 3) state = 3;
+    atomic_store_explicit(&vm_thermal_state, state, memory_order_release);
+    os_unfair_lock_lock(&display_lock);
+    HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
+    if (pvg) hv_pvg_lite_set_thermal_hz_div(pvg, thermal_hz_div_for_state(state));
+    os_unfair_lock_unlock(&display_lock);
+}
+
 int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     if (machine_created) return fail(err, errlen, "The previous machine has not been released.");
     if (primary_started) {
@@ -372,6 +398,10 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     // never overwrite a monitor change made while the board was being built.
     os_unfair_lock_lock(&display_lock);
     if (display_layer_set && board.pvg) hv_pvg_lite_set_layer(board.pvg, (void *)display_layer);
+    if (board.pvg) {
+        int state = atomic_load_explicit(&vm_thermal_state, memory_order_acquire);
+        hv_pvg_lite_set_thermal_hz_div(board.pvg, thermal_hz_div_for_state(state));
+    }
     atomic_store_explicit(&display_pvg, board.pvg, memory_order_release);
     os_unfair_lock_unlock(&display_lock);
     atomic_store(&input_stopping, 0);
@@ -494,26 +524,42 @@ void hv_vm_prepare_cpu_thread(void) {
     pthread_sigmask(SIG_BLOCK, &set, NULL);
 }
 
-/* iOS parks default-QoS threads on efficiency cores readily; the guest's CPUs are what the user waits on. */
-void hv_vm_cpu_qos(void) {
+/* iOS parks default-QoS threads on efficiency cores readily; the guest's CPUs are what the user waits on.
+   On iOS with > 2 vCPUs, default ("asym") puts vCPUs 0-1 at USER_INITIATED (the 2 P-cores for foreground
+   UI/JS) and vCPUs 2+ at UTILITY (the E-cores for background macOS daemons) to reduce SoC heat and P-core
+   preemption. Explicit HV_QOS=ui|init|default overrides all vCPUs identically for A/B testing. */
+void hv_vm_cpu_qos_index(uint32_t cpu_idx, int total_cpus) {
     hv_vm_prepare_cpu_thread();
-    /* HV_QOS=ui|init|default (testing): the class the guest's CPUs run at. */
     const char *q = getenv("HV_QOS");
 #if TARGET_OS_IPHONE
     qos_class_t c = QOS_CLASS_USER_INITIATED;
+    if (!q || !*q || !strcmp(q, "asym")) {
+        if (total_cpus > 2 && cpu_idx >= 2) c = QOS_CLASS_UTILITY;
+    } else if (!strcmp(q, "ui")) {
+        c = QOS_CLASS_USER_INTERACTIVE;
+    } else if (!strcmp(q, "init")) {
+        c = QOS_CLASS_USER_INITIATED;
+    } else if (!strcmp(q, "default")) {
+        c = QOS_CLASS_DEFAULT;
+    }
 #else
     qos_class_t c = QOS_CLASS_DEFAULT;
-#endif
     if (q && !strcmp(q, "ui")) c = QOS_CLASS_USER_INTERACTIVE;
     else if (q && !strcmp(q, "init")) c = QOS_CLASS_USER_INITIATED;
     else if (q && !strcmp(q, "default")) c = QOS_CLASS_DEFAULT;
+    else if (q && !strcmp(q, "asym")) c = (total_cpus > 2 && cpu_idx >= 2) ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED;
+#endif
     if (c != QOS_CLASS_DEFAULT) pthread_set_qos_class_self_np(c, 0);
+}
+
+void hv_vm_cpu_qos(void) {
+    hv_vm_cpu_qos_index(0, ncpus);
 }
 
 /* CPUs 1 and up: run whenever PSCI CPU_ON starts them; the machine stops with CPU 0. */
 static void *secondary_thread(void *arg) {
     HvCpu *c = arg;
-    hv_vm_cpu_qos();
+    hv_vm_cpu_qos_index(c->index, ncpus);
     int r = hv_run(c);
     if (!c->halted)
         fprintf(stderr, "hengevm: cpu %u stopped (%s) at pc %llx el%u\n", c->index, hv_vm_reason_name(r),
@@ -675,7 +721,7 @@ int hv_vm_continue(void) {
 
 static void *cpu0_thread(void *unused) {
     (void)unused;
-    hv_vm_cpu_qos();
+    hv_vm_cpu_qos_index(0, ncpus);
     int r = hv_vm_run_cpu0();
     if (atomic_load(&cpus[0].halted) == HV_HALT_SAVE && hv_vm_finish_pause() == 0) return NULL;
     pthread_mutex_lock(&pause_mu);

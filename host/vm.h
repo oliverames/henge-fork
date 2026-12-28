@@ -75,6 +75,9 @@ int hv_vm_start(int cpu0, void (*on_exit)(int reason));
 void hv_vm_prepare_cpu_thread(void);
 /* That, and the scheduling class the guest's CPUs run at. */
 void hv_vm_cpu_qos(void);
+void hv_vm_cpu_qos_index(uint32_t cpu_idx, int total_cpus);
+/* Host thermal state (0=nominal, 1=fair, 2=serious, 3=critical) for proactive pacing. Any thread. */
+void henge_vm_set_thermal(int state);
 /* Run CPU 0 on the calling thread (what hv_vm_start does on its own thread); returns its exit reason. */
 int hv_vm_run_cpu0(void);
 /* Stop at the next block; the CPUs' threads end. */

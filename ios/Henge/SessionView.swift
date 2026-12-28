@@ -1,6 +1,9 @@
 import SwiftUI
 import GameController
 
+@_silgen_name("henge_vm_set_thermal")
+private func henge_vm_set_thermal(_ state: Int32)
+
 /// A running Mac. Upright, its screen sits above a trackpad; on its side the screen fills the device
 /// and is its own trackpad. Zoomed in, the screen fills the device either way and follows the pointer.
 /// A keyboard, trackpad or mouse attached to an iPad works throughout.
@@ -787,6 +790,8 @@ struct SessionView: View {
         zoomCentre = CGPoint(x: 0.5, y: 0.5)
         map = nil
         showWallpaperTip = false
+        thermalState = .nominal
+        henge_vm_set_thermal(0)
         while henge_vm_state() == 3 && !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
@@ -890,6 +895,7 @@ struct SessionView: View {
             let heat = ProcessInfo.processInfo.thermalState
             if heat.rawValue != thermalState.rawValue {
                 thermalState = heat
+                henge_vm_set_thermal(Int32(heat.rawValue))
                 HengeLog.log("session", "thermal state: \(Self.thermalLabel(heat))")
             }
             if nextState == 2 {

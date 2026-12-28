@@ -108,6 +108,9 @@ struct HvPvgLite {
     int external; /* HV_PVG_EXTERNAL=1: answer as an external display (no rounded corners), read once per machine */
     uint64_t mapper_seen;    /* mapper entries handed over already (their unmaps given to Metal) */
     uint32_t mapper_waiting; /* mapper completions waiting for the GPU (do_mapper) */
+    uint32_t base_hz;        /* configured display refresh rate (HV_HZ, default 60) */
+    _Atomic int thermal_hz_div; /* 1 = full rate, >1 = thermal swap/vblank cadence divider */
+    _Atomic uint64_t next_swap_tick; /* earliest 24 MHz host tick for next paced swap */
 };
 
 /* What the guest's GetDeviceInfo asks for: key, value pairs, as the framework
@@ -209,6 +212,22 @@ void hv_pvg_lite_set_mode(uint32_t width, uint32_t height) {
     if (atomic_exchange(&display_size, want) != want) atomic_fetch_add(&display_gen, 1);
 }
 
+static uint32_t pvg_base_hz(void) {
+    const char *hz = getenv("HV_HZ");
+    int v = hz ? atoi(hz) : 0;
+    return v > 0 ? (uint32_t)v : 60;
+}
+
+void hv_pvg_lite_set_thermal_hz_div(HvPvgLite *lite, int div) {
+    if (!lite) return;
+    if (div < 1) div = 1;
+    int prev = atomic_exchange_explicit(&lite->thermal_hz_div, div, memory_order_acq_rel);
+    if (prev != div) {
+        if (div == 1) atomic_store_explicit(&lite->next_swap_tick, 0, memory_order_release);
+        fprintf(stderr, "hengevm: pvg-lite: thermal display pacing div=%d (base %u Hz)\n", div, lite->base_hz);
+    }
+}
+
 /* The mode list and what goes with it, as the guest reads it: physical size, then the mode list at its rate. */
 static void display_put_modes(uint8_t *d, uint32_t w, uint32_t h) {
 #define PUT32(off, v) (*(uint32_t *)(d + (off)) = (uint32_t)(v))
@@ -224,8 +243,7 @@ static void display_put_modes(uint8_t *d, uint32_t w, uint32_t h) {
     PUT32(0x4c, 0xffffffffu);
     d[0x50] = (ppmm >= 5.0f) ? 2 : 1;
     *(uint64_t *)(d + 0x58) += 1; /* configEpoch */
-    const char *hz = getenv("HV_HZ");
-    uint32_t r = hz && atoi(hz) > 0 ? (uint32_t)atoi(hz) : 60;
+    uint32_t r = pvg_base_hz();
     typedef struct { uint32_t w, h; } Mode;
     Mode modes[8];
     uint32_t n = 0;
@@ -803,6 +821,21 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
             }
         }
         if (blocked) break;
+        uint32_t op = hdr[0] & 0xffff;
+        uint64_t swap_next_due = 0;
+        if (op == 8) {
+            int div = atomic_load_explicit(&p->thermal_hz_div, memory_order_acquire);
+            if (div > 1 && p->base_hz >= 60) {
+                uint64_t period = (24000000ull * (uint64_t)div) / p->base_hz;
+                uint64_t now = mach_absolute_time();
+                uint64_t next = atomic_load_explicit(&p->next_swap_tick, memory_order_relaxed);
+                if (next && now < next) {
+                    p->chan_pending |= 1u << ch;
+                    break;
+                }
+                swap_next_due = (next && now - next < period) ? next + period : now + period;
+            }
+        }
         uint32_t *copy = NULL;
         if (p->metal) {
             /* Too much waiting there, or no memory for more: the rest stays in the ring for a later poll. */
@@ -814,6 +847,7 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
             ring_read(p, table, size, rd, copy, hdr[1]);
             memcpy(copy, hdr, sizeof hdr); /* as checked above, whatever the ring says by now */
         }
+        if (swap_next_due) atomic_store_explicit(&p->next_swap_tick, swap_next_due, memory_order_relaxed);
         channel_command(p, table, size, rd, hdr);
         p->submitted[ch] = hdr[2];
         if (copy) {
@@ -1001,6 +1035,9 @@ HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_
     p->log = getenv("HV_PVG_LITE_LOG") != NULL;
     p->tally = getenv("HV_PVG_TALLY") != NULL;
     p->external = getenv("HV_PVG_EXTERNAL") && atoi(getenv("HV_PVG_EXTERNAL"));
+    p->base_hz = pvg_base_hz();
+    atomic_init(&p->thermal_hz_div, 1);
+    atomic_init(&p->next_swap_tick, 0);
     hv_machine_add_mmio(m, gfx_pa, 0x10000, p, gfx_read, gfx_write, "gfx");
     hv_machine_add_mmio(m, iosfc_pa, 0x10000, p, iosfc_read, iosfc_write, "iosurface");
     return p;
@@ -1053,6 +1090,7 @@ int hv_pvg_lite_set_state(HvPvgLite *p, const void *in, size_t len) {
     p->draining = s->draining, p->stamps_pending = s->stamps_pending;
     p->root_pending = s->root_pending, p->iosfc_pending = s->iosfc_pending, p->old_driver = s->old_driver;
     p->display_pa = s->display_pa, p->swaps = s->swaps;
+    atomic_store_explicit(&p->next_swap_tick, 0, memory_order_relaxed);
     memcpy(p->submitted, s->submitted, sizeof s->submitted);
     memcpy(p->barrier_waits, s->barrier_waits, sizeof s->barrier_waits);
     memcpy(p->task_root, s->task_root, sizeof s->task_root);
