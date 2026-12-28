@@ -620,8 +620,11 @@ int main(void) {
             }
         }
         /* User-only switch flush clears user TLB and walk cache while keeping kernel entries valid,
-           and hv_tlb_check_kernel detects stale kernel TLB entries. */
-        uint64_t kva = 0xffffffc012340000ull, uva = 0x100004000ull;
+           and hv_tlb_check_kernel detects stale kernel TLB entries. Map to real RAM inside PT_PA so
+           tlb_fill and itlb_fill actually install TLB entries. */
+        uint64_t kva = 0xffffffc012348000ull, uva = 0x10000c000ull;
+        uint64_t *kva_leaf = map(r1a, 14, 39, kva, 3, PT_PA | PAGE | AF, 0);
+        map(r0b, 14, 48, uva, 3, (PT_PA + 0x4000) | PAGE | AF | AP(1), 0);
         hv_tlb_refill(&cpu, uva, (1u << 9) | (0u << 1) | (7u << 3));
         hv_tlb_refill(&cpu, kva, (1u << 9) | (1u << 1) | (7u << 3));
         hv_tlb_flush_user_all(&cpu);
@@ -640,6 +643,31 @@ int main(void) {
         checks++;
         if (hv_tlb_refill(&cpu, kva + 0x3ff8, (1u << 10) | (1u << 9) | (1u << 1) | (7u << 3)) != 0) {
             printf("  FAIL aligned refill rejected aligned address in last 15 bytes\n");
+            failures++;
+        }
+        /* Dedicated iTLB (table 3): a data fill on the same slot must not evict an executable page. */
+        uint64_t fetch_pa = 0;
+        uint32_t fetch_avail = 0;
+        cpu.el = 1;
+        const uint32_t *fp = hv_mmu_fetch(&cpu, kva, &fetch_pa, &fetch_avail);
+        checks++;
+        if (!fp || fetch_pa != PT_PA) {
+            printf("  FAIL dedicated iTLB initial fetch failed\n");
+            failures++;
+        }
+        hv_tlb_refill(&cpu, kva, (1u << 9) | (1u << 1) | (7u << 3));
+        uint64_t walks_before = m.stats.fetch_walks;
+        fp = hv_mmu_fetch(&cpu, kva, &fetch_pa, &fetch_avail);
+        checks++;
+        if (!fp || m.stats.fetch_walks != walks_before) {
+            printf("  FAIL data TLB refill evicted dedicated iTLB entry\n");
+            failures++;
+        }
+        /* Repointing kva without flushing must be caught by hv_tlb_check_kernel. */
+        *kva_leaf = (PT_PA + 0x8000) | PAGE | AF;
+        checks++;
+        if (hv_tlb_check_kernel(&cpu) == 0) {
+            printf("  FAIL hv_tlb_check_kernel missed stale kernel mapping\n");
             failures++;
         }
 

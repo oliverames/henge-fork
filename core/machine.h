@@ -238,6 +238,7 @@ typedef struct HvPerCpu {
     uint64_t wc_tcr;
     uint32_t wc_gen, wc_seen_gen;
     uint64_t seen_pub_seq;   /* last m->jit_pub_seq this CPU synchronized with ISB */
+    uint64_t seg_hits[HV_JIT_MAX_SEGS]; /* per-CPU block resolution hits per JIT segment (no cross-CPU atomic ping-pong) */
 } HvPerCpu;
 
 enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
@@ -313,7 +314,6 @@ typedef struct HvMachine {
     uint32_t tseg_head[HV_JIT_MAX_SEGS];
     uint32_t seg_tchains[HV_JIT_MAX_SEGS]; /* live incoming chained exits per target JIT segment */
     uint32_t seg_age[HV_JIT_MAX_SEGS], evict_seq;
-    uint64_t seg_hits[HV_JIT_MAX_SEGS];    /* recent block resolution hits per JIT segment (decayed on eviction) */
     uint32_t *seg_slots[HV_JIT_MAX_SEGS];
     uint32_t seg_slots_len[HV_JIT_MAX_SEGS], seg_slots_cap[HV_JIT_MAX_SEGS];
     uint32_t slot_trash_head; /* lock-free singly linked list through slot_xnext for aborted/discarded translations */

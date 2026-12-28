@@ -288,9 +288,16 @@ static int put_mov_imm(Emit *e, int reg, uint64_t value, int max) {
    (nearly all addresses, user and kernel) can be built in the register instead, in as many words: HV_MOVIMM=1
    (off: no measured gain on the Mac mix, 2026-11-08). */
 static void put_lit(Emit *e, int reg, uint64_t value) {
-    if (hv_knob[HV_K_MOVIMM] && put_mov_imm(e, reg, value, 3)) return;
-    e->pool[e->npool] = value;
-    e->fix[e->nfix++] = (LitFix){e->n, FIX_LDR, e->npool++, (uint8_t)(e->in_cold && !e->flat)};
+    /* 1-instruction MOVZ/MOVN has the same 4-byte code size as LDR literal with 0 pool bytes and 0 D-cache load. */
+    if (put_mov_imm(e, reg, value, hv_knob[HV_K_MOVIMM] ? 3 : 1)) return;
+    uint32_t idx = e->npool;
+    for (uint32_t i = 0; i < e->npool; i++)
+        if (e->pool[i] == value) {
+            idx = i;
+            break;
+        }
+    if (idx == e->npool) e->pool[e->npool++] = value;
+    e->fix[e->nfix++] = (LitFix){e->n, FIX_LDR, idx, (uint8_t)(e->in_cold && !e->flat)};
     put(e, 0x58000000u | reg);
 }
 
@@ -2917,8 +2924,9 @@ static int group_op(const HvMemOp *op) {
 
 static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {
     e->ngrp = 0;
-    memset(e->gid, -1, sizeof e->gid);
-    memset(e->is_gend, 0, sizeof e->is_gend);
+    uint32_t clear_n = max < HV_MAX_BLOCK_INSNS ? max : HV_MAX_BLOCK_INSNS;
+    memset(e->gid, -1, clear_n * sizeof e->gid[0]);
+    memset(e->is_gend, 0, clear_n * sizeof e->is_gend[0]);
     if (e->nogroup || e->slow_mem) return;
     /* HV_WINDOW_NOGROUP: user blocks leave every access to the window (an A/B against grouping's one TLB check). */
     static int win_nogroup = -1;
@@ -3159,10 +3167,30 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
 static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t max, int nogroup);
 
 int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *guest, uint32_t avail) {
-    /* Another CPU may write these words meanwhile, and a word is looked at more than once (planned,
-       then translated, then copied): all of it works on one reading. */
-    uint32_t code[HV_MAX_BLOCK_INSNS], max = avail < HV_MAX_BLOCK_INSNS ? avail : HV_MAX_BLOCK_INSNS;
-    for (uint32_t i = 0; i < max; i++) code[i] = __atomic_load_n(&guest[i], __ATOMIC_RELAXED);
+    /* Snapshot only up to the first unconditional block-ending instruction (average 5-8 insns
+       instead of copying all 128 insns / 8 cache lines from guest RAM). */
+    uint32_t code[HV_MAX_BLOCK_INSNS], limit = avail < HV_MAX_BLOCK_INSNS ? avail : HV_MAX_BLOCK_INSNS, max = 0;
+    int sb = superblocks();
+    uint64_t page = b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
+    while (max < limit) {
+        uint32_t insn = __atomic_load_n(&guest[max], __ATOMIC_RELAXED);
+        code[max++] = insn;
+        uint64_t next_pc = b->va + 4ull * max;
+        if (next_pc == m->stop_pc || next_pc == m->stop_pc2) break;
+        HvInsnKind k = hv_classify(insn);
+        if (k == HV_INSN_BRANCH_REG || k == HV_INSN_ERET || k == HV_INSN_WAIT || k == HV_INSN_UNDEFINED) break;
+        if (k == HV_INSN_BRANCH) {
+            int cond = (insn & 0x7c000000) != 0x14000000 &&
+                       ((insn & 0xff000000) != 0x54000000 || (insn & 0xf) < 14);
+            if (!sb || !cond || (next_pc & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != page || max >= 48) break;
+        } else if (k == HV_INSN_BARRIER) {
+            if (((insn >> 5) & 7) == 6) break; /* ISB */
+        } else if (k == HV_INSN_EXCEPTION) {
+            if (!((insn & 0xffe0001f) == 0xd4000002 && (b->flags & HV_BLOCK_EL1))) break;
+        } else if ((b->flags & HV_BLOCK_FPOFF) && is_fp_insn(insn)) {
+            break;
+        }
+    }
     /* HV_GROUPS=1: group accesses (off by default: measured no faster, and the
        plain copies make the code about 15% bigger, so the JIT region fills sooner). */
     if (hv_knob[HV_K_GROUPS]) {

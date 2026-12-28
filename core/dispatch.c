@@ -57,7 +57,7 @@ void hv_flush_blocks(HvMachine *m) {
     m->slot_trash_head = 0;
     memset(m->tseg_head, 0, sizeof m->tseg_head);
     memset(m->seg_tchains, 0, sizeof m->seg_tchains);
-    memset(m->seg_hits, 0, sizeof m->seg_hits);
+    for (int i = 0; i < HV_MAX_CPUS; i++) memset(m->percpu[i].seg_hits, 0, sizeof m->percpu[i].seg_hits);
     memset(m->seg_age, 0, sizeof m->seg_age);
     m->evict_seq = 0;
     for (int i = 0; i < HV_JIT_MAX_SEGS; i++) m->seg_slots_len[i] = 0;
@@ -101,15 +101,19 @@ void hv_evict_blocks(HvMachine *m) {
         uint32_t best_age = ~0u;
         for (uint32_t s = 0; s < r->nseg; s++) {
             if (m->evict_seq - m->seg_age[s] < min_age) continue;
-            uint64_t score = m->seg_hits[s] + (uint64_t)m->seg_tchains[s] * 4ull;
+            uint64_t hits = 0;
+            for (int c = 0; c < m->ncpus; c++) hits += m->percpu[c].seg_hits[s];
+            uint64_t score = hits + (uint64_t)m->seg_tchains[s] * 4ull;
             if (score < best_score || (score == best_score && m->seg_age[s] < best_age)) {
                 best_score = score;
                 best_age = m->seg_age[s];
                 seg = s;
             }
         }
-        for (uint32_t s = 0; s < r->nseg; s++) m->seg_hits[s] >>= 1;
-        m->seg_hits[seg] = 0;
+        for (int c = 0; c < m->ncpus; c++) {
+            for (uint32_t s = 0; s < r->nseg; s++) m->percpu[c].seg_hits[s] >>= 1;
+            m->percpu[c].seg_hits[seg] = 0;
+        }
         m->seg_tchains[seg] = 0;
         m->seg_age[seg] = ++m->evict_seq;
         hv_jit_evict_seg(r, seg);
@@ -120,13 +124,13 @@ void hv_evict_blocks(HvMachine *m) {
     const uint32_t *lo = r->base + (size_t)seg * r->seg_words, *hi = lo + r->seg_words;
 #define GONE(p) ((const uint32_t *)(uintptr_t)(p) >= lo && (const uint32_t *)(uintptr_t)(p) < hi)
     m->stats.evictions++;
-    reset_retrans();
+    if (m->stats_interval) reset_retrans();
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i]) {
+            /* hv_ijc_reset advances both salts (IJC and ret_tab), making every prior entry unreachable
+               until salt wrap (which clears the tables): skip the multi-tens-of-MB memset here. */
             hv_ijc_reset(m->cpus[i], 0);
             hv_ijc_reset(m->cpus[i], 1);
-            hv_ijc_empty(&m->percpu[i], 0xffff); /* entries of old salts too, as in a flush */
-            hv_ret_clear(m->cpus[i]);
             memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
         }
     /* Phase 0: drop only the blocks in the evicted segment and unlink them from the hash table. */
@@ -379,7 +383,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     uint32_t gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
     HvBlock *b = find(m, h, va, pa, flags, gen);
     if (b) {
-        if (m->jit.seg_words) __atomic_add_fetch(&m->seg_hits[hv_jit_seg_of(m, b->code)], 1, __ATOMIC_RELAXED);
+        if (m->jit.seg_words && cpu->pc_state) cpu->pc_state->seg_hits[hv_jit_seg_of(m, b->code)]++;
         jc[j].va = va, jc[j].b = b;
         return b;
     }
@@ -734,8 +738,9 @@ static int wait_for_interrupt(HvCpu *cpu) {
     if (p->irq_line || p->fiq_line) return 0;
     if (!m->tick) return -1; /* nothing could ever wake us */
     uint64_t now = mach_absolute_time();
-    uint64_t wait_ticks = deadline && deadline > now ? deadline - now : 240000; /* the counter runs at 24 MHz */
-    if (wait_ticks > 240000) wait_ticks = 240000;
+    uint64_t max_wait = cpu->index == 0 ? 240000ull : 6000000ull; /* 10 ms on CPU 0 (device poll); 250 ms on secondaries */
+    uint64_t wait_ticks = deadline && deadline > now ? deadline - now : max_wait; /* the counter runs at 24 MHz */
+    if (wait_ticks > max_wait) wait_ticks = max_wait;
     uint64_t t0 = mach_absolute_time();
     /* Sleep until the next timer event or until a device thread has work for us. */
     hv_big_unlock(m); /* let the other CPUs run while this one sleeps */
@@ -1240,7 +1245,7 @@ static int run_loop(HvCpu *cpu, int one) {
     hv_self = cpu;
     unpark(cpu);
     for (;;) {
-        if (__atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST) || __atomic_load_n(&m->stw_active, __ATOMIC_SEQ_CST)) {
+        if (__atomic_load_n(&m->flush_pending, __ATOMIC_RELAXED) || __atomic_load_n(&m->stw_active, __ATOMIC_RELAXED)) {
             stop_the_world(cpu);
             pending_chain = NULL;
             prev_b = NULL;

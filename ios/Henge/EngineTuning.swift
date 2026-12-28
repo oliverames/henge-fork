@@ -32,8 +32,11 @@ enum EngineTuning {
         if d.bool(forKey: wfiSpinKey) { env["HV_WFI_SPIN"] = "50" }
         if d.object(forKey: fastFlushKey) as? Bool == false { env["HV_FLUSH"] = "0" }
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        // GPU command trace: on while Documents/trace-on exists (it is checked every frame, so it can be toggled live).
-        env["HV_PVG_TRACE_FILE"] = docs.appendingPathComponent("trace-on").path
+        // GPU command trace: only enable polling when Documents/trace-on exists at boot (avoids 10 Hz access()
+        // syscalls and per-pipeline NSString/objc_setAssociatedObject overhead in normal runs).
+        let tracePath = docs.appendingPathComponent("trace-on").path
+        if FileManager.default.fileExists(atPath: tracePath) { env["HV_PVG_TRACE_FILE"] = tracePath }
+        else { unsetenv("HV_PVG_TRACE_FILE") }
         let url = docs.appendingPathComponent("henge-env.txt")
         if let text = try? String(contentsOf: url, encoding: .utf8) {
             for raw in text.split(whereSeparator: \.isNewline) {

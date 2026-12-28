@@ -230,7 +230,7 @@ static void *worker(void *opaque) {
         b->inflight--;
         if (fence) b->fence = 0;
         __atomic_add_fetch(&b->completed, 1, __ATOMIC_RELEASE);
-        pthread_cond_broadcast(&b->done_cv);
+        if (b->fence && b->inflight == 0) pthread_cond_broadcast(&b->done_cv);
         if (fence) pthread_cond_broadcast(&b->cv);
         pthread_mutex_unlock(&b->mu);
         hv_machine_wake(b->vio.m);
@@ -285,7 +285,8 @@ static void notify(HvVirtio *v, int q) {
     if (added) {
         pthread_mutex_lock(&b->mu);
         __atomic_store_n(&b->submitted, next, __ATOMIC_RELEASE);
-        pthread_cond_broadcast(&b->cv);
+        if (added == 1) pthread_cond_signal(&b->cv);
+        else pthread_cond_broadcast(&b->cv);
         pthread_mutex_unlock(&b->mu);
     }
 }

@@ -630,31 +630,71 @@ void hv_ijc_drop_va(HvCpu *cpu, uint64_t va, int asid) {
 }
 
 static void stash_drop_va(HvPerCpu *p, uint64_t va, int asid);
+static void stash_drop_range(HvPerCpu *p, uint64_t va, uint64_t npages, int asid);
+
+/* Clear only the TLB tables that can legally hold `va` (table 0 = EL0 user only; table 2 = PAN=1 kernel only). */
+static inline void tlb_empty_va_tables(HvCpu *cpu, uint32_t idx, int kernel) {
+    if (!kernel) {
+        tlb_empty(cpu, hv_tlb_ent(cpu, idx, 0));
+        tlb_empty(cpu, hv_tlb_ent(cpu, idx, 1));
+        tlb_empty(cpu, hv_tlb_ent(cpu, idx, 3));
+    } else {
+        tlb_empty(cpu, hv_tlb_ent(cpu, idx, 1));
+        tlb_empty(cpu, hv_tlb_ent(cpu, idx, 2));
+        tlb_empty(cpu, hv_tlb_ent(cpu, idx, 3));
+    }
+}
 
 void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
     /* Tagged addresses may sit in any slot's tag byte, so check by the low 56 bits. */
     wc_drop_va(cpu, va);
+    int kernel = (va >> 55) & 1;
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     hv_ijc_drop_va(cpu, va, asid);
-    if (!((va >> 55) & 1)) hv_tlb_stash_drop(cpu, asid), hv_window_drop_range(cpu, va, 1);
-    for (int el = 0; el < 4; el++) {
-        HvTlbEntry *e = hv_tlb_ent(cpu, idx, el);
-        tlb_empty(cpu, e);
-    }
+    if (!kernel) hv_tlb_stash_drop(cpu, asid), hv_window_drop_range(cpu, va, 1);
+    tlb_empty_va_tables(cpu, idx, kernel);
 }
 
 /* One page (a TLBI by VA): as hv_tlb_flush_va_asid, but in the stashes only that page's entries go,
    not every entry of the address space (macOS 27 sends tens of thousands a second, and each made a
-   process refill its whole TLB the next time it ran). */
-void hv_tlb_flush_va_page(HvCpu *cpu, uint64_t va, int asid) {
-    wc_drop_va(cpu, va);
+   process refill its whole TLB the next time it ran). Last-level TLBIs (leaf != 0) cannot invalidate
+   L2 table descriptors so they preserve the WalkCache. */
+void hv_tlb_flush_va_page_leaf(HvCpu *cpu, uint64_t va, int asid, int leaf) {
+    if (!leaf) wc_drop_va(cpu, va);
+    int kernel = (va >> 55) & 1;
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     hv_ijc_drop_va(cpu, va, asid);
-    if (!((va >> 55) & 1) && cpu->pc_state) stash_drop_va(cpu->pc_state, va, asid), hv_window_drop_range(cpu, va, 1);
-    for (int el = 0; el < 4; el++) {
-        HvTlbEntry *e = hv_tlb_ent(cpu, idx, el);
-        tlb_empty(cpu, e);
+    if (!kernel && cpu->pc_state) stash_drop_va(cpu->pc_state, va, asid), hv_window_drop_range(cpu, va, 1);
+    tlb_empty_va_tables(cpu, idx, kernel);
+}
+
+void hv_tlb_flush_va_page(HvCpu *cpu, uint64_t va, int asid) {
+    hv_tlb_flush_va_page_leaf(cpu, va, asid, 0);
+}
+
+/* Small-range TLBI: one coalesced stash/window range drop instead of wiping the whole stash and
+   calling mmap per page. */
+void hv_tlb_flush_va_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid, int leaf) {
+    int kernel = (va >> 55) & 1;
+    uint64_t first = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
+    uint64_t end = va + len;
+    uint64_t npages = ((end - first) + PAGE_MASK) >> HV_TLB_PAGE_BITS;
+    if (!kernel && cpu->pc_state) {
+        stash_drop_range(cpu->pc_state, first, npages, asid);
+        hv_window_drop_range(cpu, first, npages << HV_TLB_PAGE_BITS);
     }
+    for (uint64_t p = first; p < end; p += 1ull << HV_TLB_PAGE_BITS) {
+        if (!leaf) wc_drop_va(cpu, p);
+        hv_ijc_drop_va(cpu, p, asid);
+        tlb_empty_va_tables(cpu, (uint32_t)(p >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), kernel);
+    }
+}
+
+void hv_tlb_flush_asid(HvCpu *cpu, uint16_t asid) {
+    int cur = current_asid(cpu);
+    if (cur == (int)asid || cur < 0) hv_tlb_flush_user(cpu);
+    else wc_clear_half(cpu->pc_state, 0);
+    hv_tlb_stash_drop(cpu, (int)asid);
 }
 
 /* A TLBI by range too big to do page by page in the TLB (which then drops its
@@ -927,18 +967,20 @@ static int ijc_fills_elsewhere(HvCpu *target, uint32_t c1, uint32_t c2, uint64_t
     return 1;
 }
 
-int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
+int hv_tlbi_drop_remote_va_leaf(HvCpu *target, uint64_t va, int asid, int leaf) {
     HvPerCpu *p = target->pc_state;
+    int kernel = (va >> 55) & 1;
     uint32_t s1 = __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST);
     /* mid-walk: it may be about to fill from the old table, unless the walk is of another page (and not a switch's) */
     if ((s1 & 1) && !walks_elsewhere(target, s1, s1, va, 1)) { if (target->m->stats_interval) target->m->stats.race_kind[0]++; return 0; }
     uint32_t c1 = __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST);
     if ((c1 & 1) && !ijc_fills_elsewhere(target, c1, c1, va, 1)) { if (target->m->stats_interval) target->m->stats.race_kind[1]++; return 0; } /* caching a block it may have looked up through the old mapping */
-    if (!((va >> 55) & 1)) stash_drop_va(p, va, asid);
-    wc_bump_remote(target);
+    if (!kernel) stash_drop_va(p, va, asid);
+    if (!leaf) wc_bump_remote(target);
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     int fetched = 0; /* the target may be running code from the page: it must leave and look again */
-    for (int t = 0; t < 4; t++) { /* the slot whatever its tag byte, as hv_tlb_flush_va_asid does */
+    for (int t = 0; t < 4; t++) { /* skip tables that cannot hold this half (table 2 = PAN kernel; table 0 = EL0 user) */
+        if ((!kernel && t == 2) || (kernel && t == 0)) continue;
         HvTlbEntry *e = hv_tlb_ent(target, idx, t);
         uint64_t x = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED), none = empty_tag(target, e);
         if (!hv_tlb_is_none(x) && ((hv_exec_key(x, e->addend) ^ va) & 0x00ffffffffffc000ull) == 0) fetched = 1;
@@ -950,7 +992,7 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
     /* The window's mapping of the page goes after the TLB slots: its fault handler maps a page only while the slot
        is valid, under the window lock, so a map that read the slot before this is undone here, and one after sees
        it gone. */
-    if (!((va >> 55) & 1)) hv_window_drop_range(target, va, 1);
+    if (!kernel) hv_window_drop_range(target, va, 1);
     /* Its cached branch targets in the page too: a cache fill checks the TLB
        entry first (hv_ijc_fill_checked), so one after this sees it gone, and one
        during it changed ijc_seq. */
@@ -966,23 +1008,27 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
     return ok;
 }
 
+int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
+    return hv_tlbi_drop_remote_va_leaf(target, va, asid, 0);
+}
+
 /* hv_tlbi_drop_remote_va for npages pages from va at once (big range TLBIs, HV_RANGE_DROP): one pass over the
    stashes instead of one per page, then each page's TLB slots and cached branch targets, all inside one
    walk_seq/ijc_seq window. Same answers: 1 done, 0 raced (try again), -1 only the target can do it. */
-static void stash_drop_range(HvPerCpu *p, uint64_t va, uint64_t npages, int asid);
-
-int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int asid) {
+int hv_tlbi_drop_remote_range_leaf(HvCpu *target, uint64_t va, uint64_t npages, int asid, int leaf) {
     HvPerCpu *p = target->pc_state;
+    int kernel = (va >> 55) & 1;
     uint32_t s1 = __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST);
     if ((s1 & 1) && !walks_elsewhere(target, s1, s1, va, npages)) { if (target->m->stats_interval) target->m->stats.race_kind[0]++; return 0; }
     uint32_t c1 = __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST);
     if ((c1 & 1) && !ijc_fills_elsewhere(target, c1, c1, va, npages)) { if (target->m->stats_interval) target->m->stats.race_kind[1]++; return 0; }
-    if (!((va >> 55) & 1)) stash_drop_range(p, va, npages, asid);
-    wc_bump_remote(target);
+    if (!kernel) stash_drop_range(p, va, npages, asid);
+    if (!leaf) wc_bump_remote(target);
     int fetched = 0;
     for (uint64_t i = 0; i < npages && i < HV_TLB_SIZE; i++) { /* past HV_TLB_SIZE pages the slots come round again */
         uint32_t idx = (uint32_t)((va >> HV_TLB_PAGE_BITS) + i) & (HV_TLB_SIZE - 1);
         for (int t = 0; t < 4; t++) {
+            if ((!kernel && t == 2) || (kernel && t == 0)) continue;
             HvTlbEntry *e = hv_tlb_ent(target, idx, t);
             uint64_t x = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED), none = empty_tag(target, e);
             /* the slot whatever its tag, as for one page; fetched if it holds code from the range */
@@ -996,7 +1042,7 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
         }
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (!((va >> 55) & 1)) hv_window_drop_range(target, va, npages << HV_TLB_PAGE_BITS); /* after the slots, as for one page */
+    if (!kernel) hv_window_drop_range(target, va, npages << HV_TLB_PAGE_BITS); /* after the slots, as for one page */
     for (uint64_t i = 0; i < npages; i++)
         if (!ijc_drop_va(target, va + (i << HV_TLB_PAGE_BITS), asid, 1)) return -1;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -1008,6 +1054,10 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
         hv_cpu_kick(target);
     }
     return ok;
+}
+
+int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int asid) {
+    return hv_tlbi_drop_remote_range_leaf(target, va, npages, asid, 0);
 }
 
 const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *avail) {
@@ -1301,7 +1351,7 @@ static HvBlock *ijc_resolve_block(HvCpu *cpu, uint64_t va, uint32_t flags) {
         b = hv_block_find(m, hv_block_hash(va, pa, flags), va, pa, flags, gen);
         if (!b) FAIL(3);
 #undef FAIL
-        if (m->jit.seg_words) __atomic_add_fetch(&m->seg_hits[hv_jit_seg_of(m, b->code)], 1, __ATOMIC_RELAXED);
+        if (m->jit.seg_words) pcs->seg_hits[hv_jit_seg_of(m, b->code)]++;
         pcs->jc[j].va = va, pcs->jc[j].b = b;
     }
     if (m->stats_interval) { /* what the fill replaces, as the dispatcher counts it */

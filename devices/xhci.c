@@ -1173,7 +1173,7 @@ void hv_xhci_touch(HvXhci *x, int id, int phase, int px, int py, uint32_t ts_ms)
         }
     }
     pthread_mutex_unlock(&x->mu);
-    hv_machine_wake(x->m);
+    if (phase != 1) hv_machine_wake(x->m);
 }
 
 /* Commit one frame with the current state of all the fingers: a move batch ends
