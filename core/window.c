@@ -184,17 +184,34 @@ void hv_window_drop_all(HvCpu *cpu) {
 void hv_window_drop_except(HvCpu *cpu, uint64_t lo, const uint64_t *keep, uint32_t nchunks) {
     HvWindow *w = cpu->pc_state ? cpu->pc_state->win : NULL;
     if (!w || !w->n) return;
+    uint64_t hi = lo + ((uint64_t)nchunks << 25);
+    uint32_t below_n = 0, above_n = 0;
+    uint64_t below_min = ~0ull, below_max = 0, above_min = ~0ull, above_max = 0;
     lock(w);
     for (uint32_t k = 0; k < w->n;) {
         uint32_t i = w->live[k];
         uint64_t va = w->slot[i].va, c = (va - lo) >> 25;
         if (!(c < nchunks && (keep[c / 64] >> (c % 64) & 1))) {
-            unmap_page(w, va);
+            if (va < lo) {
+                if (va < below_min) below_min = va;
+                if (va + WPAGE > below_max) below_max = va + WPAGE;
+                below_n++;
+            } else if (va >= hi) {
+                if (va < above_min) above_min = va;
+                if (va + WPAGE > above_max) above_max = va + WPAGE;
+                above_n++;
+            } else {
+                unmap_page(w, va);
+            }
             erase(w, i); /* moves the last live entry into live[k]: check k again */
             continue;
         }
         k++;
     }
+    if (below_n == 1) unmap_page(w, below_min);
+    else if (below_n > 1) mmap(w->base + below_min, below_max - below_min, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (above_n == 1) unmap_page(w, above_min);
+    else if (above_n > 1) mmap(w->base + above_min, above_max - above_min, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     unlock(w);
 }
 

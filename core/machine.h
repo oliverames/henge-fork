@@ -196,8 +196,7 @@ typedef struct HvPerCpu {
     /* Per user id: which 32 MB chunks of its VA (hashed into 256) have cached
        targets, so a TLBI for a big range elsewhere (data, nearly always) drops nothing. */
     uint64_t (*cid_chunks)[4];
-    uint64_t last_fill[2][4];
-    uint8_t last_fill_pos[2];
+    uint64_t last_fill[2][64];
     /* Per half, hashed by (page ^ salt): which 256-byte pieces of the page have
        cached targets, so dropping a page clears 64 entries per piece instead of
        all 4096. A slot two keys wanted is spoiled (key ~0: scan it all); only

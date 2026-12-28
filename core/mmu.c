@@ -313,8 +313,7 @@ static uint32_t ucode_slot(uint64_t key) {
 
 static void clear_last_fill(HvPerCpu *p, int half) {
     if (!p) return;
-    for (int i = 0; i < 4; i++) p->last_fill[half][i] = 0;
-    p->last_fill_pos[half] = 0;
+    for (int i = 0; i < 64; i++) p->last_fill[half][i] = 0;
 }
 
 static void ucode_clear(HvPerCpu *m) {
@@ -1104,10 +1103,10 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
         else if (!h->key) h->bits = bit, __atomic_store_n(&h->key, key, __ATOMIC_RELEASE);
         else if (h->key != ~0ull) h->bits = ~0ull, __atomic_store_n(&h->key, ~0ull, __ATOMIC_RELEASE);
     }
-    /* The filters below are per page: check the 4 most recently filled pages in this half. */
+    /* The filters below are per page: 64-entry direct-mapped cache per half (1 MiB of hot code pages). */
     uint64_t pkey = (b->va & ~(uint64_t)PAGE_MASK) ^ cpu->ijc_salt[kernel] ^ 1;
-    for (int i = 0; i < 4; i++)
-        if (pcs->last_fill[kernel][i] == pkey) return;
+    uint32_t lf_idx = (uint32_t)(((b->va >> HV_TLB_PAGE_BITS) ^ (b->va >> (HV_TLB_PAGE_BITS + 6))) & 63u);
+    if (pcs->last_fill[kernel][lf_idx] == pkey) return;
     if (!kernel) {
         hv_ucode_add(cpu, b->va);
         uint32_t h = (uint32_t)(b->va >> HV_TLB_PAGE_BITS) & 0xffff;
@@ -1126,9 +1125,7 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
             pcs->ijc_keyed_count = 0;
         }
     }
-    uint8_t pos = pcs->last_fill_pos[kernel] & 3u;
-    pcs->last_fill[kernel][pos] = (b->va & ~(uint64_t)PAGE_MASK) ^ cpu->ijc_salt[kernel] ^ 1; /* the salt after any reset above */
-    pcs->last_fill_pos[kernel] = (uint8_t)((pos + 1) & 3u);
+    pcs->last_fill[kernel][lf_idx] = (b->va & ~(uint64_t)PAGE_MASK) ^ cpu->ijc_salt[kernel] ^ 1; /* the salt after any reset above */
 }
 
 /* An indirect-branch cache miss in translated code, before the dispatcher: if

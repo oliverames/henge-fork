@@ -3132,10 +3132,10 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
         e->pin_win = 0;
         rc_reset(e);
         memset(e->val_kind, 0, sizeof e->val_kind);
-        /* Non-windowed groups refill TLB misses in OOL_GROUP and retry the fast grouped path,
-           so this fallback copy only runs on page crossings, MMIO, code writes, or faults: emit
-           compact helper calls instead of full ungrouped TLB checks and OOL stubs. */
-        e->slow_mem = saved_slow || (!g->win && compact(e) && !e->flat && !hv_knob[HV_K_TEST3]);
+        /* With HV_COMPACT=1, ungrouped fallback accesses use compact 6-word slow_stub OOLs while
+           still taking the fast inline TLB path so page-crossing groups do not trap every access
+           to hv_mem_emulate. */
+        e->slow_mem = saved_slow;
         for (uint32_t i = g->first; i <= end; i++) {
             if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL || e->nrel + 8 > MAX_RELS) {
                 e->slow_mem = saved_slow;
@@ -3399,7 +3399,8 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         hv_jit_write(&m->jit, cold, e->cold, e->pool_at * 4);
         hv_jit_write(&m->jit, cold + e->pool_at, e->pool, e->npool * 8);
     }
-    hv_jit_finish2(&m->jit, dst, e->nhot, e->flat ? NULL : cold, e->flat ? 0 : e->ncold); /* one wait for both parts */
+    /* Invalidate only instruction words, skipping the trailing data literal pool. */
+    hv_jit_finish2(&m->jit, dst, e->flat ? e->pool_at : e->nhot, e->flat ? NULL : cold, e->flat ? 0 : e->pool_at); /* one wait for both parts */
     b->code = dst;
     for (uint32_t k = 0; k < e->nsite; k++) {
         m->slot_site[e->site[k].slot] = hv_slot_enc(m, (e->site[k].cold ? cold : dst) + e->site[k].at);
