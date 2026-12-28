@@ -3184,7 +3184,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                             if (r == 15 || r == 18 || r == 28) need = 1;
                         }
                 }
-            } else if (kind != HV_INSN_PREFETCH) {
+            } else if (kind != HV_INSN_PREFETCH && kind != HV_INSN_BARRIER) {
                 need = 1;
             }
         }
