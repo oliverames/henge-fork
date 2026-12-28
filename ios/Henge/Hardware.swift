@@ -481,11 +481,13 @@ final class HardwareMouse {
             HengeLog.log("input", "mouse 5 s on: current \(GCMouse.current === mouse), moves seen \(moves), left now \(mouse.mouseInput?.leftButton.isPressed ?? false), scenes \(scenes), pointer lock \(lock)")
         }
         // Polled state, apart from the handlers: if this changes while no handler runs, delivery is the problem, not input.
-        for second in 1...20 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(second)) { [weak mouse] in
-                guard let input = mouse?.mouseInput else { return }
-                let pressed = [input.leftButton, input.rightButton, input.middleButton].compactMap { $0 }.map { $0.isPressed ? "1" : "0" }.joined()
-                HengeLog.log("input", "mouse poll \(second) s: buttons \(pressed), scroll \(input.scroll.xAxis.value), \(input.scroll.yAxis.value)")
+        if ProcessInfo.processInfo.environment["HV_INPUT_DEBUG"] != nil {
+            for second in 1...20 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + Double(second)) { [weak mouse] in
+                    guard let input = mouse?.mouseInput else { return }
+                    let pressed = [input.leftButton, input.rightButton, input.middleButton].compactMap { $0 }.map { $0.isPressed ? "1" : "0" }.joined()
+                    HengeLog.log("input", "mouse poll \(second) s: buttons \(pressed), scroll \(input.scroll.xAxis.value), \(input.scroll.yAxis.value)")
+                }
             }
         }
     }

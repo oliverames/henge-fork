@@ -14,6 +14,13 @@ struct SessionView: View {
     @State private var bootAttempt = 0
     @State private var cpusOn: Int32 = 0
     @State private var userCode = false
+    /// Latest measured block rate, held off `@State` so 1 Hz sampling does not invalidate `SessionView.body`
+    /// while the Details sheet is closed.
+    private final class LiveMetrics {
+        var blocksPerSecond: Double = 0
+    }
+
+    @State private var liveMetrics = LiveMetrics()
     @State private var blocksPerSecond: Double = 0
     @State private var framesOut: UInt64 = 0
     @State private var framesIn: UInt64 = 0
@@ -249,7 +256,11 @@ struct SessionView: View {
             if phase == .background && bootRAM > 0 { InstantResume.suspend(mac, ramMB: bootRAM, cpus: cpus) }
         }
         .onChange(of: showDetails) { showing in
-            if showing { HardwareKeys.releaseAll(); StickyKeys.shared.releaseAll() }
+            if showing {
+                HardwareKeys.releaseAll()
+                StickyKeys.shared.releaseAll()
+                refreshDetails()
+            }
         }
         .onChange(of: confirmStop) { showing in
             if showing { HardwareKeys.releaseAll(); StickyKeys.shared.releaseAll() }
@@ -750,11 +761,23 @@ struct SessionView: View {
         }
     }
 
+    private func refreshDetails() {
+        let nextCpusOn = henge_vm_cpus_on()
+        if nextCpusOn != cpusOn { cpusOn = nextCpusOn }
+        if !userCode && henge_vm_guest_el0() != 0 { userCode = true }
+        blocksPerSecond = liveMetrics.blocksPerSecond
+        framesOut = henge_vm_net_frames(1)
+        framesIn = henge_vm_net_frames(0)
+        helperRunning = Sharing.helperRunning
+        log = Array(HengeLog.recentLines(200))
+    }
+
     private func run() async {
         error = nil
         state = 0
         userCode = false
         cpusOn = 0
+        liveMetrics.blocksPerSecond = 0
         blocksPerSecond = 0
         framesOut = 0
         framesIn = 0
@@ -841,27 +864,35 @@ struct SessionView: View {
         var lastGPUFrames = henge_vm_gpu_frames()
         var tick = 0
         while !Task.isCancelled {
-            state = henge_vm_state()
-            if state == 3 || state == 4 { /* starting, stopping, or paused while Henge is in the background */
+            let nextState = henge_vm_state()
+            if nextState != state { state = nextState }
+            if nextState == 3 || nextState == 4 { /* starting, stopping, or paused while Henge is in the background */
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 continue
             }
-            cpusOn = henge_vm_cpus_on()
-            userCode = userCode || henge_vm_guest_el0() != 0
+            let nextCpusOn = henge_vm_cpus_on()
+            if nextCpusOn != cpusOn { cpusOn = nextCpusOn }
+            if !userCode && henge_vm_guest_el0() != 0 { userCode = true }
             let now = Date(), blocks = henge_vm_blocks()
-            blocksPerSecond = Double(blocks &- lastBlocks) / max(now.timeIntervalSince(lastTime), 0.001)
+            let bps = Double(blocks &- lastBlocks) / max(now.timeIntervalSince(lastTime), 0.001)
             lastBlocks = blocks
             lastTime = now
-            framesOut = henge_vm_net_frames(1)
-            framesIn = henge_vm_net_frames(0)
-            helperRunning = Sharing.helperRunning
-            log = Array(HengeLog.recentLines(200))
+            liveMetrics.blocksPerSecond = bps
+            let tx = henge_vm_net_frames(1)
+            let rx = henge_vm_net_frames(0)
+            if showDetails {
+                blocksPerSecond = bps
+                framesOut = tx
+                framesIn = rx
+                helperRunning = Sharing.helperRunning
+                log = Array(HengeLog.recentLines(200))
+            }
             let heat = ProcessInfo.processInfo.thermalState
             if heat.rawValue != thermalState.rawValue {
                 thermalState = heat
                 HengeLog.log("session", "thermal state: \(Self.thermalLabel(heat))")
             }
-            if state == 2 {
+            if nextState == 2 {
                 display.setRunning(false)
                 typing = false
                 showDetails = false
@@ -881,8 +912,8 @@ struct SessionView: View {
             tick += 1
             if tick % 10 == 0 {
                 let gpuFrames = henge_vm_gpu_frames()
-                HengeLog.log("perf", "blocks/s \(String(format: "%.0f", blocksPerSecond)), GPU frames/10s \(gpuFrames &- lastGPUFrames), "
-                             + "network tx \(framesOut), rx \(framesIn), dns \(henge_vm_dns(0)) answered \(henge_vm_dns(2)) unanswered, "
+                HengeLog.log("perf", "blocks/s \(String(format: "%.0f", bps)), GPU frames/10s \(gpuFrames &- lastGPUFrames), "
+                             + "network tx \(tx), rx \(rx), dns \(henge_vm_dns(0)) answered \(henge_vm_dns(2)) unanswered, "
                              + "thermal \(Self.thermalLabel(heat))")
                 lastGPUFrames = gpuFrames
                 JITBootstrap.releaseLingeringDebugger()
@@ -893,7 +924,7 @@ struct SessionView: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 10) { showWallpaperTip = false }
             }
             if tick % 30 == 0 { HengeLog.logFootprint("session") } // how close to the limit, for a memory kill leaves no crash report
-            if tick % 60 == 0 { MacPreview.save(for: mac) }
+            if tick == 90 { MacPreview.save(for: mac) }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
     }

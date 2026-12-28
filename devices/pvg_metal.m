@@ -23,10 +23,35 @@
    A Mac told its panel is Retina-dense draws at 2x and sends a 2x glyph sized for that panel, so it is shown as
    sent, the same size macOS draws it into the frame itself. The page's width in mm (+0x14) is what macOS was told,
    for this mode. Settings: 1-3 fixed, anything else automatic. */
+static _Atomic int hv_cursor_scale_pref = 0;
+static _Atomic int hv_cursor_sharp_pref = 1;
+
+static void hv_refresh_cursor_prefs(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    atomic_store_explicit(&hv_cursor_scale_pref, (int)[ud integerForKey:@"henge.cursor.scale"], memory_order_relaxed);
+    NSNumber *sharp = [ud objectForKey:@"henge.cursor.sharp"];
+    atomic_store_explicit(&hv_cursor_sharp_pref, sharp && !sharp.boolValue ? 0 : 1, memory_order_relaxed);
+}
+
+static void hv_init_cursor_prefs(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        hv_refresh_cursor_prefs();
+        [[NSNotificationCenter defaultCenter] addObserverForName:NSUserDefaultsDidChangeNotification
+                                                          object:[NSUserDefaults standardUserDefaults]
+                                                           queue:nil
+                                                      usingBlock:^(NSNotification *note) {
+            (void)note;
+            hv_refresh_cursor_prefs();
+        }];
+    });
+}
+
 static int cursor_scale(const uint8_t *page, uint32_t width) {
 #if TARGET_OS_IPHONE
-    NSInteger saved = [[NSUserDefaults standardUserDefaults] integerForKey:@"henge.cursor.scale"];
-    if (saved >= 1 && saved <= 3) return (int)saved;
+    hv_init_cursor_prefs();
+    int saved = atomic_load_explicit(&hv_cursor_scale_pref, memory_order_relaxed);
+    if (saved >= 1 && saved <= 3) return saved;
     if (page && *(const uint32_t *)(page + 0x60) == 0) return 1; /* external display */
     if (width >= 2560) return 1;
     uint32_t width_mm = page ? *(const uint16_t *)(page + 0x14) : 0;
@@ -195,6 +220,7 @@ static HvFrame *new_frame(uint32_t w, uint32_t h) {
     HvPvgLite *lite;
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
+    id<MTLCommandQueue> present_queue;
     uint64_t max_bytes; /* the longest object: what Metal takes as one buffer here, and no more than 8 GB, the RAM of a large guest */
     dispatch_queue_t worker;
     NSMutableDictionary<NSNumber *, NSMutableDictionary<NSNumber *, HvObject *> *> *tasks;
@@ -250,9 +276,11 @@ static HvFrame *new_frame(uint32_t w, uint32_t h) {
        launches, so without this every boot compiles each of macOS's pipelines again, about half a second apiece. */
     id<MTLBinaryArchive> archive; /* being filled */
     NSArray<id<MTLBinaryArchive>> *archives; /* saved: earlier boots' files, and this session's saves */
+    dispatch_queue_t archive_io;
     NSURL *archive_dir;
     NSString *archive_prefix;
     int archive_next; /* the next file's number */
+    int archive_pending; /* archives currently serializing on archive_io */
     unsigned long long archive_bytes;
     BOOL archive_dirty, archive_full;
     uint32_t archive_save_seq; /* the save scheduled last: earlier ones see a newer one and leave it to that */
@@ -671,21 +699,29 @@ static BOOL map_pages(HvReplay *r, uint32_t task, HvObject *o) {
         return NO;
     }
     hv_pvg_lite_task_pages(r->lite, task, o->vpage, n, pages);
-    for (uint64_t i = 0; i < n; i++) {
+    for (uint64_t i = 0; i < n;) {
         uint8_t *src = pages[i] ? hv_pvg_lite_page(r->lite, pages[i]) : NULL;
         if (!src) {
             pages[i] = 0;
+            i++;
             continue;
+        }
+        uint64_t run = 1;
+        while (i + run < n && pages[i + run]) {
+            uint8_t *next = hv_pvg_lite_page(r->lite, pages[i + run]);
+            if (next != src + (run << 14)) break;
+            run++;
         }
         vm_address_t to = base + (i << 14);
         vm_prot_t cur, max;
-        kern_return_t kr = vm_remap(mach_task_self(), &to, 0x4000, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
+        kern_return_t kr = vm_remap(mach_task_self(), &to, (vm_size_t)(run << 14), 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
         if (kr != KERN_SUCCESS) {
             fprintf(stderr, "hengevm: pvg-metal: vm_remap failed: %d\n", kr);
             vm_deallocate(mach_task_self(), base, n << 14);
             free(pages);
             return NO;
         }
+        i += run;
     }
     free(o->pages);
     o->pages = pages;
@@ -1155,35 +1191,56 @@ static unsigned long long archive_cap(void) {
     });
 }
 
-/* The archive being filled goes to a new file of its own, then joins the saved ones and an empty one takes its place. */
+/* The archive being filled goes to a new file of its own on a utility I/O queue, then joins the saved ones.
+   Rotating to a fresh empty archive on the worker before serializing guarantees exclusive access to the archive
+   being written and keeps disk I/O off the GPU worker queue. */
 - (void)saveArchive {
     if (!archive || !archive_dirty) return;
-    double t0 = now_seconds();
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSURL *to = [archive_dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@%d.bin", archive_prefix, archive_next]];
-    NSURL *tmp = [to URLByAppendingPathExtension:@"new"];
-    [fm removeItemAtURL:tmp error:nil];
-    NSError *err = nil;
-    if (![archive serializeToURL:tmp error:&err] || rename(tmp.fileSystemRepresentation, to.fileSystemRepresentation) != 0) {
-        [self complain:[NSString stringWithFormat:@"saved pipelines: not written: %@", err ? err.localizedDescription : @(strerror(errno))]];
-        [fm removeItemAtURL:tmp error:nil];
-        return;
-    }
     id<MTLBinaryArchive> next = [self emptyArchive];
     if (!next) return; /* keeps filling the same one, and a later save writes it again in full under a new number */
-    unsigned long long bytes = [[fm attributesOfItemAtPath:to.path error:nil] fileSize];
-    archive_next++;
-    archive_bytes += bytes;
-    archives = [archives arrayByAddingObject:archive];
+    id<MTLBinaryArchive> saving = archive;
+    int file_num = archive_next++;
+    uint64_t unsaved = pipes_unsaved;
     archive = next;
     archive_dirty = NO;
-    if (archives.count >= 32 || archive_bytes > archive_cap()) archive_full = YES;
-    fprintf(stderr, "hengevm: pvg-metal: saved pipelines: %llu added in file %d (%.1f MB, %.1f MB in %lu files) in %.0f ms%s; this session %llu from the "
-                    "archives (%.1f ms each), %llu compiled (%.0f ms each), %llu not saveable\n",
-            pipes_unsaved, archive_next - 1, bytes / 1048576.0, archive_bytes / 1048576.0, (unsigned long)archives.count,
-            (now_seconds() - t0) * 1e3, archive_full ? " (now full)" : "", pipes_hit, pipes_hit ? hit_ms / pipes_hit : 0.0,
-            pipes_compiled, pipes_compiled ? compile_ms / pipes_compiled : 0.0, pipes_unsaveable);
     pipes_unsaved = 0;
+    archive_pending++;
+    if (archives.count + (NSUInteger)archive_pending >= 32 || archive_bytes > archive_cap()) archive_full = YES;
+    NSURL *to = [archive_dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@%d.bin", archive_prefix, file_num]];
+    NSURL *tmp = [to URLByAppendingPathExtension:@"new"];
+    dispatch_queue_t io = archive_io;
+    dispatch_block_t writeBlock = ^{
+        double t0 = now_seconds();
+        NSFileManager *fm = NSFileManager.defaultManager;
+        [fm removeItemAtURL:tmp error:nil];
+        NSError *err = nil;
+        BOOL ok = [saving serializeToURL:tmp error:&err] && rename(tmp.fileSystemRepresentation, to.fileSystemRepresentation) == 0;
+        if (!ok) {
+            NSString *msg = [NSString stringWithFormat:@"saved pipelines: not written: %@", err ? err.localizedDescription : @(strerror(errno))];
+            [fm removeItemAtURL:tmp error:nil];
+            dispatch_async(self->worker, ^{
+                self->archive_pending--;
+                if (self->archives.count + (NSUInteger)self->archive_pending < 32 && self->archive_bytes <= archive_cap()) self->archive_full = NO;
+                [self complain:msg];
+            });
+            return;
+        }
+        unsigned long long bytes = [[fm attributesOfItemAtPath:to.path error:nil] fileSize];
+        double elapsed_ms = (now_seconds() - t0) * 1e3;
+        dispatch_async(self->worker, ^{
+            self->archive_pending--;
+            self->archive_bytes += bytes;
+            self->archives = [self->archives arrayByAddingObject:saving];
+            if (self->archives.count + (NSUInteger)self->archive_pending >= 32 || self->archive_bytes > archive_cap()) self->archive_full = YES;
+            fprintf(stderr, "hengevm: pvg-metal: saved pipelines: %llu added in file %d (%.1f MB, %.1f MB in %lu files) in %.0f ms%s; this session %llu from the "
+                            "archives (%.1f ms each), %llu compiled (%.0f ms each), %llu not saveable\n",
+                    unsaved, file_num, bytes / 1048576.0, self->archive_bytes / 1048576.0, (unsigned long)self->archives.count,
+                    elapsed_ms, self->archive_full ? " (now full)" : "", self->pipes_hit, self->pipes_hit ? self->hit_ms / self->pipes_hit : 0.0,
+                    self->pipes_compiled, self->pipes_compiled ? self->compile_ms / self->pipes_compiled : 0.0, self->pipes_unsaveable);
+        });
+    };
+    if (io) dispatch_async(io, writeBlock);
+    else writeBlock();
 }
 
 - (id)makeSerialized:(uint64_t)at length:(uint32_t)size task:(uint32_t)task {
@@ -1794,14 +1851,25 @@ static uint32_t surface_page_entry(HvPvgLite *lite, uint32_t list, uint64_t n, u
         return nil;
     }
     surface->mapped = (uint8_t *)base;
-    for (uint64_t i = 0; i < n; i++) {
+    for (uint64_t i = 0; i < n;) {
         uint32_t page = surface_page_entry(lite, list, n, i);
-        if (!page) continue;
-        uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(page >> 2) << 14, 0x4000);
-        if (!src) continue;
+        uint8_t *src = page ? hv_pvg_lite_phys(lite, (uint64_t)(page >> 2) << 14, 0x4000) : NULL;
+        if (!src) {
+            i++;
+            continue;
+        }
+        uint64_t run = 1;
+        while (i + run < n) {
+            uint32_t np = surface_page_entry(lite, list, n, i + run);
+            if (!np) break;
+            uint8_t *next = hv_pvg_lite_phys(lite, (uint64_t)(np >> 2) << 14, 0x4000);
+            if (next != src + (run << 14)) break;
+            run++;
+        }
         vm_address_t to = base + (i << 14);
         vm_prot_t cur, max;
-        vm_remap(mach_task_self(), &to, 0x4000, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
+        vm_remap(mach_task_self(), &to, (vm_size_t)(run << 14), 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
+        i += run;
     }
     surface->object = [device newBufferWithBytesNoCopy:surface->mapped length:surface->length options:MTLResourceStorageModeShared
                                            deallocator:^(void *at, NSUInteger size) { vm_deallocate(mach_task_self(), (vm_address_t)at, size); }];
@@ -3641,7 +3709,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
             os_unfair_lock_unlock(&screen_lock);
             continue;
         }
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLCommandBuffer> cb = [(present_queue ?: queue) commandBuffer];
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = drawable.texture;
         pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -3667,8 +3735,9 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
             [e setRenderPipelineState:cursor_pipe];
             [e setVertexBytes:r length:sizeof r atIndex:0];
             [e setFragmentTexture:ctex atIndex:0];
-            NSNumber *sharpSetting = [[NSUserDefaults standardUserDefaults] objectForKey:@"henge.cursor.sharp"];
-            [e setFragmentSamplerState:sharpSetting && !sharpSetting.boolValue ? screen_sampler : cursor_sampler atIndex:0];
+            hv_init_cursor_prefs();
+            BOOL sharp = atomic_load_explicit(&hv_cursor_sharp_pref, memory_order_relaxed) != 0;
+            [e setFragmentSamplerState:sharp ? cursor_sampler : screen_sampler atIndex:0];
             [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         }
         [e endEncoding];
@@ -3819,8 +3888,10 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         r->device = dev;
         r->max_bytes = MIN((uint64_t)dev.maxBufferLength, 8ull << 30);
         r->queue = [dev newCommandQueueWithMaxCommandBufferCount:64];
+        r->present_queue = [dev newCommandQueue];
         r->worker = dispatch_queue_create("hengevm.pvg", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         r->presenter = dispatch_queue_create("hengevm.present", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        r->archive_io = dispatch_queue_create("hengevm.archive", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
         r->screen_lock = OS_UNFAIR_LOCK_INIT;
         r->tasks = [NSMutableDictionary new];
         r->mapped_textures = [NSMutableDictionary new];
@@ -3871,10 +3942,16 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
         id<MTLCommandBuffer> fence = [r->queue commandBuffer];
         [fence commit];
         [fence waitUntilCompleted];
+        if (r->present_queue) {
+            id<MTLCommandBuffer> pfence = [r->present_queue commandBuffer];
+            [pfence commit];
+            [pfence waitUntilCompleted];
+        }
         dispatch_group_wait(r->completions, DISPATCH_TIME_FOREVER);
         /* GPU completions may have enqueued a final readback on the worker. */
+        dispatch_sync(r->worker, ^{ [r saveArchive]; });
+        if (r->archive_io) dispatch_sync(r->archive_io, ^{});
         dispatch_sync(r->worker, ^{
-            [r saveArchive];
             r->lite = NULL;
             r->tasks = nil;
             r->surfaces = nil;
@@ -4172,6 +4249,7 @@ void hv_pvg_metal_quiesce(HvPvgMetal *m) {
             fprintf(stderr, "hengevm: pvg-metal: quiesced, %u GPU-only objects copied to guest memory\n", copied);
         });
         dispatch_group_wait(r->completions, DISPATCH_TIME_FOREVER);
+        if (r->archive_io) dispatch_sync(r->archive_io, ^{});
     }
 }
 
