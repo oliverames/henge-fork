@@ -44,6 +44,7 @@ static void knobs_init(void) {
     if (!getenv("HV_WALK_CACHE")) hv_knob[HV_K_WALKCACHE] = 1;
     if (!getenv("HV_REGCACHE")) hv_knob[HV_K_REGCACHE] = 1;
     if (!getenv("HV_COMPACT")) hv_knob[HV_K_COMPACT] = 1;
+    if (!getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = 1;
 }
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {
@@ -126,6 +127,8 @@ static int init_rest(HvMachine *m) {
     hv_knob[HV_K_RECHECK] = getenv("HV_RECHECK") ? atoi(getenv("HV_RECHECK")) : 1;
     /* Shared out-of-line thunks via per-chunk islands (upstream #260): shrinks blocks from ~308 to ~188 bytes. */
     hv_knob[HV_K_COMPACT] = getenv("HV_COMPACT") ? atoi(getenv("HV_COMPACT")) : 1;
+    /* Pinned host-base memory grouping with cold-only fallback copies (upstream #262). */
+    hv_knob[HV_K_GROUPS] = getenv("HV_GROUPS") ? atoi(getenv("HV_GROUPS")) : 1;
     /* As many blocks as the region holds, so the region filling, not this table, is what flushes; two
        chainable exits each at most. Untouched entries cost nothing. */
     size_t bytes = m->jit.capacity * sizeof(uint32_t);
