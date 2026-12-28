@@ -301,8 +301,14 @@ static uint32_t ucode_slot(uint64_t key) {
     return (uint32_t)((key * 0x9e3779b97f4a7c15ull) >> (64 - HV_UCODE_BITS));
 }
 
+static void clear_last_fill(HvPerCpu *p, int half) {
+    if (!p) return;
+    for (int i = 0; i < 4; i++) p->last_fill[half][i] = 0;
+    p->last_fill_pos[half] = 0;
+}
+
 static void ucode_clear(HvPerCpu *m) {
-    if (m) m->last_fill[0] = 0;
+    clear_last_fill(m, 0);
     if (m && m->ucode) memset(m->ucode, 0, (sizeof *m->ucode) << HV_UCODE_BITS);
     if (m) m->ucode_count = 0;
 }
@@ -339,7 +345,8 @@ void hv_ucode_add(HvCpu *cpu, uint64_t va) {
 static uint16_t fresh_cid(HvCpu *cpu) {
     if (cpu->next_cid == 0 || cpu->next_cid > 0xffff) {
         if (cpu->pc_state && cpu->pc_state->cid_chunks) memset(cpu->pc_state->cid_chunks, 0, 65536 * sizeof *cpu->pc_state->cid_chunks);
-        if (cpu->pc_state) cpu->pc_state->last_fill[0] = cpu->pc_state->last_fill[1] = 0;
+        clear_last_fill(cpu->pc_state, 0);
+        clear_last_fill(cpu->pc_state, 1);
         ijc_clear(cpu, 0);
         ucode_clear(cpu->pc_state);
         memset(cpu->asid_cid, 0, sizeof cpu->asid_cid);
@@ -395,7 +402,8 @@ void hv_ijc_drop_asid(HvCpu *cpu, uint16_t asid) {
 void hv_ijc_reset(HvCpu *cpu, int kernel) {
     if (cpu->m && cpu->m->stats_interval) cpu->m->stats.ijc_reset_kind[kernel ? 1 : 0]++;
     ret_new(cpu, kernel);
-    if (cpu->pc_state) cpu->pc_state->last_fill[0] = cpu->pc_state->last_fill[1] = 0;
+    clear_last_fill(cpu->pc_state, 0);
+    clear_last_fill(cpu->pc_state, 1);
     /* Every entry of the half is dead now (new ids or kernel generation): so are their hints. */
     if (cpu->pc_state) memset(cpu->pc_state->ijc_hint[kernel], 0, sizeof cpu->pc_state->ijc_hint[kernel]);
     if (cpu->m) {
@@ -418,7 +426,7 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
     else
         memset(cpu->asid_cid, 0, sizeof cpu->asid_cid);
     cpu->nasid_log = 0;
-    if (cpu->pc_state) cpu->pc_state->last_fill[0] = 0;
+    clear_last_fill(cpu->pc_state, 0);
     hv_ijc_switch(cpu);
 }
 
@@ -703,20 +711,20 @@ static void stash_drop(HvPerCpu *p, int asid);
    that must follow, after a full fence, is write_guard's last two lines. */
 static void write_hint(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code) {
     uint64_t *hint = &ram->whint[(size_t)cpu->index * ram->npages + pg];
-    uint64_t mine = code + 1, old = __atomic_load_n(hint, __ATOMIC_RELAXED), now = old;
+    uint64_t mine = code + 1, old = __atomic_load_n(hint, __ATOMIC_RELAXED);
+    if (old & HV_WHINT_MANY) return;
+    if ((old & 0xffffu) == mine || ((old >> 16) & 0xffffu) == mine || ((old >> 32) & 0xffffu) == mine) return;
     const uint8_t *host_page = ram->host + (pg << HV_TLB_PAGE_BITS);
-    if (!(old & HV_WHINT_MANY)) {
-        /* Up to three entries: this one, in a free place or one whose entry maps
-           something else by now; beyond that the protector scans. */
-        int have = 0, place = -1;
-        for (int k = 0; k < 3; k++) {
-            uint64_t c = old >> (16 * k) & 0xffff;
-            if (c == mine) have = 1;
-            else if (place < 0 && (!c || !maps_writable(hv_tlb_at(cpu, (uint32_t)(c - 1)), host_page))) place = k;
+    int place = -1;
+    for (int k = 0; k < 3; k++) {
+        uint64_t c = (old >> (16 * k)) & 0xffffu;
+        if (!c || !maps_writable(hv_tlb_at(cpu, (uint32_t)(c - 1)), host_page)) {
+            place = k;
+            break;
         }
-        if (!have) now = place >= 0 ? (old & ~(0xffffull << (16 * place))) | mine << (16 * place) : HV_WHINT_MANY;
-        if (now != old) __atomic_store_n(hint, now, __ATOMIC_RELAXED);
     }
+    uint64_t now = place >= 0 ? (old & ~(0xffffull << (16 * place))) | (mine << (16 * place)) : HV_WHINT_MANY;
+    if (now != old) __atomic_store_n(hint, now, __ATOMIC_RELAXED);
 }
 
 static void write_guard(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code, HvTlbEntry *e) {
@@ -1058,9 +1066,10 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
         else if (!h->key) h->bits = bit, __atomic_store_n(&h->key, key, __ATOMIC_RELEASE);
         else if (h->key != ~0ull) h->bits = ~0ull, __atomic_store_n(&h->key, ~0ull, __ATOMIC_RELEASE);
     }
-    /* The filters below are per page: the next fill is mostly in the same one. */
+    /* The filters below are per page: check the 4 most recently filled pages in this half. */
     uint64_t pkey = (b->va & ~(uint64_t)PAGE_MASK) ^ cpu->ijc_salt[kernel] ^ 1;
-    if (pcs->last_fill[kernel] == pkey) return;
+    for (int i = 0; i < 4; i++)
+        if (pcs->last_fill[kernel][i] == pkey) return;
     if (!kernel) {
         hv_ucode_add(cpu, b->va);
         uint32_t h = (uint32_t)(b->va >> HV_TLB_PAGE_BITS) & 0xffff;
@@ -1079,7 +1088,9 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
             pcs->ijc_keyed_count = 0;
         }
     }
-    pcs->last_fill[kernel] = (b->va & ~(uint64_t)PAGE_MASK) ^ cpu->ijc_salt[kernel] ^ 1; /* the salt after any reset above */
+    uint8_t pos = pcs->last_fill_pos[kernel] & 3u;
+    pcs->last_fill[kernel][pos] = (b->va & ~(uint64_t)PAGE_MASK) ^ cpu->ijc_salt[kernel] ^ 1; /* the salt after any reset above */
+    pcs->last_fill_pos[kernel] = (uint8_t)((pos + 1) & 3u);
 }
 
 /* An indirect-branch cache miss in translated code, before the dispatcher: if
@@ -1110,9 +1121,9 @@ static int ijc_note_page(const HvBlock *b) {
     if (!r || !r->ijc_va) return 1;
     uint64_t pg = (b->pa - r->pa) >> HV_TLB_PAGE_BITS, v = (b->va & ~(uint64_t)PAGE_MASK) | 2;
     uint64_t *slot = &r->ijc_va[pg];
-    uint64_t old = __atomic_load_n(slot, __ATOMIC_RELAXED);
-    /* Noted already (v, or ~0): what this read saw is what the next change's exchange sees first, so that change
-       drops this target too (its request reaches this CPU after the fill). Else noted here, in the order. */
+    uint64_t old = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    /* Already noted (v or ~0): acquire-load page_gen without a store-load SEQ_CST fence. */
+    if (old == v || old == ~0ull) return __atomic_load_n(&r->page_gen[pg], __ATOMIC_ACQUIRE) == b->gen;
     while (old != v && old != ~0ull)
         if (__atomic_compare_exchange_n(slot, &old, old ? ~0ull : v, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) break;
     return __atomic_load_n(&r->page_gen[pg], __ATOMIC_SEQ_CST) == b->gen;
@@ -1159,17 +1170,32 @@ int hv_ijc_fill_checked(HvCpu *cpu, HvBlock *b) {
     return ok;
 }
 
-static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags);
+static HvBlock *ijc_resolve_block(HvCpu *cpu, uint64_t va, uint32_t flags);
 
 void *hv_ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
-    return ijc_resolve(cpu, va, flags);
+    HvBlock *b = ijc_resolve_block(cpu, va, flags);
+    return b ? (void *)b->code : NULL;
 }
 
-static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
+void *hv_ijc_resolve_asm(HvCpu *cpu, uint64_t va, uint32_t flags) {
+    HvBlock *b = ijc_resolve_block(cpu, va, flags);
+    if (!b) return NULL;
+    uintptr_t code = (uintptr_t)b->code;
+    if (b->maker != cpu->index + 1) {
+        uint64_t pub = __atomic_load_n(&cpu->m->jit_pub_seq, __ATOMIC_ACQUIRE);
+        if (cpu->pc_state->seen_pub_seq != pub) {
+            cpu->pc_state->seen_pub_seq = pub;
+            code |= 1u;
+        }
+    }
+    return (void *)code;
+}
+
+static HvBlock *ijc_resolve_block(HvCpu *cpu, uint64_t va, uint32_t flags) {
     HvMachine *m = cpu->m;
     HvPerCpu *pcs = cpu->pc_state;
     int kernel = flags & HV_BLOCK_EL1;
-#define FAIL(k) do { if (m->stats_interval) m->stats.light_fail[k]++; return 0; } while (0)
+#define FAIL(k) do { if (m->stats_interval) m->stats.light_fail[k]++; return NULL; } while (0)
     if (!m->chain || va == m->stop_pc || va == m->stop_pc2 || (int)((va >> 55) & 1) != kernel || (va & 3)) FAIL(0);
     if (pcs->ijc_keyed_count >= (1u << 17) || pcs->ucode_count + 1 >= (1u << HV_UCODE_BITS) / 2) FAIL(1);
     int table = !kernel ? 0 : (flags & HV_BLOCK_PAN) ? 2 : 1;
@@ -1188,7 +1214,7 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
     }
     const uint8_t *host = (const uint8_t *)(uintptr_t)(va + (uint64_t)e->addend);
     HvRam *ram = ram_of_host(m, host);
-    if (!ram) return 0;
+    if (!ram) return NULL;
     uint64_t pa = ram->pa + (uint64_t)(host - ram->host);
     uint32_t gen = __atomic_load_n(&ram->page_gen[(pa - ram->pa) >> HV_TLB_PAGE_BITS], __ATOMIC_ACQUIRE);
     /* This CPU's small cache in front of the block hash first (as the dispatcher's lookup). */
@@ -1214,8 +1240,8 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
         if (!kernel) m->stats.light_region[(va - 0x180000000ull) < 0x100000000ull ? 0 : 1]++;
     }
     /* Cached only while the TLB still maps it, inside ijc_seq (see hv_ijc_fill_checked). */
-    if (!hv_ijc_fill_checked(cpu, b)) return 0;
-    return b->code;
+    if (!hv_ijc_fill_checked(cpu, b)) return NULL;
+    return b;
 }
 
 /* ---- user TLB entries kept across process switches (HvTlbStash) ---- */

@@ -32,7 +32,10 @@
 #define CPU_IJC_SALT 0x3d8
 #define CPU_IJC_TAB 0x440
 #define CPU_MISS_SITE 0x3e8
-#define IJC_BITS 18
+#ifndef HV_IJC_BITS
+#define HV_IJC_BITS 18
+#endif
+#define IJC_BITS HV_IJC_BITS
 #ifndef HV_TLB_BITS
 #define HV_TLB_BITS 14
 #endif
@@ -165,10 +168,11 @@ _hv_enter:
     ldr x0, [x28, #CPU_SP]
     mov sp, x0
     ldr x0, [x28, #0]
-    // Another CPU may have just written the block: its writes and cache
-    // invalidation are done, but this core must not run what it fetched before.
+    // Only run ISB when entering a block published by another CPU since our last ISB (bit 0 set by dispatcher).
+    tbz x15, #0, 1f
+    bic x15, x15, #1
     isb
-    br x15
+1:  br x15
 
 _hv_exit:
     // x0, x1 and pc are already in the HvCpu. Back to the host's stack first.
@@ -329,7 +333,7 @@ _hv_ijc_thunk:
     sub x0, x28, #CPU_BASE_PAGES, lsl #12
     mov x1, x7
     ldr w2, [x30]
-    bl _hv_ijc_resolve
+    bl _hv_ijc_resolve_asm
     mov x6, x0
     ldr x0, [x28, #CPU_SP]
     mov sp, x0
@@ -346,8 +350,10 @@ _hv_ijc_thunk:
     ldr x7, [x28, #0x130]
     ldr x30, [x28, #240]
     cbz x6, 1f
+    tbz x6, #0, 2f
+    bic x6, x6, #1
     isb                           // a block found in the hash may be one another CPU just wrote
-    ret x6
+2:  ret x6
 1:  ldr x15, [x28, #CPU_REFILL_RET]
     add x15, x15, #4
     ret x15
@@ -406,7 +412,7 @@ _hv_xjump_thunk:
     ldr x1, [x7, #8]
     ldr w2, [x7]
     and w2, w2, #0x7fffffff
-    bl _hv_ijc_resolve
+    bl _hv_ijc_resolve_asm
     mov x6, x0
     ldr x0, [x28, #CPU_SP]
     mov sp, x0
@@ -423,8 +429,10 @@ _hv_xjump_thunk:
     ldr x30, [x28, #240]
     ldr x7, [x28, #CPU_REFILL_RET]
     cbz x6, 3f
+    tbz x6, #0, 4f
+    bic x6, x6, #1
     isb                           // as in hv_ijc_thunk
-    br x6
+4:  br x6
 3:  stp x0, x1, [x28]             // leave with pc = the target (and the guest's x30: hv_exit saves it)
     ldr x0, [x7, #8]
     str x0, [x28, #CPU_PC]
@@ -596,11 +604,13 @@ _hv_ijc_miss_thunk:
     BEFORE_C
     mov x1, x15
     mov w2, w7
-    bl _hv_ijc_resolve
+    bl _hv_ijc_resolve_asm
     AFTER_C
     cbz x6, 1f
+    tbz x6, #0, 2f
+    bic x6, x6, #1
     isb                           // a block found in the hash may be one another CPU just wrote
-    br x6
+2:  br x6
 1:  ldr x15, [x28, #0x130]
     str xzr, [x28, #CPU_MISS_SITE]
     b _hv_exit_thunk

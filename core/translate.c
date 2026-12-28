@@ -1335,7 +1335,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 ch = op.rn;
             }
             int win_bits = hv_window_enabled();
-            int gwin = win_bits && !e->in_cold && !e->flat && g_el == 0 && !grp->need_slot;
+            int gwin = win_bits && !e->in_cold && !e->flat && g_el == 0;
             grp->win = (uint8_t)gwin;
             if (gwin) {
                 /* Windowed group: ch < 2^win_bits guarantees ch + [0..GROUP_SPAN) stays inside the window + 16 KB guard. */
@@ -1359,7 +1359,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 put(e, ADD_LSL(15, ch, 7, 0)); /* x15 = host address of base_at_first + grp->lo */
             }
         } else if (e->pin_grp != gid) {
-            /* Pinned x15 was clobbered by an intervening instruction: reload gaddend and re-pin hb in x15. */
+            /* Pinned x15 was clobbered by an intervening instruction: reload win_base or gaddend and re-pin hb in x15. */
+            uint32_t addend_off = grp->win ? HV_CPU_WIN_BASE : HV_CPU_GADDEND + 8 * grp->slot;
             if (is_stolen(op.rn)) {
                 int rs = use_rc(e) ? rc_find(e, op.rn) : -1;
                 int base_reg = 6;
@@ -1370,11 +1371,11 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                     rc_clobber_host(e, 5u);
                     put(e, LDR_X(6, 28, slot_of(op.rn)));
                 }
-                put(e, LDR_X(15, 28, HV_CPU_GADDEND + 8 * grp->slot));
+                put(e, LDR_X(15, 28, addend_off));
                 put(e, ADD_LSL(15, base_reg, 15, 0));
             } else {
                 rc_clobber_host(e, 4u);
-                put(e, LDR_X(15, 28, HV_CPU_GADDEND + 8 * grp->slot));
+                put(e, LDR_X(15, 28, addend_off));
                 put(e, op.rn == 31 ? ADD_EXT(15, 31, 15, 3, 0) : ADD_LSL(15, op.rn, 15, 0));
             }
             int64_t cur_delta = (int64_t)e->goff[e->cur_i] - (op.mode == HV_ADDR_POST ? 0 : op.imm);

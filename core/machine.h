@@ -62,7 +62,7 @@ _Static_assert((HV_BLOCK_EL1 | HV_BLOCK_FPOFF | HV_BLOCK_SPX | HV_BLOCK_PAN) <= 
 
 #define HV_MAX_RAM 8
 #define HV_MAX_MMIO 48
-#define HV_BLOCK_HASH (1 << 21) /* one bucket per block: chains are walked on every front-cache miss */
+#define HV_BLOCK_HASH (1 << 22) /* one bucket per block: chains are walked on every front-cache miss */
 #define HV_JC_BITS 16
 #define HV_MAX_BLOCKS (3 << 20) /* a macOS boot runs well over a million distinct blocks; a full flush retranslates them all */
 #define HV_PROF_RING (1 << 16)
@@ -152,7 +152,7 @@ _Static_assert(HV_MAX_CPUS <= UINT16_MAX, "HvBlock.maker width");
    names another address space) and put back when it comes back, as a TLB
    tagged by ASID keeps them. Any TLBI that could touch the address space
    (here or from another CPU) bumps gen; a stash whose gen moved is dropped. */
-#define HV_STASHES 8
+#define HV_STASHES 16
 #define HV_STASH_CAP 1024
 typedef struct HvTlbStash {
     uint64_t ttbr0;      /* the address space (0: empty); read by other CPUs */
@@ -192,7 +192,8 @@ typedef struct HvPerCpu {
     /* Per user id: which 32 MB chunks of its VA (hashed into 256) have cached
        targets, so a TLBI for a big range elsewhere (data, nearly always) drops nothing. */
     uint64_t (*cid_chunks)[4];
-    uint64_t last_fill[2];
+    uint64_t last_fill[2][4];
+    uint8_t last_fill_pos[2];
     /* Per half, hashed by (page ^ salt): which 256-byte pieces of the page have
        cached targets, so dropping a page clears 64 entries per piece instead of
        all 4096. A slot two keys wanted is spoiled (key ~0: scan it all); only
@@ -232,6 +233,7 @@ typedef struct HvPerCpu {
     HvWalkCacheEntry wc_ent[HV_WALK_CACHE_SIZE];
     uint64_t wc_tcr;
     uint32_t wc_gen, wc_seen_gen;
+    uint64_t seen_pub_seq;   /* last m->jit_pub_seq this CPU synchronized with ISB */
 } HvPerCpu;
 
 enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
@@ -247,6 +249,7 @@ typedef struct HvMachine {
     int nmmio;
 
     HvJitRegion jit;
+    uint64_t jit_pub_seq; /* bumped on every block publish so readers only ISB when another CPU published */
     HvBlock *hash[HV_BLOCK_HASH];
     HvBlock *blocks;
     int nblocks;

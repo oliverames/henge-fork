@@ -415,6 +415,8 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     m->nblocks++;
     b->next = m->hash[h];
     __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
+    uint64_t prev_pub = __atomic_fetch_add(&m->jit_pub_seq, 1, __ATOMIC_RELEASE);
+    if (cpu->pc_state && cpu->pc_state->seen_pub_seq == prev_pub) cpu->pc_state->seen_pub_seq = prev_pub + 1;
     pthread_mutex_unlock(&m->tr_mu);
     jc[j].va = va, jc[j].b = b;
     return b;
@@ -509,6 +511,7 @@ static void *fast_resume(HvCpu *cpu) {
     void *code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
     if (!code) code = hv_ijc_resolve(cpu, va, flags); /* made already but not cached: cache it */
     if (code) {
+        p->seen_pub_seq = __atomic_load_n(&m->jit_pub_seq, __ATOMIC_ACQUIRE); /* _hv_helper_entry runs isb before entering code */
         cpu->exit_reason = HV_EXIT_BRANCH;
         if (m->stats_interval) m->stats.fast_resumes++;
     } else if (m->stats_interval) m->stats.fr_fail[4]++;
@@ -1345,7 +1348,15 @@ static int run_loop(HvCpu *cpu, int one) {
         if (m->stats_interval && cpu->index == 0 && (m->stats.blocks & 0xffff) == 0) print_stats(cpu, 0);
         if (m->gen_checks && ((uint64_t)(b->code - m->jit.base) >= hv_jit_extent(&m->jit) || b->jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)))
             fprintf(stderr, "hengevm: cpu %u entering %p (rx+%llx, used %llx) for va %llx: block gen %u, now %u, maker %u\n", cpu->index, (void *)b->code, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen, b->maker);
-        hv_enter(cpu, b->code);
+        uintptr_t entry = (uintptr_t)b->code;
+        if (b->maker != cpu->index + 1) {
+            uint64_t pub = __atomic_load_n(&m->jit_pub_seq, __ATOMIC_ACQUIRE);
+            if (cpu->pc_state->seen_pub_seq != pub) {
+                cpu->pc_state->seen_pub_seq = pub;
+                entry |= 1u;
+            }
+        }
+        hv_enter(cpu, (void *)entry);
 
         if (cpu->exit_reason == HV_EXIT_BRANCH && cpu->last_stub && m->chain) {
             pending_chain = (uint64_t *)cpu->last_stub;

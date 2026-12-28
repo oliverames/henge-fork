@@ -194,12 +194,16 @@ void hv_window_drop_range(HvCpu *cpu, uint64_t va, uint64_t len) {
         unlock(w);
         return;
     }
+    uint32_t dropped = 0;
+    uint64_t min_p = end, max_p = first;
     if (((end - first) >> HV_TLB_PAGE_BITS) > w->n) { /* fewer live entries than pages in range: walk live[] */
         for (uint32_t k = 0; k < w->n;) {
             uint32_t i = w->live[k];
             uint64_t p = w->slot[i].va;
             if (p < end && p + WPAGE > first) {
-                unmap_page(w, p);
+                if (p < min_p) min_p = p;
+                if (p + WPAGE > max_p) max_p = p + WPAGE;
+                dropped++;
                 erase(w, i);
                 continue;
             }
@@ -209,10 +213,14 @@ void hv_window_drop_range(HvCpu *cpu, uint64_t va, uint64_t len) {
         for (uint64_t p = first; p < end; p += WPAGE) {
             int i = find(w, p);
             if (i < 0) continue;
-            unmap_page(w, p);
+            if (p < min_p) min_p = p;
+            if (p + WPAGE > max_p) max_p = p + WPAGE;
+            dropped++;
             erase(w, (uint32_t)i);
         }
     }
+    if (dropped == 1) unmap_page(w, min_p);
+    else if (dropped > 1) mmap(w->base + min_p, max_p - min_p, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     unlock(w);
 }
 
