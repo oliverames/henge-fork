@@ -539,11 +539,17 @@ static void *fast_resume(HvCpu *cpu) {
     void *code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
     if (!code) code = hv_ijc_resolve(cpu, va, flags); /* made already but not cached: cache it */
     if (code) {
-        p->seen_pub_seq = __atomic_load_n(&m->jit_pub_seq, __ATOMIC_ACQUIRE); /* _hv_helper_entry runs isb before entering code */
+        uintptr_t target = (uintptr_t)code;
+        uint64_t pub = __atomic_load_n(&m->jit_pub_seq, __ATOMIC_ACQUIRE);
+        if (p->seen_pub_seq != pub) {
+            p->seen_pub_seq = pub;
+            target |= 1u; /* signal _hv_helper_entry to run isb before entering code */
+        }
         cpu->exit_reason = HV_EXIT_BRANCH;
         if (m->stats_interval) m->stats.fast_resumes++;
+        return (void *)target;
     } else if (m->stats_interval) m->stats.fr_fail[4]++;
-    return code;
+    return NULL;
 }
 
 /* Blocks call this through hv_helper_entry. Returns 1 to leave the block. */

@@ -63,6 +63,7 @@ typedef struct {
     uint8_t plain;      /* exits: an ordinary branch (see put_branch_exit); 2: one whose exit_req check is done already */
     uint8_t cold;       /* emitted from the cold part (e.g. a group's fallback plain copy) */
     uint8_t retry_hot;  /* retry offset lives in hot even though o->cold is set (windowed Lfull_cold) */
+    uint8_t reload_win; /* reload x7 = cpu->win_base in retry trampoline before jumping back to hot retry */
 } Ool;
 
 /* Loads and stores on one base register, close together in a block: the first
@@ -124,6 +125,7 @@ typedef struct {
     uint32_t cur_i;
     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
     int pin_grp;                        /* group index when host x15 holds base_at_first + lo + addend, else -1 */
+    int pin_win;                        /* 1 when host x7 holds cpu->win_base (mutually exclusive with rc_guest[1]) */
     int8_t rc_guest[3];                 /* guest stolen reg (6, 7, 15, 18, 28) cached in host {6, 7, 15}, or -1 */
     uint8_t rc_dirty, rc_lru;           /* dirty bit per slot (0..2) and round-robin eviction cursor */
     int overflow;
@@ -320,26 +322,25 @@ static void put_ijc_jump_reg(Emit *e, int check, int src) {
         to_exit = e->n;
         put(e, 0x35000000u | 6);                            /* cbnz w6, exit (src still holds the VA) */
     }
-    /* The tag, VA ^ salt, also picks the slot (hv_ijc_index). Because salt is zero
-       in bits 47..0, src ^ (src >> 16) ^ (src >> 46) runs in parallel with loading salt and tab. */
+    /* The tag, VA ^ salt, also picks the slot (hv_ijc_index). Because salt is zero in bits 47..0,
+       (salt >> 16) is zero in bits 31..0 (below HV_IJC_BITS), so (src ^ (src >> 16)) ^ (tag >> 46)
+       matches (tag ^ (tag >> 16) ^ (tag >> 46)) in all slot bits while cutting one EOR off the chain. */
     uint32_t salt = HV_CPU_IJC_SALT + 8 * (e->flags & HV_BLOCK_EL1);
     uint32_t tab = HV_CPU_IJC_TAB + 8 * (e->flags & (HV_IJC_TABLES - 1));
     if (src != 15) {
-        put(e, 0xca400000u | (uint32_t)src << 16 | 16 << 10 | (uint32_t)src << 5 | 7); /* eor x7, src, src, lsr #16 */
         put(e, LDR_X(15, 28, salt));
         put(e, LDR_X(6, 28, tab));
-        put(e, 0xca400000u | (uint32_t)src << 16 | 46 << 10 | 7 << 5 | 7);             /* eor x7, x7, src, lsr #46 */
-        put(e, 0xca400000u | 15 << 16 | 46 << 10 | 7 << 5 | 7);                        /* eor x7, x7, x15, lsr #46 */
+        put(e, 0xca400000u | (uint32_t)src << 16 | 16 << 10 | (uint32_t)src << 5 | 7); /* eor x7, src, src, lsr #16 */
         put(e, 0xca000000u | 15 << 16 | (uint32_t)src << 5 | 15);                      /* eor x15, src, x15: the tag */
+        put(e, 0xca400000u | 15 << 16 | 46 << 10 | 7 << 5 | 7);                        /* eor x7, x7, x15, lsr #46 */
         put(e, UBFM_X(7, 7, 2, 2 + HV_IJC_BITS - 2));                                  /* ubfx x7, x7, #2, #bits - 1: the set */
     } else {
-        put(e, 0xca400000u | 15 << 16 | 16 << 10 | 15 << 5 | 7);                       /* eor x7, x15, x15, lsr #16 */
         put(e, LDR_X(6, 28, salt));
-        put(e, 0xca400000u | 15 << 16 | 46 << 10 | 7 << 5 | 7);                        /* eor x7, x7, x15, lsr #46 */
-        put(e, 0xca400000u | 6 << 16 | 46 << 10 | 7 << 5 | 7);                         /* eor x7, x7, x6, lsr #46 */
+        put(e, 0xca400000u | 15 << 16 | 16 << 10 | 15 << 5 | 7);                       /* eor x7, x15, x15, lsr #16 */
         put(e, 0xca000000u | 6 << 16 | 15 << 5 | 15);                                  /* eor x15, x15, x6: the tag */
-        put(e, UBFM_X(7, 7, 2, 2 + HV_IJC_BITS - 2));
         put(e, LDR_X(6, 28, tab));
+        put(e, 0xca400000u | 15 << 16 | 46 << 10 | 7 << 5 | 7);                        /* eor x7, x7, x15, lsr #46 */
+        put(e, UBFM_X(7, 7, 2, 2 + HV_IJC_BITS - 2));
     }
     put(e, ADD_LSL(6, 6, 7, 5));
     put(e, LDP_X(7, 6, 6, 0));                              /* way 0: x7 = tag, x6 = target in one load */
@@ -750,6 +751,7 @@ static void rc_flush(Emit *e, uint8_t mask, int drop) {
 
 static void rc_clobber_host(Emit *e, uint8_t mask) {
     rc_flush(e, mask, 1);
+    if (mask & 2u) e->pin_win = 0;
     if (mask & 4u) e->pin_grp = -1;
 }
 
@@ -789,6 +791,7 @@ static int rc_alloc(Emit *e, int greg, uint8_t avoid, int *existed) {
     }
     if (pick_s < 0) return -1;
     if (e->rc_guest[pick_s] >= 0) rc_flush_slot(e, pick_s, 1);
+    if (pick_s == 1) e->pin_win = 0;
     if (pick_s == 2) e->pin_grp = -1;
     e->rc_guest[pick_s] = (int8_t)greg;
     return pick_s;
@@ -870,6 +873,7 @@ static void translate_copy(Emit *e, uint32_t insn) {
         for (int k = 0; k < n; k++) {
             scratch_of[k] = is_free(guest_of[k]) ? guest_of[k] : pick(&used);
             if (!is_free(guest_of[k])) rc_clobber_host(e, rc_host_bit(scratch_of[k]));
+            else if (scratch_of[k] == 7) e->pin_win = 0;
             regs[k] = (uint8_t)scratch_of[k];
         }
     }
@@ -941,6 +945,7 @@ static void put_strip(Emit *e, int r) {
     uint32_t used = (1u << r) | (e->pin_grp >= 0 ? (1u << 15) : 0u);
     if (!is_stolen(r)) {
         uint8_t t = pick(&used);
+        if (t == 7) e->pin_win = 0;
         spill(e, &t, 1);
         put(e, SBFM_X(t, r, 55, 55));
         put(e, BFM_X(r, t, 16, 6));
@@ -950,6 +955,7 @@ static void put_strip(Emit *e, int r) {
     uint8_t regs[2];
     regs[0] = pick(&used);
     regs[1] = pick(&used);
+    if (regs[0] == 7 || regs[1] == 7) e->pin_win = 0;
     spill(e, regs, 2);
     put(e, LDR_X(regs[0], 28, slot_of(r)));
     put(e, SBFM_X(regs[1], regs[0], 55, 55));
@@ -1343,6 +1349,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         int pinned = 1;
         int host = 15;
         if (role == 1) {
+            int had_win = e->pin_win;
             rc_flush_all(e);
             uint32_t grp_retry = e->n;
             int64_t lo = grp->lo, len = grp->hi - grp->lo;
@@ -1366,8 +1373,9 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 put_win_check(e, 15, ch, win_bits);
                 put(e, CBNZ_X(15));
                 put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)gid, .nrestore = 3, .restore = {6, 7, 15}});
-                put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
+                if (!had_win) put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
                 put(e, ADD_LSL(15, ch, 7, 0)); /* x15 = win_base + base_at_first + grp->lo */
+                e->pin_win = 1;
             } else {
                 int32_t gtlb = put_tlb_slot(e, 7, ch, g_el);
                 if (grp->store) put(e, LDP_X_S(7, 15, 7, gtlb + 8)); /* x7 = addend, x15 = write_tag */
@@ -1508,6 +1516,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 if (e->rc_guest[k] >= 0)
                     put(e, LDR_X(rc_host[k], 28, slot_of(e->rc_guest[k])));
             if (keep_x15) put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
+            if (e->pin_win) put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
             put(e, B_OP);
             plink(e, e->n - 1, 1, win_join_hot, 0);
             cold_off(e);
@@ -1516,6 +1525,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         return;
     }
 
+    int had_win = e->pin_win;
     rc_flush_all(e);
     uint32_t used = 0;
     if (!literal) used |= 1u << op.rn;
@@ -1625,11 +1635,15 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         else host = T;
     }
     uint32_t win_cbnz = 0, win_access = 0, win_adr = 0;
+    int rm_uses_T = op.mode == HV_ADDR_REG && is_stolen(op.rm);
+    int win_reused = win && had_win && T == 7 && !rm_uses_T;
+    int win_keep = win && T == 7 && host != 7 && !rm_uses_T && !(pair && !op.vec && is_stolen(op.rt)) &&
+                   !((op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST) && base_stolen && !sp_base);
     if (win) {
         put_win_check(e, U, addr, win_bits);
         win_cbnz = e->n;
         put(e, CBNZ_X(U)); /* not-taken branch to cold Lfull */
-        put(e, LDR_X(T, 28, HV_CPU_WIN_BASE));
+        if (!win_reused) put(e, LDR_X(T, 28, HV_CPU_WIN_BASE));
         win_access = e->n;
     } else if (!role) {
     int32_t tlb = put_tlb_slot(e, T, addr, el_idx);
@@ -1784,15 +1798,36 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
                          .recheck = hv_knob[HV_K_RECHECK] && op.bytes <= HV_TLB_ADJ, .addr = (uint8_t)addr,
                          .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
-                         .retry = retry, .retry_hot = 1, .rflags = rflags,
+                         .retry = retry, .retry_hot = 1, .reload_win = (uint8_t)win_reused, .rflags = rflags,
                          .flags = (can_refill ? 1u << 9 : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3});
         slow = e->nool - 1;
-        put(e, B_OP);
-        plink(e, e->n - 1, 1, win_access, 0);
-        e->ool[slow].join = e->n;
-        put(e, B_OP);
-        plink(e, e->n - 1, 1, win_join_hot, 0);
+        if (win_keep) {
+            /* Emit the cold-path TLB-hit access inline and restore x7 = win_base so hot code keeps x7 pinned. */
+            if (!reg_offset) put(e, ADD_LSL(host, addr, T, 0));
+            if (rt_stolen && !plain_load) put(e, LDR_X(rt, 28, slot_of(op.rt)));
+            if (rt2_stolen && rt2 != rt && !plain_load) put(e, LDR_X(rt2, 28, slot_of(op.rt2)));
+            put(e, out);
+            if (op.load) {
+                if (rt_stolen) put(e, STR_X(rt, 28, slot_of(op.rt)));
+                if (rt2_stolen) put(e, STR_X(rt2, 28, slot_of(op.rt2)));
+            }
+            if (op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST) put_add_imm(e, op.rn, op.rn, op.imm);
+            put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
+            put(e, B_OP);
+            plink(e, e->n - 1, 1, win_join_hot, 0);
+            e->ool[slow].join = e->n;
+            put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
+            put(e, B_OP);
+            plink(e, e->n - 1, 1, win_join_hot, 0);
+        } else {
+            put(e, B_OP);
+            plink(e, e->n - 1, 1, win_access, 0);
+            e->ool[slow].join = e->n;
+            put(e, B_OP);
+            plink(e, e->n - 1, 1, win_join_hot, 0);
+        }
         cold_off(e);
+        if (win_keep) e->pin_win = 1;
     } else if (slow != ~0u) {
         e->ool[slow].join = e->n;
     }
@@ -2600,8 +2635,9 @@ static void emit_ool(Emit *e) {
         uint32_t retry = o->retry;
         if (refill && !e->flat && (!o->cold || o->retry_hot)) { /* the refill's way back counts words, so a word near it to go on from */
             retry = e->n;
+            if (o->reload_win) put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
             put(e, B_OP);
-            plink(e, retry, 1, o->retry, 0);
+            plink(e, e->n - 1, 1, o->retry, 0);
         }
         uint32_t site_at = link_site(e, o->at, o->cold);
         if (o->recheck) { /* the fast check refuses a page's last 15 bytes: check exactly, and go back if it fits */
@@ -2789,7 +2825,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
         /* Another load or store: what it may write. */
         if (op.load && !op.vec) KILL(op.rt), KILL(op.rt2);
         KILL(op.rs);
-        if (op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST || op.mode == HV_ADDR_REG) KILL(op.rn);
+        if (op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST) KILL(op.rn);
         if (op.kind == HV_MEM_VEC_MULTI || op.kind == HV_MEM_VEC_SINGLE) KILL(op.rn);
     }
 #undef KILL
@@ -2849,7 +2885,8 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
             }
         }
         g->need_slot = (uint8_t)need;
-        if (!need) {
+        /* Windowed EL0 groups reload cpu->win_base rather than cpu->gaddend[slot], so they consume no group slot. */
+        if (!need || (hv_window_enabled() && !e->in_cold && !e->flat && !(e->flags & HV_BLOCK_EL1) && !hv_knob[HV_K_TEST3])) {
             g->slot = 0;
             continue;
         }
@@ -2890,6 +2927,7 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
         uint32_t end = g->end < ntrans ? g->end : ntrans - 1;
         g->copy_at = e->n;
         e->pin_grp = -1;
+        e->pin_win = 0;
         rc_reset(e);
         /* Non-windowed groups refill TLB misses in OOL_GROUP and retry the fast grouped path,
            so this fallback copy only runs on page crossings, MMIO, code writes, or faults: emit
@@ -2947,6 +2985,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->m = m;
     e->nogroup = nogroup;
     e->pin_grp = -1;
+    e->pin_win = 0;
     rc_reset(e);
 
     /* No prologue: hv_enter, chained exits and the indirect-branch cache all
@@ -2966,7 +3005,10 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
             m->stats.kind_insns[k & 15]++;
             m->stats.kind_words[k & 15] += e->n - n0;
         }
-        if (e->is_gend[i]) rc_flush_all(e);
+        if (e->is_gend[i]) {
+            rc_flush_all(e);
+            e->pin_win = 0;
+        }
         e->after[i] = e->n;
         i++;
         if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->other_n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL || e->nrel + 256 > MAX_RELS) break;

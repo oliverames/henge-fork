@@ -199,7 +199,6 @@ Lrestore_host:
 _hv_helper_entry:
     // Guest x0, x1 and x30 are saved; x0 = HvHelperInfo *, x30 = resume address.
     str x30, [x28, #CPU_HELPER_RET]
-    str x30, [x28, #CPU_HELPER_FROM]
     mov x1, x0
     SAVE_X2_X29
     // The guest's SP into the HvCpu (C reads and changes it: exceptions, SPSel), the host's stack back.
@@ -211,23 +210,18 @@ _hv_helper_entry:
     sub x0, x28, #CPU_BASE_PAGES, lsl #12
     bl _hv_helper
     cbnz w0, Lrestore_host
-    ldr x15, [x28, #CPU_HELPER_RET]
-    ldr x0, [x28, #CPU_HELPER_FROM]
-    eor x15, x15, x0
     LOAD_FLAGS_FP
     LOAD_X1_X30
     ldr x0, [x28, #CPU_SP]
     mov sp, x0
     // Back into the block, or (after an SVC or ERET) to the start of the next
-    // one, which wants guest x0 live as well; host x15 is scratch.
-    cbnz x15, 1f
+    // one; fast_resume sets bit 0 only when another CPU published new JIT code.
     ldr x15, [x28, #CPU_HELPER_RET]
     ldr x0, [x28]
-    ret x15
-1:  ldr x15, [x28, #CPU_HELPER_RET]
-    ldr x0, [x28]
-    isb                           // the next block may be one another CPU just wrote (see hv_enter)
-    ret x15
+    tbz x15, #0, 1f
+    bic x15, x15, #1
+    isb
+1:  ret x15
 
 // Shared tails of translated code, so each call site is a few words (the
 // stub's data follows its blr; blocks reach these through HvCpu, not BL, since
@@ -369,13 +363,13 @@ _hv_xjump_thunk:
     ldr w6, [x28, #CPU_EXIT_REQ]
     cbnz w6, 3f
 2:  str x7, [x28, #CPU_REFILL_RET]
+    ldr x7, [x7, #8]              // hoist target VA load in parallel with salt/tab lookups
     and x6, x15, #1
     add x6, x28, x6, lsl #3
     ldr x6, [x6, #CPU_IJC_SALT]
     and x15, x15, #15
     add x15, x28, x15, lsl #3
     ldr x15, [x15, #CPU_IJC_TAB]  // this flags value's table
-    ldr x7, [x7, #8]
     eor x7, x7, x6                // the tag
     eor x6, x7, x7, lsr #16
     eor x6, x6, x7, lsr #46
