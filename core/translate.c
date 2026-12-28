@@ -43,7 +43,7 @@ typedef struct {
     uint8_t cold; /* the instruction is in the cold part */
 } LitFix;
 
-enum { OOL_EXIT, OOL_SLOW, OOL_SYS, OOL_MRS, OOL_MSR, OOL_GROUP };
+enum { OOL_EXIT, OOL_SLOW, OOL_SYS, OOL_MRS, OOL_MSR, OOL_EXC, OOL_GROUP };
 
 typedef struct {
     uint32_t at;        /* the branch that jumps here */
@@ -2566,8 +2566,31 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         return 1;
     case HV_INSN_EXCEPTION:
         rc_flush_all(e);
+        if ((insn & 0xffe0001f) == 0xd4000002 && (e->flags & HV_BLOCK_EL1)) {
+            /* Inline vmapple PAC HVCs (0xc1000000, 0xc1000002..0xc1000006, called by XNU on every context switch):
+               all are no-ops returning 0 in x0, avoiding a full 1 KB SIMD save/restore into hv_helper. */
+            static int psci_log = -1;
+            if (psci_log < 0) psci_log = getenv("HV_PSCI_LOG") != NULL;
+            if (!e->m->log && !psci_log && !e->in_cold) {
+                put(e, 0x52b82006u); /* movz w6, #0xc100, lsl #16 */
+                put(e, 0x4b060006u); /* sub  w6, w0, w6 */
+                put(e, 0x53037cc7u); /* lsr  w7, w6, #3 */
+                put(e, 0x35000007u); /* cbnz w7, ool_exc */
+                put_ool(e, (Ool){.kind = OOL_EXC, .pc = pc, .insn = insn});
+                uint32_t o1 = e->nool - 1;
+                put(e, 0x52800fa7u); /* movz w7, #0x7d (bits 0,2,3,4,5,6) */
+                put(e, 0x1ac624e7u); /* lsrv w7, w7, w6 */
+                put(e, 0x36000007u); /* tbz  w7, #0, ool_exc */
+                put_ool(e, (Ool){.kind = OOL_EXC, .pc = pc, .insn = insn});
+                uint32_t o2 = e->nool - 1;
+                put(e, 0xd2800000u); /* movz x0, #0 */
+                e->ool[o1].join = e->ool[o2].join = e->n;
+                return 0;
+            }
+            put_helper(e, pc, insn, HV_OP_EXCEPTION);
+            return 0; /* HVC returns like a call */
+        }
         put_helper(e, pc, insn, HV_OP_EXCEPTION);
-        if ((insn & 0xffe0001f) == 0xd4000002 && (e->flags & HV_BLOCK_EL1)) return 0; /* HVC returns like a call */
         put_exit(e, pc + 4);
         return 1;
     case HV_INSN_ERET:
@@ -2701,7 +2724,11 @@ static void emit_ool(Emit *e) {
             put_helper(e, o->pc, o->insn, HV_OP_MSR);
             put_exit(e, o->pc + 4);
         } else {
-            put_helper(e, o->pc, o->insn, o->kind == OOL_SYS ? HV_OP_SYS : o->kind == OOL_MRS ? HV_OP_MRS : HV_OP_MEM);
+            uint32_t op = o->kind == OOL_SYS ? HV_OP_SYS
+                        : o->kind == OOL_MRS ? HV_OP_MRS
+                        : o->kind == OOL_EXC ? HV_OP_EXCEPTION
+                                             : HV_OP_MEM;
+            put_helper(e, o->pc, o->insn, op);
             put(e, B_OP);
             plink(e, e->n - 1, 1, o->join, o->cold);
         }
