@@ -219,6 +219,22 @@ PROGRAM stolen
     add x14, x14, #1
 6:  udiv x15, x28, x14
     eor x18, x18, x28, lsl #3
+    // Per-block RegCache stress on x6, x7, x15 across ALU, movk/bfi, x18/x28, cbz/tbnz, and br.
+    movz x6, #0x1234
+    movk x6, #0x5678, lsl #16
+    add x7, x6, x15
+    eor x15, x7, x6, lsr #4
+    bfi x6, x7, #8, #12
+    add x18, x6, x28
+    madd x7, x6, x15, x18
+    add w6, w6, #9
+    cbz x6, 7f
+    tbnz x7, #0, 7f
+    add x15, x15, #1
+7:  adr x15, 8f
+    br x15
+    add x6, x6, #99
+8:  add x6, x6, x7
 END stolen
 
 PROGRAM pcrel
