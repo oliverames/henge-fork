@@ -1754,7 +1754,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
        through the ADR XZR marker that follows the access. */
     int win_bits = hv_window_enabled();
     uint8_t sp_tmp[4];
-    int win = win_bits && !role && !e->in_cold && !e->flat && g_el == 0 && (op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_PAIR) &&
+    int win = win_bits && !role && !e->in_cold && !e->flat && g_el == 0 &&
+              (op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_PAIR || op.kind == HV_MEM_LDRA) &&
               !(op.kind == HV_MEM_PAIR && op.load && !op.vec && (op.rt == op.rn || op.rt2 == op.rn)) &&
               !vec_kind && !rmw && !op.align && !e->slow_mem && !need_spill(s, 3, sp_tmp);
     /* A pair's host address goes in its own register: Lfull needs the guest one again. When that is A, T
@@ -2623,7 +2624,7 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
                 uint64_t na = 0;
                 if (op.kind == HV_MEM_LITERAL && !op.vec && op.size == 3 && !op.sign && op.rt < 31) {
                     nk = 2, na = pc + (uint64_t)op.imm;
-                } else if (op.kind == HV_MEM_SINGLE && op.load && !op.vec && op.size == 3 && !op.sign &&
+                } else if ((op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_LDRA) && op.load && !op.vec && op.size == 3 && !op.sign &&
                            op.rt < 31 && op.rn < 31 && e->val_kind[op.rn] == 1 &&
                            (op.mode == HV_ADDR_OFFSET || op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST)) {
                     nk = 2, na = e->val_addr[op.rn] + (uint64_t)(op.mode == HV_ADDR_POST ? 0 : op.imm);
@@ -2987,10 +2988,20 @@ static void emit_ool(Emit *e) {
    ALU and SIMD (writing at most Rd), PC-relative, PAC, prefetches and other
    loads and stores; anything else ends every group. */
 static int group_op(const HvMemOp *op) {
-    if (!((op->kind == HV_MEM_SINGLE || op->kind == HV_MEM_PAIR) && !op->align && !op->unpriv && op->bytes <= 64))
+    if (!((op->kind == HV_MEM_SINGLE || op->kind == HV_MEM_PAIR || op->kind == HV_MEM_LDRA) && !op->align && !op->unpriv && op->bytes <= 64))
         return 0;
     if (op->mode == HV_ADDR_OFFSET) return 1;
     return (op->mode == HV_ADDR_PRE || op->mode == HV_ADDR_POST) && (op->rn == 31 || !is_stolen(op->rn));
+}
+
+/* 1 if `insn` is an inline MRS of TPIDR_EL0/TPIDRRO_EL0 (or TPIDR_EL1 at EL1), which touches only Rt. */
+static int is_tpidr_mrs(uint32_t insn, uint32_t flags, int log) {
+    if (log >= 3 || ((insn >> 19) & 3) == 0 || !((insn >> 21) & 1)) return 0;
+    uint32_t reg = (insn >> 5) & 0xffff;
+    if (reg == (3u << 14 | 3u << 11 | 13u << 7 | 0u << 3 | 2u)) return 1; /* TPIDR_EL0 */
+    if (reg == (3u << 14 | 3u << 11 | 13u << 7 | 0u << 3 | 3u)) return 1; /* TPIDRRO_EL0 */
+    if ((flags & HV_BLOCK_EL1) && reg == (3u << 14 | 0u << 11 | 13u << 7 | 0u << 3 | 4u)) return 1; /* TPIDR_EL1 */
+    return 0;
 }
 
 static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {
@@ -3068,6 +3079,16 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
             continue;
         }
         if (kind == HV_INSN_PREFETCH) continue;
+        if (kind == HV_INSN_BARRIER) {
+            uint32_t op2 = (insn >> 5) & 7;
+            if (op2 == 4 || op2 == 5 || op2 == 7) continue; /* DSB, DMB, SB: 1 host word, no GPR writes */
+            break;
+        }
+        if (kind == HV_INSN_SYSREG && is_tpidr_mrs(insn, e->flags, e->m->log)) {
+            int rt = insn & 31;
+            if (rt < 31) KILL(rt);
+            continue;
+        }
         if (kind != HV_INSN_MEMORY) break;
         HvMemOp op;
         if (hv_mem_decode(insn, &op) != 0) break;
@@ -3136,6 +3157,8 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
             } else if (kind == HV_INSN_PAC) {
                 int eff = pac_effect(insn);
                 if ((eff == 3 || eff == 4) && is_stolen(insn & 31)) need = 1;
+            } else if (kind == HV_INSN_SYSREG) {
+                if (is_stolen(insn & 31)) need = 1;
             } else if (kind == HV_INSN_PCREL) {
                 if (!use_rc(e) && ((insn & 31) == 15 || (insn & 31) == 18 || (insn & 31) == 28)) need = 1;
             } else if (kind == HV_INSN_COPY) {
