@@ -452,6 +452,7 @@ void hv_machine_free(HvMachine *m) {
     free(m->chunk_next);
     free(m->hash_seen);
     for (int i = 0; i < HV_JIT_MAX_SEGS; i++) free(m->seg_slots[i]);
+    hv_window_pool_free(m);
     for (int i = 0; i < HV_MAX_CPUS; i++) {
         hv_window_free_percpu(&m->percpu[i]);
         /* hv_run keeps a thread send right for statistics; CPU workers have ended. */
