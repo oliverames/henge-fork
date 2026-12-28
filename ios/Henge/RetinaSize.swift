@@ -7,49 +7,46 @@ import CoreGraphics
 /// 3 on an iPhone Duo) and stays put when an iPad is set to a larger-space Display Zoom, while the panel's pixels
 /// do not change: `nativeScale` is panel pixels per point and follows the zoom. Pixels from points use `nativeScale`.
 enum RetinaSize {
-    /// MacBook Pro-style corner geometry for a built-in display with physical corner radius `panelRadius` (in iOS pt).
-    /// macOS's menu bar Apple logo and right-side status items clear up to ~20 macOS pt of corner radius (matching a
-    /// 14" MacBook Pro's ~20.2 pt corners). When a phone's physical corner radius is larger (59 pt on iPhone Duo),
-    /// the Mac screen is inset just enough for a continuous rounded rectangle of `cornerRadius` to sit completely
-    /// inside the physical display bezel without clipping any corner.
+    /// Top-only safe-aperture band (MacBook Pro below-notch style) for a built-in display whose physical corner
+    /// radius `panelRadius` (in iOS pt) is larger than macOS's fixed ~20 macOS pt menu bar margin (59 pt on iPhone
+    /// Duo). Dropping only the top edge by `topBand` clears both the Apple logo and the menu bar clock with zero
+    /// black bars on the left, right, or bottom; the physical bezel rounds the bottom corners naturally.
     struct CornerFit: Equatable {
-        let inset: CGFloat
+        let topBand: CGFloat
         let cornerRadius: CGFloat
 
-        static let none = CornerFit(inset: 0, cornerRadius: 0)
+        static let none = CornerFit(topBand: 0, cornerRadius: 0)
     }
 
     /// A size macOS is asked for is a multiple of 8, like every size Henge offers.
     private static func floor8(_ v: CGFloat) -> Int { Int(v) / 8 * 8 }
 
-    /// Corner radius and minimum edge inset (in iOS pt) so the Mac's rounded corners sit inside the device's physical
-    /// continuous corners without clipping the Apple logo, menu bar clock, Dock, or window corners.
-    ///
-    /// For Apple's continuous squircle, an inner rounded rectangle of radius `r` sits completely inside an outer one
-    /// of radius `R` when inset symmetrically by at least `0.2915 * (R - r)` (circular arc: `0.2929 * (R - r)`).
-    /// We use `0.295 * (R - r) + 1` rounded up to whole points for a crisp bezel margin.
+    /// Minimum top-only band (in iOS pt) so the macOS menu bar's Apple logo (x = 20 macOS pt, y = 7 macOS pt) and
+    /// rightmost status items clear the physical display's top rounded corners with zero side or bottom bars.
     static func corners(panelRadius: CGFloat, nativeScale: CGFloat, panelWidth: CGFloat, retina: Bool) -> CornerFit {
         guard panelRadius > 0, nativeScale > 0 else { return .none }
-        // 20 macOS pt in iOS points: at 2x Retina that is 40 physical px = 40 / nativeScale iOS pt;
-        // at 1x Fit (1920 px wide) that is 20 * panelWidth / 1920 iOS pt.
-        let macBookSafeRadius: CGFloat = retina ? (40.0 / nativeScale) : (20.0 * min(panelWidth, 1920) / 1920.0)
-        let r = min(panelRadius, macBookSafeRadius)
-        guard panelRadius > r + 0.5 else { return CornerFit(inset: 0, cornerRadius: r) }
-        let pad = ceil((panelRadius - r) * 0.295 + 1.0)
-        return CornerFit(inset: pad, cornerRadius: r)
+        // 1 macOS pt in iOS pt: at 2x Retina that is 2 / nativeScale; at 1x Fit (1920 px wide) panelWidth / 1920.
+        let macPt: CGFloat = retina ? (2.0 / nativeScale) : (min(panelWidth, 1920) / 1920.0)
+        // Apple glyph starts at 20 macOS pt from the left edge (require 2 macOS pt clearance -> x = 18 macOS pt),
+        // and its top sits 7 macOS pt below the top of the Mac screen.
+        let clearX = 18.0 * macPt
+        guard panelRadius > clearX + 0.5 else { return .none }
+        let dx = panelRadius - clearX
+        let curveY = panelRadius - (panelRadius * panelRadius - dx * dx).squareRoot()
+        let glyphTopY = 7.0 * macPt
+        let band = ceil(max(0, curveY - glyphTopY) + 1.0)
+        return CornerFit(topBand: band, cornerRadius: 0)
     }
 
-    /// The whole panel on its side, every physical pixel, minus any side strip and corner-clearance inset.
+    /// The whole panel on its side, every physical pixel, minus any side strip and top corner-clearance band.
     /// `strip` is a width in points kept at the right (an iPhone Duo's side strip for the status bar and controls);
-    /// it comes off the long side (and when larger than the corner inset, already clears the right corners).
+    /// it comes off the long side.
     static func panel(nativePixels: CGSize, nativeScale: CGFloat, strip: CGFloat = 0, cornerRadius: CGFloat = 0) -> (width: Int, height: Int) {
         let longPx = max(nativePixels.width, nativePixels.height)
         let shortPx = min(nativePixels.width, nativePixels.height)
         let fit = corners(panelRadius: cornerRadius, nativeScale: nativeScale, panelWidth: longPx / max(nativeScale, 1), retina: true)
-        let leftPt = fit.inset
-        let rightPt = max(strip, fit.inset)
-        let long = longPx - (leftPt + rightPt) * nativeScale
-        let short = shortPx - 2 * fit.inset * nativeScale
+        let long = longPx - strip * nativeScale
+        let short = shortPx - fit.topBand * nativeScale
         return (floor8(long), floor8(short))
     }
 

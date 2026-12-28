@@ -296,6 +296,7 @@ struct SessionView: View {
         let touch: CGRect     // what is a trackpad besides the pad itself
         let fillsPhone: Bool
         let cornerRadius: CGFloat
+        let topBand: CGFloat  // slim top-only black band clearing physical corners (e.g. iPhone Duo)
         let toolsY: CGFloat
         let pad: CGRect
         let insets: EdgeInsets
@@ -315,11 +316,9 @@ struct SessionView: View {
             let side = Device.isPad && big ? max(insets.leading, insets.trailing) : 0
             let s = big ? strip : 0
             // Narrow 16:9+ phones already letterbox horizontally past their corners; squarer panels (iPhone Duo)
-            // reach into the physical rounded corners and need the corner-clearance inset.
-            let pad: CGFloat = (full.width / max(full.height, 1) < 16.0 / 9.0) ? cornerFit.inset : 0
-            let left = max(side, pad)
-            let right = max(side, max(s, pad))
-            return CGSize(width: full.width - left - right, height: full.height - 2 * pad)
+            // reach into the physical top corners and use a slim top-only band (zero left/right/bottom bars).
+            let band: CGFloat = (full.width / max(full.height, 1) < 16.0 / 9.0) ? cornerFit.topBand : 0
+            return CGSize(width: full.width - side - max(side, s), height: full.height - band)
         }
 
         init(full: CGSize, insets: EdgeInsets, landscape: Bool, zoomed: Bool, typing: Bool, centre: CGPoint, aspect: CGFloat,
@@ -336,28 +335,31 @@ struct SessionView: View {
                 touch = CGRect(origin: .zero, size: full)
                 fillsPhone = true
                 cornerRadius = 0
+                topBand = 0
                 toolsY = 0
                 pad = .zero
             } else if landscape, big {
                 // Room to keep the controls off the Mac's menu bar, and the Mac above the on-screen keyboard.
                 let bar: CGFloat = 62
-                // An iPad keeps clear of its side insets; a big iPhone (iPhone Duo) keeps clear of its rounded corners.
+                // An iPad keeps clear of its side insets; a big iPhone (iPhone Duo) keeps a slim top-only band
+                // so the menu bar clears the physical top corners with zero black bars on left, right, or bottom.
                 let side = Device.isPad ? max(insets.leading, insets.trailing) : 0
                 // The strip at the right, for the status bar's column and the controls (not while typing: the
                 // keyboard covers most of it, and the controls go back above the Mac).
                 let strip = typing ? 0 : strip
-                let cornerPad = cornerFit.inset
-                let left = max(side, cornerPad)
-                let right = max(side, max(strip, cornerPad))
-                let room = typing ? full.height - insets.bottom - insets.top - bar - 8 : full.height - 2 * cornerPad
+                let band = typing ? 0 : cornerFit.topBand
+                let left = side
+                let right = max(side, strip)
+                let room = typing ? full.height - insets.bottom - insets.top - bar - 8 : full.height - band
                 let availW = full.width - left - right
                 let height = max(min(room, availW / aspect), 200)
                 let width = height * aspect
-                let y = typing ? insets.top + bar : cornerPad + (room - height) / 2
+                let y = typing ? insets.top + bar : band + (room - height) / 2
                 screen = CGRect(x: left + (availW - width) / 2, y: y, width: width, height: height)
                 touch = CGRect(origin: .zero, size: full)
                 fillsPhone = true
                 cornerRadius = cornerFit.cornerRadius
+                topBand = band
                 toolsY = 0
                 pad = .zero
                 if strip > 0 {
@@ -367,18 +369,18 @@ struct SessionView: View {
                 }
             } else if landscape {
                 // Phones wider than the Mac fill the height with room to spare beside the Dynamic Island and physical
-                // corners; squarer screens (iPhone Duo outer screen) inset cleanly inside the rounded corners.
+                // corners; squarer screens (iPhone Duo outer screen) use the slim top-only corner band.
                 let naturalMarginX = (full.width - full.height * aspect) / 2
-                let needsCornerPad = naturalMarginX < panelRadius
-                let cornerPad = needsCornerPad ? cornerFit.inset : 0
-                let availW = full.width - 2 * cornerPad
-                let availH = full.height - 2 * cornerPad
-                let height = min(availH, availW / aspect)
+                let needsBand = naturalMarginX < panelRadius
+                let band = needsBand ? cornerFit.topBand : 0
+                let availH = full.height - band
+                let height = min(availH, full.width / aspect)
                 let width = height * aspect
-                screen = CGRect(x: cornerPad + (availW - width) / 2, y: cornerPad + (availH - height) / 2, width: width, height: height)
+                screen = CGRect(x: (full.width - width) / 2, y: band + (availH - height) / 2, width: width, height: height)
                 touch = CGRect(origin: .zero, size: full)
                 fillsPhone = true
                 cornerRadius = cornerFit.cornerRadius
+                topBand = band
                 toolsY = 0
                 pad = .zero
             } else {
@@ -388,6 +390,7 @@ struct SessionView: View {
                 touch = screen
                 fillsPhone = false
                 cornerRadius = 15
+                topBand = 0
                 toolsY = screen.maxY + 10
                 let top = typing ? screen.maxY + 8 : toolsY + 54 + 10
                 let bottom = full.height - insets.bottom - (typing ? 8 : 0)
@@ -566,7 +569,7 @@ struct SessionView: View {
         } else if let barY = layout.barY {
             pill.position(x: layout.touch.midX, y: barY)
         } else if overMac && pillTucked {
-            pillHandle.position(x: layout.touch.midX, y: layout.insets.top + 11)
+            pillHandle.position(x: layout.touch.midX, y: layout.topBand >= 14 ? layout.topBand / 2 : layout.insets.top + 11)
         } else if landscape || typing {
             pill.position(x: layout.touch.midX, y: top + 25)
                 .onAppear { if overMac { tuckPillLater() } }

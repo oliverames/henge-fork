@@ -50,11 +50,9 @@ enum Device {
         let strip: CGFloat = largeScreen && !(mac.fillScreen ?? true) ? sideStrip : 0
         let fit = RetinaSize.corners(panelRadius: displayCornerRadius, nativeScale: screen.nativeScale,
                                      panelWidth: long, retina: mac.isRetina)
-        // Only apply corner insets on panels whose shape actually reaches into the physical corners (iPads/Duo).
-        let pad: CGFloat = (long / max(short, 1) < 16.0 / 9.0) ? fit.inset : 0
-        let w = long - pad - max(strip, pad)
-        let h = short - 2 * pad
-        size = CGSize(width: w, height: h)
+        // Only apply top corner band on panels whose shape actually reaches into the physical corners (iPads/Duo).
+        let topBand: CGFloat = (long / max(short, 1) < 16.0 / 9.0) ? fit.topBand : 0
+        size = CGSize(width: long - strip, height: short - topBand)
         return fitting(size)
     }
 

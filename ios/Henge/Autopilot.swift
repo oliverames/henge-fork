@@ -215,15 +215,16 @@ enum Autopilot {
         let sx = picture.width * scale / CGFloat(mac.width), sy = picture.height * scale / CGFloat(mac.height)
         HengeLog.log("check", "mode \(mac.width)x\(mac.height), asked \(asked), device \(Int(full.width))x\(Int(full.height)) pt at \(Int(scale))x, picture \(Int(picture.minX)),\(Int(picture.minY)) \(Int(picture.width))x\(Int(picture.height)) pt")
         HengeLog.log("check", String(format: "device px per Mac px: %.3f across, %.3f down%@", sx, sy, abs(sx - sy) > 0.01 ? " (STRETCHED)" : ""))
-        // The Mac picture's own continuous corner radius (MacBook Pro-style) and whether the physical bezel clips it.
+        // Top-only safe-aperture band (MacBook Pro below-notch style): compute bezel intrusion at the menu bar's
+        // top glyph edge (y = picture.minY + 7 macOS pt) and mid-bar (y = picture.minY + 12 macOS pt).
         let macR = display.cornerRadius
-        let picInset = min(min(picture.minX, picture.minY), min(full.width - picture.maxX, full.height - picture.maxY))
-        let needInset = radius > macR ? (radius - macR) * (1 - 1 / 2.0.squareRoot()) : 0
-        let bezelClip = max(0, needInset - picInset) * scale / sx
-        let rMac = macR * scale / sx
+        let topBand = picture.minY
         let barMiddle: CGFloat = display.isRetina ? 24 : 12
-        let hidden = rMac > barMiddle ? rMac - (rMac * rMac - (rMac - barMiddle) * (rMac - barMiddle)).squareRoot() : 0
-        HengeLog.log("check", String(format: "panel corner %.0f pt, Mac corner %.1f pt (%.0f Mac px), inset %.0f pt (need %.1f pt, bezel clip %.0f Mac px); at menu bar mid (y %.0f) %.0f Mac px curved", radius, macR, rMac, picInset, needInset, bezelClip, barMiddle, hidden))
+        let midY = topBand + barMiddle * sy / scale
+        let hiddenPt = radius > midY ? radius - (radius * radius - (radius - midY) * (radius - midY)).squareRoot() : 0
+        let hidden = max(0, hiddenPt - picture.minX) * scale / sx
+        HengeLog.log("check", String(format: "panel corner %.0f pt, top band %.0f pt (sides %.0f/%.0f, bottom %.0f), Mac corner %.1f pt; at menu bar mid (y %.0f) %.0f Mac px curved",
+                                     radius, topBand, picture.minX, max(0, full.width - picture.maxX), max(0, full.height - picture.maxY), macR, barMiddle, hidden))
         guard let image = MacPreview.capture(width: mac.width, height: mac.height) else { HengeLog.log("check", "no screen to read"); return }
         let pointer = pointerOnDevice(mac: mac, picture: picture)
         let format = UIGraphicsImageRendererFormat()
