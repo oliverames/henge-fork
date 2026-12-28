@@ -144,10 +144,11 @@ typedef struct HvCpu {
     uint64_t slot_info;        /* 0x5c0: HvMachine.slot_info */
     uint64_t slots;            /* 0x5c8: HvMachine.slots */
     uint64_t ret_miss_thunk;   /* 0x5d0: hv_ret_miss_thunk */
+    uint64_t refill_thunk;     /* 0x5d8: hv_refill_thunk */
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from x28, as the
        translated code adds it with one ADD. */
-    char ret_pad[HV_CPU_RET_TAB - 0x5d8];
+    char ret_pad[HV_CPU_RET_TAB - 0x5e0];
     uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES];
 
     /* The rest is only touched by C. */
@@ -270,6 +271,7 @@ typedef struct HvCpu {
 #define HV_CPU_XJUMP_SLOT  0x598
 #define HV_CPU_IJC_MISS    0x5a0
 #define HV_CPU_RET_MISS    0x5d0
+#define HV_CPU_REFILL_THUNK 0x5d8
 
 /* Indirect-branch cache: one table per block-flags value, 64K entries of 16 bytes,
    indexed by ((va ^ va >> 16) >> 2) so code at the same offset in different pages spreads out. */
@@ -297,6 +299,7 @@ _Static_assert(offsetof(HvCpu, chain_slot_thunk) - HV_CPU_BASE == HV_CPU_CHAIN_S
 _Static_assert(offsetof(HvCpu, xjump_slot_thunk) - HV_CPU_BASE == HV_CPU_XJUMP_SLOT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ijc_miss_thunk) - HV_CPU_BASE == HV_CPU_IJC_MISS, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_miss_thunk) - HV_CPU_BASE == HV_CPU_RET_MISS, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, refill_thunk) - HV_CPU_BASE == HV_CPU_REFILL_THUNK, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_info) - HV_CPU_BASE == 0x5a8 && offsetof(HvCpu, helper_join) - HV_CPU_BASE == 0x5b8 &&
                offsetof(HvCpu, slot_info) - HV_CPU_BASE == 0x5c0 && offsetof(HvCpu, slots) - HV_CPU_BASE == 0x5c8, "HvCpu layout"); /* host/enter.S */
 _Static_assert(offsetof(HvCpu, ret_salt) - HV_CPU_BASE == HV_CPU_RET_SALT, "HvCpu layout");

@@ -57,6 +57,7 @@
     .globl _hv_xjump_slot_thunk
     .globl _hv_ijc_miss_thunk
     .globl _hv_ret_miss_thunk
+    .globl _hv_refill_thunk
     .globl _hv_fp_enter
     .globl _hv_fp_leave
 
@@ -603,6 +604,23 @@ _hv_ijc_miss_thunk:
 1:  ldr x15, [x28, #0x130]
     str xzr, [x28, #CPU_MISS_SITE]
     b _hv_exit_thunk
+
+// hv_refill_thunk: light TLB refill for a group check miss.
+// x6 = guest address, x7 = pointer to {.word rflags; b retry_hot; b copy_at}.
+_hv_refill_thunk:
+    str x7, [x28, #CPU_REFILL_RET]
+    ldr w7, [x7]
+    BEFORE_C
+    mov x1, x6
+    mov w2, w7
+    bl _hv_tlb_refill
+    AFTER_C
+    ldr x15, [x28, #CPU_REFILL_RET]
+    cbz x6, 1f
+    add x15, x15, #8
+    br x15
+1:  add x15, x15, #4
+    br x15
 
 // hv_fp_enter(cpu): the guest's FPCR and FPSR into the host registers.
 _hv_fp_enter:

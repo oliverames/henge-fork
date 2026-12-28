@@ -446,6 +446,12 @@ void hv_tlb_flush_user(HvCpu *cpu) {
         }
 }
 
+void hv_tlb_flush_user_all(HvCpu *cpu) {
+    hv_tlb_flush_user(cpu);
+    hv_tlb_stash_drop(cpu, -1);
+    hv_ijc_reset(cpu, 0);
+}
+
 /* A TLBI for a big user range: only the user entries filled since the last
    flush that fall in it (all of them if there were too many to list). */
 void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
@@ -1010,10 +1016,12 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     uint32_t bytes = ((flags >> 3) & 63) + 1;
     int el = table ? 1 : 0;
     uint64_t off = va & PAGE_MASK;
+    if ((flags & (1u << 10)) && (va & (bytes - 1))) return 1; /* aligned access (ordered/RMW): misaligned goes to helper */
     if (off + bytes > PAGE_MASK + 1) return 1; /* crosses into the next page: the helper */
     /* In the page, but where the fast check cannot pass (it allows HV_TLB_ADJ bytes of every access, so a small one in a
-       page's last HV_TLB_ADJ bytes misses): a refill would come straight back here. */
-    if (bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) return 1;
+       page's last HV_TLB_ADJ bytes misses): a refill would come straight back here. Aligned accesses subtract HV_TLB_ADJ
+       back off in their fast check, so any aligned offset inside the page passes. */
+    if (!(flags & (1u << 10)) && bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) return 1;
     HvWalk w;
     walk_begin(cpu, va);
     hv_mmu_walk(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w);
@@ -1368,6 +1376,50 @@ int hv_tlb_check_all(HvCpu *cpu) {
     return bad;
 }
 
+/* HV_SWITCH_FLUSH=5 (checking): walk live kernel TLB entries (tables 1 and 2) against TTBR1 to verify
+   that a local TLBI VMALLE1 after a user process switch never leaves a kernel mapping out of date. */
+int hv_tlb_check_kernel(HvCpu *cpu) {
+    HvMachine *m = cpu->m;
+    int bad = 0;
+    static int told;
+    for (int table = 1; table <= 2; table++) {
+        for (uint32_t i = 0; i < HV_TLB_SIZE; i++) {
+            const HvTlbEntry *e = hv_tlb_ent(cpu, i, table);
+            uint64_t rt = e->read_tag, wt = e->write_tag, xt = e->exec_tag;
+            if (hv_tlb_is_none(rt) && hv_tlb_is_none(wt) && hv_tlb_is_none(xt)) continue;
+            uint64_t va = !hv_tlb_is_none(rt) ? rt + HV_TLB_ADJ : !hv_tlb_is_none(wt) ? wt + HV_TLB_ADJ : hv_exec_key(xt, e->addend);
+            if (!((va >> 55) & 1)) continue;
+            HvWalk w;
+            mmu_walk(cpu, va, !hv_tlb_is_none(rt) || !hv_tlb_is_none(wt) ? HV_ACC_READ : HV_ACC_EXEC, 1, &w, 0);
+            if (m->stats_interval) m->stats.flush_check_entries++;
+            const char *why = NULL;
+            if (w.fsc >= HV_FSC_ACCESS(0) && w.fsc <= HV_FSC_ACCESS(3)) {
+                if (m->stats_interval) m->stats.flush_check_af++;
+                continue;
+            }
+            if (w.fsc >= HV_FSC_PERMISSION(0) && w.fsc <= HV_FSC_PERMISSION(3)) continue;
+            if (w.fsc) why = "no mapping";
+            else {
+                uint64_t page_pa = w.pa & ~(uint64_t)PAGE_MASK;
+                const uint8_t *host = (const uint8_t *)(uintptr_t)(va + (uint64_t)e->addend);
+                HvRam *ram = ram_of_host(m, host);
+                if (!ram || ram->pa + (uint64_t)(host - ram->host) != page_pa) why = "another page";
+            }
+            if (why) {
+                bad++;
+                if (told++ < 16)
+                    fprintf(stderr, "hengevm: switch-flush kernel check: table %d, va %llx is out of date: %s (fsc %x)\n",
+                            table, (unsigned long long)va, why, w.fsc);
+            }
+        }
+    }
+    if (m->stats_interval) {
+        m->stats.flush_checked++;
+        if (bad) m->stats.flush_check_bad++;
+    }
+    return bad;
+}
+
 /* HV_SHARED_KEEP=1: user entries stay live across a process switch when both address spaces reach them through the
    same page table. xnu nests the dyld shared region: every process's level 2 entries for it point at the same level 3
    tables, so a translation found through one of those tables is the same in every process that shares it. A switch
@@ -1388,10 +1440,10 @@ static int shared_keep_on(void) {
 static uint64_t user_l2_table(HvCpu *cpu, uint64_t ttbr0, uint64_t *attrs) {
     uint64_t tcr = cpu->tcr_el1;
     int inputsize = 64 - (int)(tcr & 63);
-    if (granule_bits((tcr >> 14) & 3, 0) != 14 || inputsize <= 36 || inputsize > 48 || ((tcr >> 7) & 1)) return 0;
+    if (granule_bits((tcr >> 14) & 3, 0) != 14 || inputsize < 36 || inputsize > 48 || ((tcr >> 7) & 1)) return 0;
     uint64_t t = ttbr0 & OA_MASK & ~1ull, d;
     *attrs = 0;
-    for (int level = inputsize > 47 ? 0 : 1; level <= 1; level++) { /* index 0 at each: VAs below 64 GB */
+    for (int level = inputsize > 47 ? 0 : inputsize > 36 ? 1 : 2; level <= 1; level++) { /* index 0 at each: VAs below 64 GB */
         if (read_desc(cpu->m, t, &d) != 0 || (d & 3) != 3) return 0;
         *attrs = *attrs << 5 | d >> 59;
         t = d & OA_MASK & ~((1ull << 14) - 1);
@@ -1403,7 +1455,16 @@ static uint64_t user_l2_table(HvCpu *cpu, uint64_t ttbr0, uint64_t *attrs) {
 static int shared_chunks(HvCpu *cpu, uint64_t old, uint64_t now, uint64_t keep[SHARED_CHUNKS / 64]) {
     memset(keep, 0, SHARED_CHUNKS / 8);
     uint64_t ao = 0, an = 0, to = user_l2_table(cpu, old, &ao), tn = user_l2_table(cpu, now, &an);
-    if (!to || !tn || ao != an || to == tn) return 0; /* the same table: the same process, nothing to compare */
+    if (!to || !tn || ao != an || to == tn) {
+        static int diag_miss;
+        if (cpu->m->stats_interval && cpu->m->stats.stash_saves > 500 && diag_miss < 3) {
+            diag_miss++;
+            fprintf(stderr, "henge: shared_keep miss: tcr=%llx old=%llx now=%llx to=%llx tn=%llx ao=%llx an=%llx\n",
+                    (unsigned long long)cpu->tcr_el1, (unsigned long long)old, (unsigned long long)now,
+                    (unsigned long long)to, (unsigned long long)tn, (unsigned long long)ao, (unsigned long long)an);
+        }
+        return 0; /* the same table: the same process, nothing to compare */
+    }
     uint64_t base_off = (SHARED_LO >> 25) * 8ull, span = (uint64_t)SHARED_CHUNKS * 8ull;
     HvRam *ro = ram_of(cpu->m, to + base_off), *rn = ram_of(cpu->m, tn + base_off);
     if (!ro || !rn || (to + base_off - ro->pa) + span > ro->size || (tn + base_off - rn->pa) + span > rn->size) return 0;
@@ -1420,6 +1481,16 @@ static int shared_chunks(HvCpu *cpu, uint64_t old, uint64_t now, uint64_t keep[S
         }
         keep[w] = bits;
         any |= bits;
+    }
+    if (!any) {
+        static int diag_zero;
+        if (cpu->m->stats_interval && cpu->m->stats.stash_saves > 500 && diag_zero < 3) {
+            diag_zero++;
+            fprintf(stderr, "henge: shared_keep 0 match: tcr=%llx to=%llx tn=%llx po[0..3]=%llx,%llx,%llx,%llx pn[0..3]=%llx,%llx,%llx,%llx\n",
+                    (unsigned long long)cpu->tcr_el1, (unsigned long long)to, (unsigned long long)tn,
+                    (unsigned long long)po[0], (unsigned long long)po[1], (unsigned long long)po[2], (unsigned long long)po[3],
+                    (unsigned long long)pn[0], (unsigned long long)pn[1], (unsigned long long)pn[2], (unsigned long long)pn[3]);
+        }
     }
     return any != 0;
 }

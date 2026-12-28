@@ -24,6 +24,7 @@ extern void hv_chain_slot_thunk(void);
 extern void hv_xjump_slot_thunk(void);
 extern void hv_ijc_miss_thunk(void);
 extern void hv_ret_miss_thunk(void);
+extern void hv_refill_thunk(void);
 
 static int init_rest(HvMachine *m);
 
@@ -753,6 +754,7 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->xjump_slot_thunk = (uint64_t)hv_xjump_slot_thunk;
     cpu->ijc_miss_thunk = (uint64_t)hv_ijc_miss_thunk;
     cpu->ret_miss_thunk = (uint64_t)hv_ret_miss_thunk;
+    cpu->refill_thunk = (uint64_t)hv_refill_thunk;
     cpu->slot_info = (uint64_t)(uintptr_t)m->slot_info;
     cpu->slots = (uint64_t)(uintptr_t)m->slots;
     cpu->el = 1;

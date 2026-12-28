@@ -789,7 +789,10 @@ static void print_stats(HvCpu *cpu, int force) {
     static HvStats last;
     HvMachine *m = cpu->m;
     uint64_t now = mach_absolute_time();
-    if (!start_t) start_t = last_t = now;
+    if (!start_t || m->stats.blocks < last.blocks) {
+        memset(&last, 0, sizeof last);
+        start_t = last_t = now;
+    }
     if (!force && now - last_t < (uint64_t)m->stats_interval * 24000000ull) {
         hv_fp_enter(cpu);
         return;
@@ -1019,22 +1022,26 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
     /* And the stub's B, when the target is in its range: a direct branch, no load. */
     site = hv_slot_dec(m, m->slot_site[idx]);
     int64_t off = site ? b->code - site : 0;
+    uint32_t *flush_site = NULL, *flush_cond = NULL;
     if (site && off >= -(1 << 25) && off < (1 << 25)) {
         uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
         hv_jit_write(&m->jit, site, &insn, 4);
-        hv_jit_finish_branch(&m->jit, site); /* B to B; the stub follows the slot meanwhile */
+        flush_site = site;
     }
     uint32_t *cond = hv_slot_dec(m, m->slot_cond[idx]);
     if (!xa && cond) { /* the conditional branch to that stub, too */
         uint32_t insn = *cond;
         if (hv_branch_retarget(&insn, b->code - cond)) {
             hv_jit_write(&m->jit, cond, &insn, 4);
-            hv_jit_finish(&m->jit, cond, 1);
+            flush_cond = cond;
         }
     }
     m->stats.chained++;
     if (xa && m->stats_interval) m->stats.xchained++;
     pthread_mutex_unlock(&m->tr_mu);
+    /* B/B.cond-to-B/B.cond: old and new targets both reach b->code, so light ic ivau outside tr_mu suffices. */
+    if (flush_site) hv_jit_finish_branch(&m->jit, flush_site);
+    if (flush_cond) hv_jit_finish_branch(&m->jit, flush_cond);
 }
 
 static int run_loop(HvCpu *cpu, int one);

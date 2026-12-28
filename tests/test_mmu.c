@@ -619,6 +619,30 @@ int main(void) {
                 failures++;
             }
         }
+        /* User-only switch flush clears user TLB and walk cache while keeping kernel entries valid,
+           and hv_tlb_check_kernel detects stale kernel TLB entries. */
+        uint64_t kva = 0xffffffc012340000ull, uva = 0x100004000ull;
+        hv_tlb_refill(&cpu, uva, (1u << 9) | (0u << 1) | (7u << 3));
+        hv_tlb_refill(&cpu, kva, (1u << 9) | (1u << 1) | (7u << 3));
+        hv_tlb_flush_user_all(&cpu);
+        checks++;
+        if (hv_tlb_check_kernel(&cpu) != 0) {
+            printf("  FAIL hv_tlb_check_kernel reported false positive after hv_tlb_flush_user_all\n");
+            failures++;
+        }
+        /* Alignment-flagged refill rejects misaligned addresses (for ordered/RMW alignment faults)
+           and accepts aligned addresses in the last 15 bytes of a page. */
+        checks++;
+        if (hv_tlb_refill(&cpu, kva + 2, (1u << 10) | (1u << 9) | (1u << 1) | (7u << 3)) == 0) {
+            printf("  FAIL aligned refill accepted misaligned address\n");
+            failures++;
+        }
+        checks++;
+        if (hv_tlb_refill(&cpu, kva + 0x3ff8, (1u << 10) | (1u << 9) | (1u << 1) | (7u << 3)) != 0) {
+            printf("  FAIL aligned refill rejected aligned address in last 15 bytes\n");
+            failures++;
+        }
+
         m.stats_interval = 0;
         hv_knob[HV_K_WALKCACHE] = saved_wc;
     }

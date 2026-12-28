@@ -62,6 +62,7 @@ typedef struct {
     uint32_t flags;     /* the same for every load or store, with bit 9 only if a refill may do */
     uint8_t plain;      /* exits: an ordinary branch (see put_branch_exit); 2: one whose exit_req check is done already */
     uint8_t cold;       /* emitted from the cold part (e.g. a group's fallback plain copy) */
+    uint8_t retry_hot;  /* retry offset lives in hot even though o->cold is set (windowed Lfull_cold) */
 } Ool;
 
 /* Loads and stores on one base register, close together in a block: the first
@@ -92,7 +93,7 @@ typedef struct {
     uint32_t nrel;
     struct { uint32_t at; uint8_t island, cold; } isl[MAX_ISLS]; /* branches to the shared code's islands */
     uint32_t nisl;
-    struct { uint32_t at, join; } back[MAX_OOL]; /* a slow path's word that says how far before it the block goes on */
+    struct { uint32_t at, join; uint8_t cold; } back[MAX_OOL]; /* a slow path's word that says how far before it the block goes on */
     uint32_t nback;
     uint32_t nhot, ncold; /* the finished block's parts in words, ncold with the pool */
     uint64_t pool[MAX_LITS];
@@ -181,7 +182,7 @@ static void put(Emit *e, uint32_t w) {
 
 /* Code shared by all blocks, for what they seldom do. It is in the program, out of a B's reach, so each piece of
    the JIT region starts with a branch to each (chunk_take): a block's side of it is a B and a few words of data. */
-enum { ISLAND_SLOW, ISLAND_EXIT, ISLAND_CHAIN, ISLAND_XJUMP, ISLAND_IJC, ISLAND_RET, ISLANDS };
+enum { ISLAND_SLOW, ISLAND_EXIT, ISLAND_CHAIN, ISLAND_XJUMP, ISLAND_IJC, ISLAND_RET, ISLAND_GREFILL, ISLANDS };
 static const uint32_t islands[ISLANDS * 2] = {
     /* the register is one the site has no use for */
     [2 * ISLAND_SLOW] = LDR_X(7, 28, HV_CPU_SLOW_THUNK), BR_X(7),   /* x6 = the address, x15 = the data after the B */
@@ -190,6 +191,7 @@ static const uint32_t islands[ISLANDS * 2] = {
     [2 * ISLAND_XJUMP] = LDR_X(15, 28, HV_CPU_XJUMP_SLOT), BR_X(15), /* likewise */
     [2 * ISLAND_IJC] = LDR_X(6, 28, HV_CPU_IJC_MISS), BR_X(6),      /* x15 = the branch cache's tag, x7 = the block's flags */
     [2 * ISLAND_RET] = LDR_X(6, 28, HV_CPU_RET_MISS), BR_X(6),      /* x15 = the VA, x7 = the block's flags */
+    [2 * ISLAND_GREFILL] = LDR_X(15, 28, HV_CPU_REFILL_THUNK), BR_X(15), /* x6 = address, x7 = {rflags; b retry; b copy} */
 };
 
 static int compact(const Emit *e) {
@@ -1318,6 +1320,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         int host = 15;
         if (role == 1) {
             rc_flush_all(e);
+            uint32_t grp_retry = e->n;
             int64_t lo = grp->lo, len = grp->hi - grp->lo;
             int ch = 6;
             if (op.rn == 31) {
@@ -1349,7 +1352,9 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 if (len > HV_TLB_ADJ + 1) put_add_imm(e, 15, 15, len - 1 - HV_TLB_ADJ);
                 put(e, UBFM_X(15, 15, HV_TLB_PAGE_BITS, 63));
                 put(e, CBNZ_X(15));
-                put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)gid, .nrestore = 3, .restore = {6, 7, 15}});
+                put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)gid, .nrestore = 3, .restore = {6, 7, 15},
+                                 .addr = (uint8_t)ch, .retry = grp_retry,
+                                 .flags = (uint32_t)(grp->store ? 1 : 0) | (uint32_t)g_el << 1});
                 if (grp->need_slot) put(e, STR_X(7, 28, HV_CPU_GADDEND + 8 * grp->slot));
                 put(e, ADD_LSL(15, ch, 7, 0)); /* x15 = host address of base_at_first + grp->lo */
             }
@@ -1616,17 +1621,18 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
     }
     put(e, CBNZ_X(U));
-    /* Writeback forms change their base, and the retry recomputes it: those
-       (and RMW, exclusive and vector forms) go straight to the helper. */
-    int can_refill = !vec_kind && !rmw && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64 && !e->slow_mem;
-    /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
-    uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
+    /* No guest register (including writeback base) has been modified yet at the TLB check,
+       so writeback, RMW, ordered, and vector forms can all use the light TLB refill and retry. */
+    int can_refill = op.bytes <= 64 && !e->slow_mem;
+    uint32_t align_bit = (op.align && op.bytes > 1) ? (1u << 10) : 0;
+    /* hv_tlb_refill's flags: bit 10 align, bit 9 set (refill enabled), bit 0 write, bits 2..1 table, 8..3 bytes - 1 */
+    uint32_t rflags = can_refill ? (1u << 9) | align_bit | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
                      /* Only narrower accesses need an exact recheck: the fast tag already checks all 16 bytes. */
                      .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= HV_TLB_ADJ, .addr = (uint8_t)addr,
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
                      .retry = retry, .rflags = rflags,
-                     .flags = (can_refill ? 1u << 9 : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3});
+                     .flags = (can_refill ? (1u << 9) | align_bit : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3});
     slow = e->nool - 1;
     }
     /* Single loads and stores take [addr, addend] directly (T holds addend); the rest want the host address in host. */
@@ -1747,12 +1753,12 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         if (op.bytes > HV_TLB_ADJ + 1) put_add_imm(e, U, U, op.bytes - 1 - HV_TLB_ADJ);
         put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
         put(e, CBNZ_X(U));
-        int can_refill = op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64;
+        int can_refill = op.bytes <= 64;
         uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
         put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
                          .recheck = hv_knob[HV_K_RECHECK] && op.bytes <= HV_TLB_ADJ, .addr = (uint8_t)addr,
                          .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
-                         .retry = cold_full, .rflags = rflags,
+                         .retry = retry, .retry_hot = 1, .rflags = rflags,
                          .flags = (can_refill ? 1u << 9 : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3});
         slow = e->nool - 1;
         put(e, B_OP);
@@ -2543,17 +2549,18 @@ static uint32_t link_site(Emit *e, uint32_t at, int from_cold) {
            .quad pc >> 2 | (data - join, in words) << 46                                                             */
 static int slow_stub(Emit *e, const Ool *o) {
     uint8_t r[4];
+    if ((o->cold && o->retry_hot) || !compact(e) || o->t != 7 || o->u != 15 || o->addr == 7 || o->addr == 15 || need_spill(o->restore, o->nrestore, r) ||
+        o->flags >= 1u << 11 || e->nback >= MAX_OOL) return 0;
     uint32_t after = o->join - (o->at + 1), retry = o->join - o->retry;
-    if (o->cold || !compact(e) || o->t != 7 || o->u != 15 || o->addr == 7 || o->addr == 15 || need_spill(o->restore, o->nrestore, r) ||
-        after >= 32 || retry >= 128 || o->flags >= 1u << 10 || e->nback >= MAX_OOL) return 0;
-    link_site(e, o->at, 0);
+    if (after >= 32 || retry >= 128) return 0;
+    link_site(e, o->at, o->cold);
     if (o->addr != 6) put(e, MOV_X(6, o->addr));
     put(e, 0x10000000u | 2u << 5 | 15); /* adr x15, .+8 */
     put_island(e, ISLAND_SLOW);
     put(e, o->insn);
     put(e, HV_OP_MEM | o->flags << 8 | (o->recheck ? 1u << 19 : 0) | after << 20 | retry << 25);
     put(e, (uint32_t)(o->pc >> 2));
-    e->back[e->nback].at = e->n, e->back[e->nback++].join = o->join;
+    e->back[e->nback].at = e->n, e->back[e->nback].join = o->join, e->back[e->nback++].cold = o->cold;
     put(e, (uint32_t)(o->pc >> 34) & 0x3fff); /* and the distance, when it is known (hv_translate_place) */
     return 1;
 }
@@ -2565,7 +2572,7 @@ static void emit_ool(Emit *e) {
         if (o->kind == OOL_SLOW && slow_stub(e, o)) continue;
         int refill = o->kind == OOL_SLOW && o->rflags;
         uint32_t retry = o->retry;
-        if (refill && !e->flat && !o->cold) { /* the refill's way back counts words, so a word near it to go on from */
+        if (refill && !e->flat && (!o->cold || o->retry_hot)) { /* the refill's way back counts words, so a word near it to go on from */
             retry = e->n;
             put(e, B_OP);
             plink(e, retry, 1, o->retry, 0);
@@ -2583,9 +2590,28 @@ static void emit_ool(Emit *e) {
             plink(e, e->n - 1, 1, o->at + 1, o->cold);
         }
         if (o->kind == OOL_GROUP) {
+            Group *g = &e->grp[o->pc];
+            if (!g->win && compact(e) && !e->flat && !hv_knob[HV_K_TEST3] && !o->cold) {
+                int64_t len = g->hi - g->lo;
+                int64_t check_len = len > HV_TLB_ADJ + 1 ? len : HV_TLB_ADJ + 1;
+                put(e, UBFM_X(7, o->addr, 0, HV_TLB_PAGE_BITS - 1));
+                put_add_imm(e, 7, 7, check_len - 1);
+                put(e, 0x36000000u | (HV_TLB_PAGE_BITS << 19) | (2u << 5) | 7); /* tbz x7, #14, .+8 */
+                put(e, B_OP);
+                plink(e, e->n - 1, 1, g->copy_at, 1);
+                if (o->addr != 6) put(e, MOV_X(6, o->addr));
+                put(e, 0x10000007u | (2u << 5)); /* adr x7, .+8 */
+                put_island(e, ISLAND_GREFILL);
+                put(e, (1u << 9) | o->flags);
+                put(e, B_OP);
+                plink(e, e->n - 1, 1, o->retry, 0);
+                put(e, B_OP);
+                plink(e, e->n - 1, 1, g->copy_at, 1);
+                continue;
+            }
             unspill(e, o->restore, o->nrestore);
             put(e, B_OP);
-            plink(e, e->n - 1, 1, e->grp[o->pc].copy_at, !e->flat);
+            plink(e, e->n - 1, 1, g->copy_at, !e->flat);
             continue;
         }
         if (refill) {
@@ -2822,6 +2848,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
 /* In the cold part: each live group's plain fallback copy. Returns -1 if they do not fit. */
 static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_t ntrans) {
     e->nogroup = 1;
+    int saved_slow = e->slow_mem;
     for (uint32_t k = 0; k < e->ngrp; k++) {
         Group *g = &e->grp[k];
         if (!g->live || g->first >= ntrans) continue;
@@ -2829,16 +2856,27 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
         g->copy_at = e->n;
         e->pin_grp = -1;
         rc_reset(e);
+        /* Non-windowed groups refill TLB misses in OOL_GROUP and retry the fast grouped path,
+           so this fallback copy only runs on page crossings, MMIO, code writes, or faults: emit
+           compact helper calls instead of full ungrouped TLB checks and OOL stubs. */
+        e->slow_mem = saved_slow || (!g->win && compact(e) && !e->flat && !hv_knob[HV_K_TEST3]);
         for (uint32_t i = g->first; i <= end; i++) {
-            if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL || e->nrel + 8 > MAX_RELS) return -1;
+            if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL || e->nrel + 8 > MAX_RELS) {
+                e->slow_mem = saved_slow;
+                return -1;
+            }
             e->cur_pc = va + 4ull * i;
             e->cur_i = i;
-            if (translate_one(e, code[i], va + 4ull * i)) return -1; /* cannot happen: groups hold no block ends */
+            if (translate_one(e, code[i], va + 4ull * i)) {
+                e->slow_mem = saved_slow;
+                return -1; /* cannot happen: groups hold no block ends */
+            }
         }
         rc_flush_all(e);
         put(e, B_OP);
         plink(e, e->n - 1, e->in_cold && !e->flat, e->after[end], 0);
     }
+    e->slow_mem = saved_slow;
     return 0;
 }
 
@@ -3008,7 +3046,8 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     }
     for (uint32_t k = 0; k < e->nback; k++) { /* from the slow path's first word of data (it is the last) */
         uint32_t at = e->back[k].at, *w = &(e->flat ? e->hot : e->cold)[at];
-        *w = (*w & 0x3fff) | (uint32_t)((e->flat ? dst : cold) + at - 3 - (dst + e->back[k].join)) << 14;
+        uint32_t *join_p = (e->flat || !e->back[k].cold ? dst : cold) + e->back[k].join;
+        *w = (*w & 0x3fff) | (uint32_t)(((e->flat ? dst : cold) + at - 3) - join_p) << 14;
     }
     /* Exits in the page to blocks that exist already (or back to this one's
        start) are chained now, in the copy about to be written: no trip through
