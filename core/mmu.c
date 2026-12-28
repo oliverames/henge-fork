@@ -35,7 +35,44 @@ static int read_desc(HvMachine *m, uint64_t pa, uint64_t *out) {
     return 0;
 }
 
-void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
+/* Per-vCPU 64-entry L2 page-walk cache (HV_WALK_CACHE). Caches valid L2->L3 table descriptors
+   (each covers 32 MiB on macOS's 16 KB granule) together with accumulated hierarchical table
+   permissions (APTable, PXNTable, UXNTable). Uses plain loops with no libc calls because this
+   file is built with -mgeneral-regs-only and called from hv_tlb_refill with guest SIMD live. */
+static void wc_clear_all(HvPerCpu *p) {
+    if (!p) return;
+    for (int i = 0; i < HV_WALK_CACHE_SIZE; i++) p->wc_ent[i].tag = 0;
+}
+
+static void wc_clear_half(HvPerCpu *p, int hi) {
+    if (!p) return;
+    uint64_t want = (uint64_t)hi << 3;
+    for (int i = 0; i < HV_WALK_CACHE_SIZE; i++)
+        if ((p->wc_ent[i].tag & 9ull) == (want | 1ull)) p->wc_ent[i].tag = 0;
+}
+
+static void wc_drop_va(HvCpu *cpu, uint64_t va) {
+    HvPerCpu *p = cpu->pc_state;
+    if (!p) return;
+    uint64_t tcr = cpu->tcr_el1;
+    int hi = (va >> 55) & 1;
+    int g = granule_bits(hi ? (tcr >> 30) & 3 : (tcr >> 14) & 3, hi);
+    uint32_t tsz = hi ? (tcr >> 16) & 63 : tcr & 63;
+    if (tsz < 16) tsz = 16;
+    if (tsz > 39) tsz = 39;
+    int inputsize = 64 - (int)tsz;
+    int l2_shift = g + (g - 3);
+    uint64_t va_in = va & (inputsize >= 64 ? ~0ull : ((1ull << inputsize) - 1));
+    uint64_t region = va_in >> l2_shift;
+    uint32_t slot = (uint32_t)((region ^ (region >> 6) ^ ((uint64_t)hi << 5)) & (HV_WALK_CACHE_SIZE - 1));
+    p->wc_ent[slot].tag = 0;
+}
+
+static void wc_bump_remote(HvCpu *target) {
+    if (target->pc_state) __atomic_fetch_add(&target->pc_state->wc_gen, 1, __ATOMIC_SEQ_CST);
+}
+
+static void mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out, int use_cache) {
     *out = (HvWalk){0};
     uint64_t sctlr = cpu->sctlr_el1;
     if (!(sctlr & 1)) {
@@ -74,6 +111,42 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
     uint64_t base = (hi ? cpu->ttbr1_el1 : cpu->ttbr0_el1) & OA_MASK & ~1ull;
     int ap_table = 0, pxn_table = 0, uxn_table = 0;
 
+    HvPerCpu *pc = (use_cache && levels >= 2) ? cpu->pc_state : NULL;
+    uint64_t wc_tag = 0;
+    uint32_t wc_slot = 0;
+    if (pc) {
+        uint32_t gen = __atomic_load_n(&pc->wc_gen, __ATOMIC_ACQUIRE);
+        if (gen != pc->wc_seen_gen) {
+            wc_clear_all(pc);
+            pc->wc_seen_gen = gen;
+        }
+        if (pc->wc_tcr != tcr) {
+            wc_clear_all(pc);
+            pc->wc_tcr = tcr;
+            pc->wc_ttbr[0] = pc->wc_ttbr[1] = ~0ull;
+        }
+        if (pc->wc_ttbr[hi] != base) {
+            wc_clear_half(pc, hi);
+            pc->wc_ttbr[hi] = base;
+        }
+        int l2_shift = g + stride;
+        uint64_t va_in = va & (inputsize >= 64 ? ~0ull : ((1ull << inputsize) - 1));
+        uint64_t region = va_in >> l2_shift;
+        wc_tag = (region << 4) | ((uint64_t)hi << 3) | ((uint64_t)((g - 12) >> 1) << 1) | 1ull;
+        wc_slot = (uint32_t)((region ^ (region >> 6) ^ ((uint64_t)hi << 5)) & (HV_WALK_CACHE_SIZE - 1));
+        if (pc->wc_ent[wc_slot].tag == wc_tag) {
+            uint64_t val = pc->wc_ent[wc_slot].base_pa;
+            base = val & ~0xfffull;
+            ap_table = (int)(val & 3);
+            pxn_table = (int)((val >> 2) & 1);
+            uxn_table = (int)((val >> 3) & 1);
+            level = 3;
+            if (cpu->m && cpu->m->stats_interval) cpu->m->stats.wc_hits++;
+        } else if (cpu->m && cpu->m->stats_interval) {
+            cpu->m->stats.wc_misses++;
+        }
+    }
+
     for (;; level++) {
         int shift = g + stride * (3 - level);
         int idx_bits = level == 4 - levels ? inputsize - shift : stride;
@@ -94,6 +167,10 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
                 pxn_table |= (desc >> 59) & 1;
                 uxn_table |= (desc >> 60) & 1;
                 ap_table |= (desc >> 61) & 3;
+            }
+            if (level == 2 && pc) {
+                pc->wc_ent[wc_slot].base_pa = base | (uint64_t)(ap_table & 3) | ((uint64_t)pxn_table << 2) | ((uint64_t)uxn_table << 3);
+                pc->wc_ent[wc_slot].tag = wc_tag;
             }
             continue;
         }
@@ -138,6 +215,10 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
     }
 }
 
+void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
+    mmu_walk(cpu, va, acc, el, out, hv_knob[HV_K_WALKCACHE]);
+}
+
 int hv_tlb_tmajor;
 
 static inline uint64_t empty_tag(const HvCpu *cpu, const HvTlbEntry *e) {
@@ -152,6 +233,7 @@ static inline void tlb_empty(HvCpu *cpu, HvTlbEntry *e) {
 void hv_tlb_flush(HvCpu *cpu) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     hv_window_drop_all(cpu);
+    wc_clear_all(cpu->pc_state);
     if (cpu->m) cpu->m->stats.reset_why[0]++;
     hv_ijc_reset(cpu, 0); /* mappings changed: branch targets cached by VA are no longer trusted */
     hv_ijc_reset(cpu, 1);
@@ -335,6 +417,7 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
 void hv_tlb_flush_user(HvCpu *cpu) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     hv_window_drop_all(cpu);
+    wc_clear_half(cpu->pc_state, 0);
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;
     if (n <= HV_USER_FILLS) {
@@ -357,6 +440,7 @@ void hv_tlb_flush_user(HvCpu *cpu) {
    flush that fall in it (all of them if there were too many to list). */
 void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
     hv_window_drop_range(cpu, va, len);
+    wc_clear_half(cpu->pc_state, 0);
     uint32_t n = cpu->nuser_fills;
     if (n > HV_USER_FILLS) {
         hv_tlb_flush_user(cpu);
@@ -380,6 +464,7 @@ void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
    second, Sequoia none). Up to 64 MB page by page, as small ranges are; past that, a scan for kernel entries in the range
    and the kernel half of the branch caches. */
 void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
+    wc_clear_half(cpu->pc_state, 1);
     if (cpu->m && cpu->m->stats_interval) cpu->m->stats.kernel_ranges++;
     uint64_t first = va & ~(uint64_t)PAGE_MASK;
     if (len <= (4096ull << HV_TLB_PAGE_BITS)) {
@@ -513,6 +598,7 @@ static void stash_drop_va(HvPerCpu *p, uint64_t va, int asid);
 
 void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
     /* Tagged addresses may sit in any slot's tag byte, so check by the low 56 bits. */
+    wc_drop_va(cpu, va);
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     hv_ijc_drop_va(cpu, va, asid);
     if (!((va >> 55) & 1)) hv_tlb_stash_drop(cpu, asid), hv_window_drop_range(cpu, va, 1);
@@ -526,6 +612,7 @@ void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
    not every entry of the address space (macOS 27 sends tens of thousands a second, and each made a
    process refill its whole TLB the next time it ran). */
 void hv_tlb_flush_va_page(HvCpu *cpu, uint64_t va, int asid) {
+    wc_drop_va(cpu, va);
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     hv_ijc_drop_va(cpu, va, asid);
     if (!((va >> 55) & 1) && cpu->pc_state) stash_drop_va(cpu->pc_state, va, asid), hv_window_drop_range(cpu, va, 1);
@@ -767,6 +854,7 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
     uint32_t c1 = __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST);
     if (c1 & 1) { if (target->m->stats_interval) target->m->stats.race_kind[1]++; return 0; } /* caching a block it may have looked up through the old mapping */
     if (!((va >> 55) & 1)) stash_drop_va(p, va, asid);
+    wc_bump_remote(target);
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     int fetched = 0; /* the target may be running code from the page: it must leave and look again */
     for (int t = 0; t < 3; t++) { /* the slot whatever its tag byte, as hv_tlb_flush_va_asid does */
@@ -809,6 +897,7 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
     uint32_t c1 = __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST);
     if (c1 & 1) { if (target->m->stats_interval) target->m->stats.race_kind[1]++; return 0; }
     if (!((va >> 55) & 1)) stash_drop_range(p, va, npages, asid);
+    wc_bump_remote(target);
     int fetched = 0;
     for (uint64_t i = 0; i < npages && i < HV_TLB_SIZE; i++) { /* past HV_TLB_SIZE pages the slots come round again */
         uint32_t idx = (uint32_t)((va >> HV_TLB_PAGE_BITS) + i) & (HV_TLB_SIZE - 1);
@@ -1203,7 +1292,7 @@ int hv_tlb_check_all(HvCpu *cpu) {
             uint64_t va = !hv_tlb_is_none(rt) ? rt + HV_TLB_ADJ : !hv_tlb_is_none(wt) ? wt + HV_TLB_ADJ : hv_exec_key(xt, e->addend);
             if (s && (va >> 55) & 1) continue; /* stashes hold the user half only */
             HvWalk w;
-            hv_mmu_walk(cpu, va, !hv_tlb_is_none(rt) || !hv_tlb_is_none(wt) ? HV_ACC_READ : HV_ACC_EXEC, table ? 1 : 0, &w);
+            mmu_walk(cpu, va, !hv_tlb_is_none(rt) || !hv_tlb_is_none(wt) ? HV_ACC_READ : HV_ACC_EXEC, table ? 1 : 0, &w, 0);
             if (m->stats_interval) m->stats.flush_check_entries++;
             const char *why = NULL;
             if (w.fsc >= HV_FSC_ACCESS(0) && w.fsc <= HV_FSC_ACCESS(3)) {
@@ -1294,6 +1383,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     HvPerCpu *p = cpu->pc_state;
     HvMachine *m = cpu->m;
     if (old == now) return; /* the same address space: a TLB tagged by ASID would keep everything too */
+    wc_clear_half(p, 0);
     static int no_stash = -1; /* HV_NO_STASH: a switch just drops the user entries */
     if (no_stash < 0) no_stash = getenv("HV_NO_STASH") != NULL;
     if (!p || current_asid(cpu) < 0 || m->watch_va || m->watch_pa || no_stash) {

@@ -920,6 +920,11 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(refill_map[1][0]) / 1e3, RATE(refill_map[1][1]) / 1e3, RATE(refill_map[1][2]) / 1e3);
         fprintf(stderr, "  el0 light refills K/s by VA: shared region (6-14 GB) %.0f, other below 64 GB %.0f, 64-512 GB %.0f, above %.0f\n",
                 RATE(refill_el0_va[0]) / 1e3, RATE(refill_el0_va[1]) / 1e3, RATE(refill_el0_va[2]) / 1e3, RATE(refill_el0_va[3]) / 1e3);
+        if (s->wc_hits != last.wc_hits || s->wc_misses != last.wc_misses) {
+            double wt = RATE(wc_hits) + RATE(wc_misses) + 1e-9;
+            fprintf(stderr, "  walk cache: %.0fK hits/s, %.0fK misses/s (%.0f%% hit)\n",
+                    RATE(wc_hits) / 1e3, RATE(wc_misses) / 1e3, 100.0 * RATE(wc_hits) / wt);
+        }
         fprintf(stderr, "  process switches: %.0f/s saved, %.0f/s restored, %.0f/s dropped by a TLBI (%.0f entries each)\n", RATE(stash_saves), RATE(stash_hits), RATE(stash_stale),
                 s->stash_hits - last.stash_hits ? (double)(s->stash_entries - last.stash_entries) / (s->stash_hits - last.stash_hits) : 0.0);
         if (s->shared_keeps != last.shared_keeps || s->shared_bad != last.shared_bad)
