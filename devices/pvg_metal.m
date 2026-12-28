@@ -227,6 +227,8 @@ static HvFrame *new_frame(uint32_t w, uint32_t h) {
        on the worker. */
     HvFrame *frame;
     uint8_t *base;
+    uint8_t *cmd_buf; /* worker-owned scratch buffer reused across exec: command buffers */
+    size_t cmd_buf_cap;
     /* The pointer: macOS sends it apart from the screen, for the display hardware to overlay. */
     uint8_t *cursor;
     uint32_t cursor_w, cursor_h, cursor_stride;
@@ -3164,7 +3166,9 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
         if (!o) continue;
         if (o->mapped) refresh_pages(self, task, o);
         if (o->surface) sync_iosurface(o->surface);
-        if (getenv("HV_PVG_TALLY") && (o->entry[0] & 0xff) == OBJ_MAPPED_TEXTURE) {
+        static int pvg_tally = -1;
+        if (pvg_tally < 0) pvg_tally = getenv("HV_PVG_TALLY") != NULL;
+        if (pvg_tally && (o->entry[0] & 0xff) == OBJ_MAPPED_TEXTURE) {
             static uint32_t seen[256];
             uint32_t f = res[i * 2 + 1] & 0xff, key = res[i * 2] & 0xff;
             if (seen[key] != f + 1) {
@@ -3206,9 +3210,22 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
         memcpy(&off, bufs + b * 16, 8);
         memcpy(&blen, bufs + b * 16 + 8, 8);
         if (blen > (64u << 20) || blen < 8) continue;
-        NSMutableData *copy = [NSMutableData dataWithLength:(NSUInteger)blen];
-        if (hv_pvg_lite_task_read(lite, task, off, copy.mutableBytes, (uint32_t)blen)) { [self complain:@"command buffer unreadable"]; continue; }
-        const uint8_t *p = copy.bytes, *end = p + blen;
+        NSMutableData *big = nil;
+        uint8_t *buf;
+        if (blen <= (1u << 20)) {
+            if (blen > cmd_buf_cap) {
+                uint8_t *grown = realloc(cmd_buf, (size_t)blen);
+                if (!grown) { [self complain:@"command buffer out of memory"]; continue; }
+                cmd_buf = grown;
+                cmd_buf_cap = (size_t)blen;
+            }
+            buf = cmd_buf;
+        } else {
+            big = [NSMutableData dataWithLength:(NSUInteger)blen];
+            buf = big.mutableBytes;
+        }
+        if (hv_pvg_lite_task_read(lite, task, off, buf, (uint32_t)blen)) { [self complain:@"command buffer unreadable"]; continue; }
+        const uint8_t *p = buf, *end = p + blen;
         uint32_t seglen, info;
         memcpy(&seglen, p, 4), memcpy(&info, p + 4, 4);
         p += 8;
@@ -3867,6 +3884,7 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
             r->last_cb = nil;
             r->readback = r->test_readback = nil;
             free(r->base); r->base = NULL;
+            free(r->cmd_buf); r->cmd_buf = NULL; r->cmd_buf_cap = 0;
             /* The presenter is drained by now, but hv_pvg_metal_cursor can read the image from another
                thread: drop it under the lock, as its readers hold the lock while they touch the bytes. */
             os_unfair_lock_lock(&r->screen_lock);
@@ -4015,6 +4033,30 @@ void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping) {
         [r->surfaces removeObjectForKey:@(mapping)];
         [r->mapped_textures removeObjectForKey:@(mapping)];
         atomic_fetch_sub(&r->queued, QUEUED_EACH);
+    });
+}
+
+void hv_pvg_metal_after_gpu(HvPvgMetal *m, HvPvgLite *lite, uint64_t index) {
+    HvReplay *r = (__bridge HvReplay *)m;
+    dispatch_group_enter(r->completions); /* so a quiesce waits for it too */
+    dispatch_async(r->worker, ^{
+        /* Everything before this on the worker has been encoded and committed by now; the queue's command buffers
+           finish in order, so this empty one finishes after all of them. */
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = r->queue ? [r->queue commandBuffer] : nil;
+            if (!cb) { /* no GPU work can be under way */
+                hv_pvg_lite_mapper_done(lite, index);
+                dispatch_group_leave(r->completions);
+                return;
+            }
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                (void)done;
+                hv_pvg_lite_mapper_done(lite, index);
+                dispatch_group_leave(r->completions);
+            }];
+            [cb commit];
+            r->last_cb = cb;
+        }
     });
 }
 

@@ -106,6 +106,8 @@ struct HvPvgLite {
     uint32_t display_bits;   /* +1014: displays with an event for the guest */
     int display_reads_logged;
     int external; /* HV_PVG_EXTERNAL=1: answer as an external display (no rounded corners), read once per machine */
+    uint64_t mapper_seen;    /* mapper entries handed over already (their unmaps given to Metal) */
+    uint32_t mapper_waiting; /* mapper completions waiting for the GPU (do_mapper) */
 };
 
 /* What the guest's GetDeviceInfo asks for: key, value pairs, as the framework
@@ -855,20 +857,50 @@ static void do_mapper(HvPvgLite *p) {
             }
         }
     }
-    if (p->metal) {
-        for (uint64_t i = done; i < want && size; i++) {
+    HvPvgMetal *metal = atomic_load_explicit(&p->metal, memory_order_acquire);
+    if (metal) {
+        uint64_t from = p->mapper_seen;
+        if ((int64_t)(from - done) < 0 || (int64_t)(from - want) > 0) from = done; /* the ring was set up again */
+        int unmaps = 0;
+        for (uint64_t i = from; i < want && size; i++) {
             uint32_t *e = hv_phys_ptr(p->m, ring + (i % size) * 16, 16);
             if (!e || __atomic_load_n(&e[0], __ATOMIC_RELAXED) != 2) continue;
-            if (hv_pvg_metal_queued(p->metal) > QUEUED_MOST) { /* the rest, and the interrupt, at a later poll */
-                p->io_regs[0x20 / 8] = i;
+            if (hv_pvg_metal_queued(metal) > QUEUED_MOST) { /* the rest, and the interrupt, at a later poll */
+                p->mapper_seen = i;
                 p->iosfc_pending = 1;
+                if (unmaps) {
+                    __atomic_fetch_add(&p->mapper_waiting, 1, __ATOMIC_ACQ_REL);
+                    hv_pvg_metal_after_gpu(metal, p, i);
+                } else {
+                    __atomic_store_n(&p->io_regs[0x20 / 8], i, __ATOMIC_RELEASE);
+                }
                 return;
             }
-            hv_pvg_metal_unmap(p->metal, __atomic_load_n(&e[1], __ATOMIC_RELAXED));
+            hv_pvg_metal_unmap(metal, __atomic_load_n(&e[1], __ATOMIC_RELAXED));
+            unmaps++;
+        }
+        p->mapper_seen = want;
+        /* The guest takes an unmap's answer to mean the device is done with the surface, and may reuse its pages
+           for code at once. Wait until the GPU finishes work queued before the unmap, keeping completions in order. */
+        if (unmaps || __atomic_load_n(&p->mapper_waiting, __ATOMIC_ACQUIRE)) {
+            __atomic_fetch_add(&p->mapper_waiting, 1, __ATOMIC_ACQ_REL);
+            hv_pvg_metal_after_gpu(metal, p, want);
+            return;
         }
     }
-    p->io_regs[0x20 / 8] = want;
+    __atomic_store_n(&p->io_regs[0x20 / 8], want, __ATOMIC_RELEASE);
     hv_gicv3_pend(p->gic, p->iosfc_irq);
+}
+
+/* The mapper's entries up to index are done (hv_pvg_metal_after_gpu, from a completion thread). */
+void hv_pvg_lite_mapper_done(HvPvgLite *p, uint64_t index) {
+    uint64_t now = __atomic_load_n(&p->io_regs[0x20 / 8], __ATOMIC_ACQUIRE);
+    while ((int64_t)(index - now) > 0 &&
+           !__atomic_compare_exchange_n(&p->io_regs[0x20 / 8], &now, index, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    }
+    __atomic_fetch_sub(&p->mapper_waiting, 1, __ATOMIC_ACQ_REL);
+    hv_gicv3_pend(p->gic, p->iosfc_irq);
+    if (p->m->ncpus == 1) hv_machine_wake(p->m);
 }
 
 /* Device work no doorbell took care of: a channel that had to wait for another one's work, or for the Metal side.

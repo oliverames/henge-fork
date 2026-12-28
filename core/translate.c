@@ -76,7 +76,7 @@ typedef struct {
 #define GROUP_INSNS 48    /* and instructions */
 typedef struct {
     int32_t lo, hi;       /* bytes touched, relative to the base at the first access */
-    uint8_t store, base, slot, live, need_slot;
+    uint8_t store, base, slot, live, need_slot, win;
     uint16_t first, last, end;
     uint32_t copy_at;
 } Group;
@@ -302,10 +302,10 @@ static void put_ool(Emit *e, Ool o) {
    block's flags. Guest x0/x1 stay in their registers on the hit path, and
    nothing is stored: the target block just runs. A miss (or exit_req) saves
    x0/x1 and pc and leaves for the dispatcher, which fills the cache. */
-static void put_ijc_jump(Emit *e, int check) {
+static void put_ijc_jump_reg(Emit *e, int check, int src) {
     if (e->no_ijc) {
         put(e, STP_X(0, 1, 28, 0));
-        put(e, MOV_X(0, 15));
+        put(e, MOV_X(0, src));
         put(e, STR_X(0, 28, HV_CPU_PC));
         put(e, LDR_X(1, 28, HV_CPU_EXIT));
         put(e, BR_X(1));
@@ -316,13 +316,13 @@ static void put_ijc_jump(Emit *e, int check) {
     if (check) {
         put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 6); /* ldr w6, [x28, #exit_req] */
         to_exit = e->n;
-        put(e, 0x35000000u | 6);                            /* cbnz w6, exit (x15 still the VA) */
+        put(e, 0x35000000u | 6);                            /* cbnz w6, exit (src still holds the VA) */
     }
     /* The tag, VA ^ salt, also picks the slot (hv_ijc_index), so each address
        space's copy of shared library code gets its own slots. */
     uint32_t salt = HV_CPU_IJC_SALT + 8 * (e->flags & HV_BLOCK_EL1);
     put(e, LDR_X(6, 28, salt));
-    put(e, 0xca000000u | 6 << 16 | 15 << 5 | 15);           /* eor x15, x15, x6: the tag */
+    put(e, 0xca000000u | 6 << 16 | (uint32_t)src << 5 | 15); /* eor x15, src, x6: the tag */
     put(e, 0xca400000u | 15 << 16 | 16 << 10 | 15 << 5 | 7); /* eor x7, x15, x15, lsr #16 */
     put(e, 0xca400000u | 15 << 16 | 46 << 10 | 7 << 5 | 7);  /* eor x7, x7, x15, lsr #46 */
     put(e, UBFM_X(7, 7, 2, 2 + HV_IJC_BITS - 2));           /* ubfx x7, x7, #2, #bits - 1: the set */
@@ -352,6 +352,7 @@ static void put_ijc_jump(Emit *e, int check) {
         put_island(e, ISLAND_IJC);
         if (check) {
             link_here(e, to_exit, p0);
+            if (src != 15) put(e, MOV_X(15, src));
             put_island(e, ISLAND_EXIT);
         }
         if (!p0) cold_off(e);
@@ -368,9 +369,9 @@ static void put_ijc_jump(Emit *e, int check) {
     if (check) {
         uint32_t to_common = e->n;
         put(e, B_OP);
-        link_here(e, to_exit, p0);                          /* exit_req: x15 is the VA */
+        link_here(e, to_exit, p0);                          /* exit_req: src is the VA */
         put(e, STP_X(0, 1, 28, 0));
-        put(e, MOV_X(0, 15));
+        put(e, MOV_X(0, src));
         patch_branch(&e->w[to_common], (int64_t)e->n - to_common);
     }
     put(e, STR_X(0, 28, HV_CPU_PC));
@@ -379,6 +380,10 @@ static void put_ijc_jump(Emit *e, int check) {
     put(e, LDR_X(1, 28, HV_CPU_EXIT));
     put(e, BR_X(1));
     if (!p0) cold_off(e);
+}
+
+static void put_ijc_jump(Emit *e, int check) {
+    put_ijc_jump_reg(e, check, 15);
 }
 
 /* A direct branch to another page through hv_xjump_thunk (the cache lookup in
@@ -1178,6 +1183,7 @@ static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
         put_return(e);
         return;
     }
+    int src = 15;
     if (is_stolen(rn)) {
         int cached = use_rc(e) ? rc_find(e, rn) : -1;
         if (cached >= 0) {
@@ -1185,16 +1191,18 @@ static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
         } else {
             put(e, LDR_X(15, 28, slot_of(rn)));
         }
+    } else if (opc == 1 && rn == 30) {
+        put(e, MOV_X(15, 30));                              /* BLR x30: save before put_call overwrites x30 */
     } else {
-        put(e, MOV_X(15, rn));                             /* 31 is XZR here */
+        src = rn;                                           /* 31 is XZR here; skip hot mov x15, rn */
     }
     rc_reset(e);
     e->pin_grp = -1;
     if (opc == 1) {                                         /* BLR: after reading Rn */
-        if (use_ras(e)) put_call(e, pc + 4, 1);
+        if (use_ras(e)) put_call(e, pc + 4, src == 15);
         else put_lit(e, 30, pc + 4);
     }
-    put_ijc_jump(e, 1);
+    put_ijc_jump_reg(e, 1, src);
 }
 
 /* Loads and stores. A, T and U are borrowed host registers: A holds the guest
@@ -1323,16 +1331,28 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             } else {
                 ch = op.rn;
             }
-            int32_t gtlb = put_tlb_slot(e, 7, ch, g_el);
-            if (grp->store) put(e, LDP_X_S(7, 15, 7, gtlb + 8)); /* x7 = addend, x15 = write_tag */
-            else put(e, LDP_X_S(15, 7, 7, gtlb));                /* x15 = read_tag, x7 = addend */
-            put(e, SUB_X(15, ch, 15));
-            if (len > HV_TLB_ADJ + 1) put_add_imm(e, 15, 15, len - 1 - HV_TLB_ADJ);
-            put(e, UBFM_X(15, 15, HV_TLB_PAGE_BITS, 63));
-            put(e, CBNZ_X(15));
-            put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)gid, .nrestore = 3, .restore = {6, 7, 15}});
-            if (grp->need_slot) put(e, STR_X(7, 28, HV_CPU_GADDEND + 8 * grp->slot));
-            put(e, ADD_LSL(15, ch, 7, 0)); /* x15 = host address of base_at_first + grp->lo */
+            int win_bits = hv_window_enabled();
+            int gwin = win_bits && !e->in_cold && !e->flat && g_el == 0 && !grp->need_slot;
+            grp->win = (uint8_t)gwin;
+            if (gwin) {
+                /* Windowed group: ch < 2^win_bits guarantees ch + [0..GROUP_SPAN) stays inside the window + 16 KB guard. */
+                put(e, UBFM_X(15, ch, (uint32_t)win_bits, 63));
+                put(e, CBNZ_X(15));
+                put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)gid, .nrestore = 3, .restore = {6, 7, 15}});
+                put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
+                put(e, ADD_LSL(15, ch, 7, 0)); /* x15 = win_base + base_at_first + grp->lo */
+            } else {
+                int32_t gtlb = put_tlb_slot(e, 7, ch, g_el);
+                if (grp->store) put(e, LDP_X_S(7, 15, 7, gtlb + 8)); /* x7 = addend, x15 = write_tag */
+                else put(e, LDP_X_S(15, 7, 7, gtlb));                /* x15 = read_tag, x7 = addend */
+                put(e, SUB_X(15, ch, 15));
+                if (len > HV_TLB_ADJ + 1) put_add_imm(e, 15, 15, len - 1 - HV_TLB_ADJ);
+                put(e, UBFM_X(15, 15, HV_TLB_PAGE_BITS, 63));
+                put(e, CBNZ_X(15));
+                put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)gid, .nrestore = 3, .restore = {6, 7, 15}});
+                if (grp->need_slot) put(e, STR_X(7, 28, HV_CPU_GADDEND + 8 * grp->slot));
+                put(e, ADD_LSL(15, ch, 7, 0)); /* x15 = host address of base_at_first + grp->lo */
+            }
         } else if (e->pin_grp != gid) {
             /* Pinned x15 was clobbered by an intervening instruction: reload gaddend and re-pin hb in x15. */
             if (is_stolen(op.rn)) {
@@ -1429,7 +1449,13 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             else
                 out = size << 30 | 0x38000000u | (uint32_t)op.vec << 26 | opc << 22 | ((uint32_t)gimm & 0x1ff) << 12 | (uint32_t)host << 5 | rt;
         }
+        uint8_t pre_dirty = e->rc_dirty;
         put(e, out);
+        uint32_t win_adr = 0;
+        if (grp->win) { /* adr xzr, cold_acc: fault handler maps cold RAM or jumps to helper fallback */
+            win_adr = e->n;
+            put(e, 0x1000001fu);
+        }
         if (op.load) {
             if (rt_slot >= 0) e->rc_dirty |= (uint8_t)(1u << rt_slot);
             else if (rt_stolen) put(e, STR_X(rt, 28, slot_of(op.rt)));
@@ -1437,6 +1463,25 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             else if (rt2_stolen) put(e, STR_X(rt2, 28, slot_of(op.rt2)));
         }
         if (op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST) put_add_imm(e, op.rn, op.rn, op.imm);
+        if (grp->win) {
+            uint32_t win_join_hot = e->n;
+            cold_on(e);
+            uint32_t cold_acc = e->n;
+            plink(e, win_adr, 0, cold_acc, 1);
+            int keep_x15 = pinned && e->cur_i < grp->last;
+            if (keep_x15) put(e, STR_X(15, 28, HV_CPU_SPILL(0)));
+            for (int k = 0; k < 2; k++)
+                if (e->rc_guest[k] >= 0 && (pre_dirty & (1u << k)))
+                    put(e, STR_X(rc_host[k], 28, slot_of(e->rc_guest[k])));
+            put_helper(e, pc, insn, HV_OP_MEM);
+            for (int k = 0; k < 2; k++)
+                if (e->rc_guest[k] >= 0)
+                    put(e, LDR_X(rc_host[k], 28, slot_of(e->rc_guest[k])));
+            if (keep_x15) put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
+            put(e, B_OP);
+            plink(e, e->n - 1, 1, win_join_hot, 0);
+            cold_off(e);
+        }
         e->pin_grp = pinned ? gid : -1;
         return;
     }
@@ -2708,21 +2753,29 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                     need = 1;
             }
             if (i == g->first) continue;
-            if (e->gid[i] >= 0 && e->gid[i] != (int)k && e->grp[e->gid[i]].live) {
-                need = 1;
-                break;
-            }
             HvInsnKind kind = hv_classify(insn);
             if (kind == HV_INSN_MEMORY) {
-                if (e->gid[i] < 0) need = 1;
+                if (e->gid[i] != (int)k) need = 1;
             } else if (kind == HV_INSN_LOAD_LITERAL || kind == HV_INSN_PAC) {
                 need = 1;
             } else if (kind == HV_INSN_PCREL) {
-                if ((insn & 31) == 15 || (insn & 31) == 18 || (insn & 31) == 28) need = 1;
+                if (!use_rc(e) && ((insn & 31) == 15 || (insn & 31) == 18 || (insn & 31) == 28)) need = 1;
             } else if (kind == HV_INSN_COPY) {
                 uint32_t f = hv_gpr_fields(insn);
                 if (!f) {
                     if ((insn & 0x1c000000) == 0x10000000 || (insn & 0x0e000000) == 0x0a000000) need = 1;
+                } else if (use_rc(e)) {
+                    int st[4], nst = 0;
+                    for (int fi = 0; fi < 4; fi++)
+                        if (f & (1u << fi)) {
+                            int r = hv_field_reg(insn, fi);
+                            if (is_stolen(r)) {
+                                int m = 0;
+                                while (m < nst && st[m] != r) m++;
+                                if (m == nst) st[nst++] = r;
+                            }
+                        }
+                    if (nst >= 3) need = 1;
                 } else {
                     for (int fi = 0; fi < 4; fi++)
                         if (f & (1u << fi)) {
@@ -2730,6 +2783,8 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                             if (r == 15 || r == 18 || r == 28) need = 1;
                         }
                 }
+            } else if (kind != HV_INSN_PREFETCH) {
+                need = 1;
             }
         }
         g->need_slot = (uint8_t)need;

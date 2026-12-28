@@ -139,7 +139,11 @@ static uint64_t acknowledge(HvGic *g, int c, int grp) {
     F(g, c, latch, i) = 0;
     HvGicCpu *k = &g->cpu[c];
     if (k->depth < 32) k->stack[k->depth++] = (HvGicActive){(uint16_t)i, F(g, c, priority, i), (uint8_t)grp};
-    update_intid(g, c, i);
+    if (i >= 32) {
+        int t = target_of(g, i);
+        if (t < ncpus(g) && t != c) update_cpu(g, t);
+    }
+    update_cpu(g, c);
     return (uint64_t)i;
 }
 
@@ -148,7 +152,11 @@ static void end_of_interrupt(HvGic *g, int c, int intid) {
     HvGicCpu *k = &g->cpu[c];
     if (k->depth) k->depth--; /* priority drop: the most recent acknowledge */
     if (!(k->icc_ctlr & 2)) F(g, c, active, intid) = 0; /* EOImode 0 also deactivates */
-    update_intid(g, c, intid);
+    if (intid >= 32) {
+        int t = target_of(g, intid);
+        if (t < ncpus(g) && t != c) update_cpu(g, t);
+    }
+    update_cpu(g, c);
 }
 
 static uint64_t icc_read_body(HvMachine *m, HvCpu *cpu, uint32_t reg) {

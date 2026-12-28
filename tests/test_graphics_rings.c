@@ -50,6 +50,7 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *l, uint32_t ch, uint32_t *cmd
 }
 uint64_t hv_pvg_metal_queued(HvPvgMetal *m) { (void)m; return queued; }
 void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping) { (void)m; unmaps++, unmapped = mapping; }
+void hv_pvg_metal_after_gpu(HvPvgMetal *m, HvPvgLite *l, uint64_t index) { (void)m; hv_pvg_lite_mapper_done(l, index); }
 int hv_pvg_metal_snapshot(HvPvgMetal *m, uint8_t *b, uint32_t w, uint32_t h) { (void)m, (void)b, (void)w, (void)h; return -1; }
 int hv_pvg_metal_cursor(HvPvgMetal *m, uint8_t *g, size_t n, HvPvgCursor *o) { (void)m, (void)g, (void)n, (void)o; return -1; }
 int hv_pvg_metal_frame(HvPvgMetal *m, const uint8_t **p, uint32_t *w, uint32_t *h) { (void)m, (void)p, (void)w, (void)h; return -1; }
