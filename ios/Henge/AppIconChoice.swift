@@ -25,6 +25,7 @@ enum AppIconChoice: String, CaseIterable, Identifiable {
 
 struct AppIconPicker: View {
     @State private var selected = AppIconChoice.current
+    @State private var changing = false
     @State private var failed = false
 
     var body: some View {
@@ -51,10 +52,15 @@ struct AppIconPicker: View {
     }
 
     private func choose(_ icon: AppIconChoice) {
-        guard icon != selected else { return }
+        guard icon != selected, !changing else { return }
+        changing = true
         Task { @MainActor in
-            do { try await UIApplication.shared.setAlternateIconName(icon.alternateName) } catch { failed = true }
+            do { try await UIApplication.shared.setAlternateIconName(icon.alternateName) } catch {
+                HengeLog.log("icon", "couldn't change to \(icon.title): \(error)")
+                failed = true
+            }
             selected = .current
+            changing = false
         }
     }
 }
