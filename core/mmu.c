@@ -1227,6 +1227,7 @@ static HvBlock *ijc_resolve_block(HvCpu *cpu, uint64_t va, uint32_t flags) {
         b = hv_block_find(m, hv_block_hash(va, pa, flags), va, pa, flags, gen);
         if (!b) FAIL(3);
 #undef FAIL
+        if (m->jit.seg_words) __atomic_add_fetch(&m->seg_hits[hv_jit_seg_of(m, b->code)], 1, __ATOMIC_RELAXED);
         pcs->jc[j].va = va, pcs->jc[j].b = b;
     }
     if (m->stats_interval) { /* what the fill replaces, as the dispatcher counts it */
