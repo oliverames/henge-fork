@@ -2061,15 +2061,20 @@ static int translate_msr_inline(Emit *e, uint32_t insn, uint64_t pc) {
         unspill(e, s, 3);
         return 1;
     }
-    if (!imm_form && reg == SR(3, 0, 2, 0, 1)) {
-        /* TTBR1_EL1 is frequently rewritten unchanged on context switches: trap only if it changes. */
+    if (!imm_form && (reg == SR(3, 0, 2, 0, 0) || reg == SR(3, 0, 2, 0, 1) ||
+                      reg == SR(3, 0, 2, 0, 2) || reg == SR(3, 0, 1, 0, 2))) {
+        /* TTBR0/TTBR1/TCR/CPACR are frequently rewritten unchanged on switches: trap only if the value changes. */
+        uint32_t off = reg == SR(3, 0, 2, 0, 0) ? HV_CPU_TTBR0_EL1
+                     : reg == SR(3, 0, 2, 0, 1) ? HV_CPU_TTBR1_EL1
+                     : reg == SR(3, 0, 2, 0, 2) ? HV_CPU_TCR_EL1
+                                                : HV_CPU_CPACR_EL1;
         int rt = insn & 0x1f;
         uint32_t used = (rt < 31 && !is_stolen(rt)) ? (1u << rt) : 0;
         uint8_t s[2] = {(uint8_t)pick(&used), 0};
         int need2 = rt != 31 && is_stolen(rt);
         if (need2) s[1] = (uint8_t)pick(&used);
         spill(e, s, need2 ? 2 : 1);
-        put(e, LDR_X(s[0], 28, HV_CPU_TTBR1_EL1));
+        put(e, LDR_X(s[0], 28, off));
         if (rt != 31) {
             int r = rt;
             if (need2) {
