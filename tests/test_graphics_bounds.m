@@ -79,14 +79,29 @@ static void list_entry(uint32_t ref, uint32_t type, uint32_t size, uint64_t at) 
     uint32_t e[3] = {type | size << 8, (uint32_t)at, (uint32_t)(at >> 32)};
     memcpy(at_page(P_LIST) + 12 * ref, e, 12);
 }
+static void reset_tasks(HvReplay *r) {
+    for (int i = 0; i < HV_TASK_CACHE_SIZE; i++) {
+        r->task_cache_id[i] = 0;
+        r->task_cache_tbl[i] = nil;
+    }
+    [r->tasks removeAllObjects];
+}
+
+static NSUInteger task_count(HvTaskTable *tbl) {
+    if (!tbl) return 0;
+    NSUInteger n = tbl->overflow ? tbl->overflow.count : 0;
+    for (uint32_t i = 0; i < tbl->cap; i++)
+        if (tbl->refs[i]) n++;
+    return n;
+}
+
 /* An object made here, found by the replay under ref */
 static HvObject *put_object(HvReplay *r, uint32_t ref, id object) {
     HvObject *o = [HvObject new];
     list_entry(ref, 1, 0, ref);
     memcpy(o->entry, at_page(P_LIST) + 12 * ref, 12);
     o->object = object;
-    if (!r->tasks[@(TASK)]) r->tasks[@(TASK)] = [NSMutableDictionary new];
-    r->tasks[@(TASK)][@(ref)] = o;
+    task_table_set(replay_task_table(r, TASK, YES), ref, o);
     return o;
 }
 
@@ -282,7 +297,7 @@ static void test_info_offsets(HvReplay *r) {
     CHECK(cp_gamma_ptr(o, &base, &matched) == region + 2 * PAGE - 32, "no table in the last 32 bytes");
     cp.g_len = cp.g_off = 0;
 
-    [r->tasks removeAllObjects];
+    reset_tasks(r);
     vm_deallocate(mach_task_self(), (vm_address_t)region, PAGE);
     vm_deallocate(mach_task_self(), (vm_address_t)region + 2 * PAGE, PAGE);
     puts("info offsets: ok");
@@ -302,7 +317,7 @@ static void test_info_mapping(HvReplay *r) {
     HvObject *view = [r object:TEXTURE task:TASK];
     if (!view->object) {
         puts("info mapping: skipped, this device has no textures on buffers");
-        [r->tasks removeAllObjects];
+        reset_tasks(r);
         return;
     }
     memset(at_page(P_DATA), 0xaa, 200 * PAGE);
@@ -311,9 +326,9 @@ static void test_info_mapping(HvReplay *r) {
     w32(q, TEXTURE), w32(q + 4, BUFFER), w64(q + 8, 512);
     [r info:462 rec:(Rec){q, 16} task:TASK];
     moving = 0;
-    HvObject *b = r->tasks[@(TASK)][@(BUFFER)];
+    HvObject *b = task_table_get(replay_task_table(r, TASK, NO), BUFFER);
     CHECK(moves >= 2 && b->mapped && !untouched(b->mapped + 512, 16), "the answer is not in the buffer (%u moves)", moves);
-    [r->tasks removeAllObjects];
+    reset_tasks(r);
     puts("info mapping: ok");
 }
 
@@ -448,7 +463,7 @@ static void test_copies(HvReplay *r) {
         {MTLPixelFormatASTC_12x12_LDR, 0, 1ull << 63, 36, NO}, {MTLPixelFormatBC1_RGBA, 0, 128, 0, NO}, {MTLPixelFormatBC1_RGBA, 0, 128, ~0ull, NO}};
     for (uint32_t i = 0; i < sizeof blocks / sizeof *blocks; i++)
         CHECK(copy_fits(b, blocks[i].off, blocks[i].row, 0, MTLSizeMake(blocks[i].side, blocks[i].side, 1), blocks[i].format) == blocks[i].ok, "copy of blocks %u", i);
-    [r->tasks removeAllObjects];
+    reset_tasks(r);
     puts("copies: ok");
 }
 
@@ -748,7 +763,7 @@ static void test_other_records(HvReplay *r) {
             CHECK((o->object != nil) == !lacks, "record %u: %s", i, lacks ? "a texture the GPU has not" : "no texture");
         }
         r->device = real;
-        [r->tasks removeAllObjects];
+        reset_tasks(r);
     }
     /* A pass into the layers of a texture, on GPUs with and without */
     MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:16 height:16 mipmapped:NO];
@@ -999,7 +1014,7 @@ static void test_kinds(HvReplay *r) {
         CHECK(e->count == (with_tile ? 1u : 0u), "a tile dispatch with a %s pipeline", with_tile ? "tile" : "render");
     }
     r->pipeline_set = r->patches_set = r->tile_set = r->tess_factors = NO;
-    [r->tasks removeAllObjects];
+    reset_tasks(r);
     puts("kinds: ok");
 }
 
@@ -1048,7 +1063,7 @@ static void test_draws(HvReplay *r) {
         CHECK(r->tess_factors == factors[i].ok && e->count == factors[i].ok, "factors at %llu", factors[i].off);
     }
     r->pipeline_set = r->patches_set = r->tile_set = r->tess_factors = NO;
-    [r->tasks removeAllObjects];
+    reset_tasks(r);
     puts("draws: ok");
 }
 
@@ -1124,7 +1139,7 @@ static void test_pipelines(HvReplay *r) {
         CHECK(![r makeFunction:(uint64_t)(p - mem) task:TASK], "a function from a library with a wrong %#x", places[i]);
     }
     r->pipeline_set = r->patches_set = r->tile_set = r->tess_factors = NO;
-    [r->tasks removeAllObjects];
+    reset_tasks(r);
     puts("pipelines: ok");
 }
 
@@ -1164,7 +1179,7 @@ static void test_continued(HvReplay *r) {
     r->queue = real, r->last_cb = last;
     CHECK(queue->compute && queue->compute->count == 1, "the compute encoder was not only ended");
     CHECK(queue->blit && queue->blit->count == 2, "no fill in an encoder of its own");
-    [r->tasks removeAllObjects];
+    reset_tasks(r);
     puts("continued encoders: ok");
 }
 
@@ -1283,7 +1298,7 @@ static void test_passes(HvReplay *r) {
         CHECK((e != nil) == stores[i].ok && (noted_cb->pass != nil) == stores[i].ok, "%s store action %u with options %u: %s", stores[i].stencil ? "stencil" : "depth",
               stores[i].store, stores[i].options, e ? "taken" : "refused");
     }
-    [r->tasks removeAllObjects];
+    reset_tasks(r);
     puts("render passes: ok");
 }
 
@@ -1381,7 +1396,7 @@ static void test_descriptions(HvReplay *r) {
         CHECK(iosurface_fits(r->device, s, planes[i].plane, t) == planes[i].ok, "surface texture %u", i);
     }
     CFRelease(s);
-    [r->tasks removeAllObjects];
+    reset_tasks(r);
     puts("descriptions: ok");
 }
 
@@ -1404,7 +1419,7 @@ static void test_links(HvReplay *r) {
         list_entry(FIRST + i, 14, 20, (uint64_t)(records + i * 32 - mem));
     }
     for (uint32_t i = 0; i < 3; i++) CHECK(links_from([r object:FIRST + i task:TASK]) < 10, "object %u is made from itself", i);
-    [r->tasks removeAllObjects];
+    reset_tasks(r);
     /* The same for a texture in a heap, and for a view */
     for (int k = 0; k < 2; k++) {
         memset(records, 0, 128);
@@ -1413,7 +1428,7 @@ static void test_links(HvReplay *r) {
         else image(records + 16, 4, 4);
         list_entry(FIRST, OBJ_LINEAR_TEXTURE, 88, (uint64_t)(records - mem));
         CHECK(links_from([r object:FIRST task:TASK]) < 10, "texture %d is made from itself", k);
-        [r->tasks removeAllObjects];
+        reset_tasks(r);
     }
     /* Views, each of the one after it, made from the first on and from the last on */
     for (uint32_t i = 0; i < COUNT; i++) {
@@ -1424,8 +1439,9 @@ static void test_links(HvReplay *r) {
         list_entry(FIRST + i, OBJ_LINEAR_TEXTURE, 88, (uint64_t)(p - mem));
     }
     HvObject *head = [r object:FIRST task:TASK];
-    CHECK(head && !head->object && [r->tasks[@(TASK)] count] < 100, "%lu objects made for one", (unsigned long)[r->tasks[@(TASK)] count]);
-    [r->tasks removeAllObjects];
+    NSUInteger nobj = task_count(replay_task_table(r, TASK, NO));
+    CHECK(head && !head->object && nobj < 100, "%lu objects made for one", (unsigned long)nobj);
+    reset_tasks(r);
     for (uint32_t i = COUNT; i-- > 0;) {
         HvObject *o = [r object:FIRST + i task:TASK];
         uint32_t above = COUNT - 1 - i;
@@ -1433,7 +1449,7 @@ static void test_links(HvReplay *r) {
         CHECK(above > 8 || o->object, "no view %u links from its texture", above);
     }
     CHECK(!r->making_depth, "objects still being made");
-    [r->tasks removeAllObjects];
+    reset_tasks(r);
     puts("links: ok");
 }
 
@@ -1499,7 +1515,7 @@ static void test_failures(HvReplay *r) {
         uint64_t segment[2] = {SEGMENT, 56};
         memcpy(a + 7, segment, sizeof segment);
         none->host_valid = none->guest_stale = NO;
-        [r->tasks[@(TASK)] removeObjectForKey:@(VIEW)];
+        task_table_remove(replay_task_table(r, TASK, NO), VIEW);
         BOOL committed = NO;
         @try {
             committed = [r exec:a length:sizeof a channel:0 stamp:0];
@@ -1515,7 +1531,7 @@ static void test_failures(HvReplay *r) {
     hv_pvg_metal_quiesce((__bridge HvPvgMetal *)r);
     CHECK(!atomic_load(&r->inflight), "%d command buffers in flight", atomic_load(&r->inflight));
     CHECK(untouched(region, 3 * PAGE), "an answer about the wrong object");
-    [r->tasks removeAllObjects];
+    reset_tasks(r);
     vm_deallocate(mach_task_self(), (vm_address_t)region, PAGE);
     vm_deallocate(mach_task_self(), (vm_address_t)region + 2 * PAGE, PAGE);
     puts("failures: ok");
