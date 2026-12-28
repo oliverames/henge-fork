@@ -49,6 +49,7 @@ void hv_flush_blocks(HvMachine *m) {
             memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
         }
     memset(m->hash, 0, sizeof m->hash);
+    memset(m->uexec_bloom, 0, sizeof m->uexec_bloom);
     m->nblocks = 0;
     hv_reset_block_chunks(m);
     m->nslots = 0;
@@ -490,6 +491,10 @@ retry_translate:
         seen_va[hv >> 6] |= 1ull << (hv & 63);
         seen_pa[ha >> 6] |= 1ull << (ha & 63);
         seen_vapa[hp >> 6] |= 1ull << (hp & 63);
+    }
+    if (!(flags & HV_BLOCK_EL1)) {
+        uint32_t ub = (uint32_t)(va >> HV_TLB_PAGE_BITS) & 32767u;
+        __atomic_fetch_or(&m->uexec_bloom[ub >> 6], 1ull << (ub & 63u), __ATOMIC_RELAXED);
     }
     m->nblocks++;
     b->next = m->hash[h];
