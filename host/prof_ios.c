@@ -149,7 +149,7 @@ static void *sampler(void *unused) {
                 /* Translated code keeps the HvCpu in x28; count it only if it is one of the machine's. */
                 uintptr_t x28 = (uintptr_t)st.__x[28];
                 for (int c = 0; c < m->ncpus && c < HV_MAX_CPUS; c++)
-                    if ((uintptr_t)m->cpus[c] == x28) { jit_el[m->cpus[c]->el ? 1 : 0]++; break; }
+                    if ((uintptr_t)m->cpus[c] + HV_CPU_BASE == x28) { jit_el[m->cpus[c]->el ? 1 : 0]++; break; }
                 if (words_on) count_word(*(const volatile uint32_t *)(pc + (uintptr_t)m->jit.rw_diff)); /* the writable alias: always readable */
             } else count_host(pc);
         }

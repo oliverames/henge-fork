@@ -13,13 +13,19 @@ def kind(w):
     # lsr U, U, #14 (ubfm immr 14, imms 63): the tag check
     if w & 0xffc00000 == 0xd3400000 and (w >> 16) & 63 == 14 and (w >> 10) & 63 == 63:
         return "tlb: tag check"
-    # add T, x28, T, lsl #5/#7: the slot's address
-    if w & 0xff200000 == 0x8b000000 and rn == 28 and (w >> 22) & 3 == 0 and (w >> 10) & 63 in (5, 7):
+    # sub/add T, x28, T, lsl #5/#7: the slot's address
+    if w & 0xbf200000 == 0x8b000000 and rn == 28 and (w >> 22) & 3 == 0 and (w >> 10) & 63 in (5, 7):
         return "tlb: slot address"
-    # ldr x, [T, #tlb field]: tag or addend (offsets HV_CPU_TLB 0x580 .. +4 tables * 32)
+    # ldp x, y, [T, #-32..-88]: negative-offset TLB tag+addend pair load
+    if w & 0xffc00000 == 0xa9400000 and rn != 28:
+        imm7 = (w >> 15) & 0x7f
+        off = (imm7 - 128 if imm7 >= 64 else imm7) * 8
+        if -96 <= off <= -24:
+            return "tlb: tag/addend load"
+    # ldr x, [T, #tlb field]: legacy positive-offset TLB tag or addend load
     if w & 0xffc00000 == 0xf9400000 and rn != 28:
         off = ((w >> 10) & 0xfff) * 8
-        if 0x580 <= off < 0x600:
+        if 0x580 <= off < 0x680:
             return "tlb: tag/addend load"
     # sub U, addr, U (shifted register, no shift)
     if w & 0xffe0fc00 == 0xcb000000 and rd == (w >> 16) & 31:

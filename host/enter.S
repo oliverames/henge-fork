@@ -36,11 +36,11 @@
 #ifndef HV_TLB_BITS
 #define HV_TLB_BITS 14
 #endif
+#define CPU_BASE_PAGES ((1 << HV_TLB_BITS) * 4 * 32 / 4096)
 #define CPU_INFO 0x5a8
 #define CPU_JOIN 0x5b8
 #define CPU_SLOT_INFO 0x5c0
 #define CPU_SLOTS 0x5c8
-#define CPU_TLB 0x600
 
     .text
     .p2align 2
@@ -153,7 +153,7 @@ _hv_enter:
     stp d14, d15, [sp, #144]
     str x1, [sp, #160]
 
-    mov x28, x0
+    add x28, x0, #CPU_BASE_PAGES, lsl #12
     LOAD_FLAGS_FP
     LOAD_X1_X30
     ldr x15, [sp, #160]
@@ -203,7 +203,7 @@ _hv_helper_entry:
     ldr x2, [x28, #CPU_HOST_SP]
     mov sp, x2
     SAVE_FLAGS_FP
-    mov x0, x28
+    sub x0, x28, #CPU_BASE_PAGES, lsl #12
     bl _hv_helper
     cbnz w0, Lrestore_host
     ldr x15, [x28, #CPU_HELPER_RET]
@@ -255,7 +255,7 @@ _hv_helper_thunk:
     str x15, [x28, #CPU_SP]
     ldr x15, [x28, #CPU_HOST_SP]
     mov sp, x15
-    mov x0, x28
+    sub x0, x28, #CPU_BASE_PAGES, lsl #12
     mov x1, x7
     bl _hv_tlb_refill
     mov x7, x0
@@ -325,7 +325,7 @@ _hv_ijc_thunk:
     str x15, [x28, #CPU_SP]
     ldr x15, [x28, #CPU_HOST_SP]
     mov sp, x15
-    mov x0, x28
+    sub x0, x28, #CPU_BASE_PAGES, lsl #12
     mov x1, x7
     ldr w2, [x30]
     bl _hv_ijc_resolve
@@ -401,7 +401,7 @@ _hv_xjump_thunk:
     str x15, [x28, #CPU_SP]
     ldr x15, [x28, #CPU_HOST_SP]
     mov sp, x15
-    mov x0, x28
+    sub x0, x28, #CPU_BASE_PAGES, lsl #12
     ldr x1, [x7, #8]
     ldr w2, [x7]
     and w2, w2, #0x7fffffff
@@ -451,7 +451,7 @@ _hv_xjump_thunk:
     str x0, [x28, #CPU_SP]
     ldr x0, [x28, #CPU_HOST_SP]
     mov sp, x0
-    mov x0, x28
+    sub x0, x28, #CPU_BASE_PAGES, lsl #12
 .endm
 .macro AFTER_C                    // C's answer is in x0; it is in x6 after this
     mov x6, x0
@@ -478,19 +478,19 @@ _hv_slow_thunk:
     tbz w7, #19, 3f
     // The fast check refuses a page's last 15 bytes. Exactly: is the last byte in the page too?
     ubfx x0, x6, #14, #HV_TLB_BITS
-    add x0, x28, x0, lsl #5
+    sub x0, x28, x0, lsl #5
     ubfx w1, w7, #9, #2
-    add x0, x0, x1, lsl #(HV_TLB_BITS + 5)
-    ldr x1, [x0, #CPU_TLB]
+    sub x0, x0, x1, lsl #(HV_TLB_BITS + 5)
+    ldur x1, [x0, #-32]
     tbz w7, #8, 1f
-    ldr x1, [x0, #CPU_TLB + 8]
+    ldur x1, [x0, #-16]
 1:  sub x1, x6, x1
     ubfx x7, x7, #11, #6
     add x1, x1, x7
     sub x1, x1, #15
     lsr x1, x1, #14
     cbnz x1, 2f
-    mov x7, x0                    // it is: go on after the check
+    ldur x7, [x0, #-24]           // it is: put addend in x7 and go on after the check
     ldr w0, [x15, #12]
     lsr w0, w0, #14
     sub x0, x15, x0, lsl #2
@@ -606,6 +606,7 @@ _hv_ijc_miss_thunk:
 
 // hv_fp_enter(cpu): the guest's FPCR and FPSR into the host registers.
 _hv_fp_enter:
+    add x0, x0, #CPU_BASE_PAGES, lsl #12
     ldr x1, [x0, #CPU_FPCR]
     msr fpcr, x1
     ldr x1, [x0, #CPU_FPSR]
@@ -614,6 +615,7 @@ _hv_fp_enter:
 
 // hv_fp_leave(cpu): and back into the HvCpu.
 _hv_fp_leave:
+    add x0, x0, #CPU_BASE_PAGES, lsl #12
     mrs x1, fpcr
     str x1, [x0, #CPU_FPCR]
     mrs x1, fpsr

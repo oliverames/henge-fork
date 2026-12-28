@@ -255,7 +255,7 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
     uint64_t pc = uc->uc_mcontext->__ss.__pc, x28 = uc->uc_mcontext->__ss.__x[28];
     HvCpu *cpu = NULL;
     for (int i = 0; i < m->ncpus && i < HV_MAX_CPUS; i++)
-        if (m->cpus[i] && (uint64_t)(uintptr_t)m->cpus[i] == x28) cpu = m->cpus[i];
+        if (m->cpus[i] && (uint64_t)(uintptr_t)m->cpus[i] + HV_CPU_BASE == x28) cpu = m->cpus[i];
     HvWindow *w = cpu && cpu->pc_state ? cpu->pc_state->win : NULL;
     if (!w) return 0;
     uint64_t addr = (uint64_t)(uintptr_t)info->si_addr;

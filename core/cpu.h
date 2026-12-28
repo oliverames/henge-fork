@@ -25,9 +25,9 @@ typedef struct HvExitInfo {
    An empty entry's tags are hv_tlb_none(its place): no address that looks in that slot is near them. */
 typedef struct HvTlbEntry {
     uint64_t read_tag;
+    int64_t addend;
     uint64_t write_tag;
     uint64_t exec_tag;
-    int64_t addend;
 } HvTlbEntry;
 
 /* exec_tag is the page's VA and its addend in one word: a block chained across pages checks
@@ -50,17 +50,23 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
 #endif
 _Static_assert(HV_TLB_BITS >= 7 && HV_TLB_BITS <= 14, "a table's offset is added as a multiple of 4 KB (put_tlb_slot), and the HvCpu has room for 14 bits");
 #define HV_TLB_SIZE (1u << HV_TLB_BITS)
+#define HV_TLB_ENTRIES (HV_TLB_SIZE * 4u)
+#define HV_CPU_BASE (HV_TLB_ENTRIES * 32u) /* x28 = (uint8_t *)cpu + HV_CPU_BASE; TLB sits at small negative offsets */
 #define HV_IJC_TABLES 16
 #define HV_RET_BITS 13 /* entries in a return table */
 #define HV_RET_TAB_BYTES ((1u << HV_RET_BITS) * 16)
-#define HV_CPU_RET_TAB 0x201000 /* just past the TLB */
+#define HV_CPU_RET_TAB 0x1000 /* 4 KB past x28 */
 
-/* Guest CPU state. While a translated block runs, host x28 points here and the
-   guest's x0..x17, x19..x27, x29 and x30 live in the same host registers.
-   Guest x18, x28 and SP stay in this struct: Darwin reserves host x18, and the
-   translator owns host x28 and the host SP. */
+/* Guest CPU state. While a translated block runs, host x28 points at &cpu->x[0]
+   (offset HV_CPU_BASE inside HvCpu), so the software TLB sits at negative
+   offsets from x28 (reaching read_tag+addend or addend+write_tag in one LDP)
+   and the hot fields sit at small positive offsets. Guest x0..x17, x19..x27,
+   x29 and x30 live in the same host registers; guest x18, x28 and SP stay here. */
 typedef struct HvCpu {
-    /* Fixed layout: translated code and host/enter.S address these by offset. */
+    /* Four TLB tables before x28: entry `code` lives at tlb[HV_TLB_ENTRIES - 1 - code],
+       byte address x28 - (code + 1) * 32. */
+    HvTlbEntry tlb[HV_TLB_ENTRIES] __attribute__((aligned(128)));
+    /* Fixed layout: translated code and host/enter.S address below by offset from x28. */
     uint64_t x[31];          /* 0x000 */
     uint64_t sp;             /* 0x0f8: the guest SP for the current EL and SPSel */
     uint64_t pc;             /* 0x100 */
@@ -138,14 +144,10 @@ typedef struct HvCpu {
     uint64_t slot_info;        /* 0x5c0: HvMachine.slot_info */
     uint64_t slots;            /* 0x5c8: HvMachine.slots */
     uint64_t ret_miss_thunk;   /* 0x5d0: hv_ret_miss_thunk */
-    /* 0x600: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
-       so toggling PAN (the kernel does it around every user copy) flushes nothing.
-       [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
-    HvTlbEntry tlb[HV_TLB_SIZE * 4] __attribute__((aligned(128))); /* four tables; where an entry is: hv_tlb_code */
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
-       return address's low bits (see put_call). At a multiple of 4 KB from the HvCpu, as the
+       return address's low bits (see put_call). At a multiple of 4 KB from x28, as the
        translated code adds it with one ADD. */
-    char ret_pad[HV_CPU_RET_TAB - 0x600 - (HV_TLB_SIZE * 4 * 32)];
+    char ret_pad[HV_CPU_RET_TAB - 0x5d8];
     uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES];
 
     /* The rest is only touched by C. */
@@ -243,7 +245,6 @@ typedef struct HvCpu {
 #define HV_CPU_SPSEL       0x3fc
 #define HV_CPU_SP_EL1      0x398
 #define HV_CPU_IJC_TAB     0x440
-#define HV_CPU_TLB         0x600
 #define HV_CPU_RET_SALT    0x500
 #define HV_CPU_GADDEND     0x4c0
 #define HV_CPU_XJUMP_THUNK 0x4e0
@@ -277,64 +278,67 @@ typedef struct HvCpu {
 #define HV_IJC_TABLE_BYTES ((1u << HV_IJC_BITS) * 16)
 #define HV_CPU_TLB_EL      32 /* between a slot's tables */
 
-_Static_assert(offsetof(HvCpu, sp) == HV_CPU_SP, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, pc) == HV_CPU_PC, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, nzcv) == HV_CPU_NZCV, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, exit_routine) == HV_CPU_EXIT, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, spill) == HV_CPU_SPILL(0), "HvCpu layout");
-_Static_assert(offsetof(HvCpu, exit_reason) == HV_CPU_REASON, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, v) == HV_CPU_V, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, fpcr) == HV_CPU_FPCR, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, fpsr) == HV_CPU_FPSR, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, helper_routine) == HV_CPU_HELPER, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, helper_ret) == HV_CPU_HELPER_RET, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, tlb) == HV_CPU_TLB, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, slow_thunk) == HV_CPU_SLOW_THUNK, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, exit_thunk) == HV_CPU_EXIT_THUNK, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, chain_slot_thunk) == HV_CPU_CHAIN_SLOT, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, xjump_slot_thunk) == HV_CPU_XJUMP_SLOT, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, ijc_miss_thunk) == HV_CPU_IJC_MISS, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, ret_miss_thunk) == HV_CPU_RET_MISS, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, helper_info) == 0x5a8 && offsetof(HvCpu, helper_join) == 0x5b8 && offsetof(HvCpu, slot_info) == 0x5c0 &&
-               offsetof(HvCpu, slots) == 0x5c8, "HvCpu layout"); /* host/enter.S */
-_Static_assert(offsetof(HvCpu, ret_salt) == HV_CPU_RET_SALT, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, tcr_el1) == HV_CPU_TCR_EL1, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, cntvoff) == HV_CPU_CNTVOFF, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, win_base) == HV_CPU_WIN_BASE, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, ttbr0_el1) == HV_CPU_TTBR0_EL1, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, ttbr1_el1) == HV_CPU_TTBR1_EL1, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, contextidr_el1) == HV_CPU_CONTEXTIDR_EL1, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, vbar_el1) == HV_CPU_VBAR_EL1, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, mair_el1) == HV_CPU_MAIR_EL1, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, cpacr_el1) == HV_CPU_CPACR_EL1, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, cntkctl_el1) == HV_CPU_CNTKCTL_EL1, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, actlr_el1) == HV_CPU_ACTLR_EL1, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, mdscr_el1) == HV_CPU_MDSCR_EL1, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, amair_el1) == HV_CPU_AMAIR_EL1, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, mpidr) == HV_CPU_MPIDR, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, cntv_cval) == HV_CPU_CNTV_CVAL, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, par_el1) == HV_CPU_PAR_EL1, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, ret_tab) == HV_CPU_RET_TAB, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, gaddend) == HV_CPU_GADDEND, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, xjump_thunk) == HV_CPU_XJUMP_THUNK, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, tpidr_el0) == HV_CPU_TPIDR_EL0, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, daif) == HV_CPU_DAIF, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, far_el1) == HV_CPU_FAR_EL1, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, exit_req) == HV_CPU_EXIT_REQ, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, last_stub) == HV_CPU_LAST_STUB, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, ijc_salt) == HV_CPU_IJC_SALT, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, excl_addr) == HV_CPU_EXCL_ADDR, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, el0_cnt) == HV_CPU_EL0_CNT, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, excl_size) == HV_CPU_EXCL_SIZE, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, excl_val) == HV_CPU_EXCL_VAL, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, host_sp) == HV_CPU_HOST_SP, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, lines_ptr) == HV_CPU_LINES_PTR, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, helper_thunk) == HV_CPU_HELPER_THUNK, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, chain_thunk) == HV_CPU_CHAIN_THUNK, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, ijc_thunk) == HV_CPU_IJC_THUNK, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, spsel) == HV_CPU_SPSEL, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, sp_el1) == HV_CPU_SP_EL1, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, ijc_tab) == HV_CPU_IJC_TAB, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, tlb) == 0, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, x) == HV_CPU_BASE, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, sp) - HV_CPU_BASE == HV_CPU_SP, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, pc) - HV_CPU_BASE == HV_CPU_PC, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, nzcv) - HV_CPU_BASE == HV_CPU_NZCV, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, exit_routine) - HV_CPU_BASE == HV_CPU_EXIT, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, spill) - HV_CPU_BASE == HV_CPU_SPILL(0), "HvCpu layout");
+_Static_assert(offsetof(HvCpu, exit_reason) - HV_CPU_BASE == HV_CPU_REASON, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, v) - HV_CPU_BASE == HV_CPU_V, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, fpcr) - HV_CPU_BASE == HV_CPU_FPCR, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, fpsr) - HV_CPU_BASE == HV_CPU_FPSR, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, helper_routine) - HV_CPU_BASE == HV_CPU_HELPER, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, helper_ret) - HV_CPU_BASE == HV_CPU_HELPER_RET, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, slow_thunk) - HV_CPU_BASE == HV_CPU_SLOW_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, exit_thunk) - HV_CPU_BASE == HV_CPU_EXIT_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, chain_slot_thunk) - HV_CPU_BASE == HV_CPU_CHAIN_SLOT, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, xjump_slot_thunk) - HV_CPU_BASE == HV_CPU_XJUMP_SLOT, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ijc_miss_thunk) - HV_CPU_BASE == HV_CPU_IJC_MISS, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ret_miss_thunk) - HV_CPU_BASE == HV_CPU_RET_MISS, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, helper_info) - HV_CPU_BASE == 0x5a8 && offsetof(HvCpu, helper_join) - HV_CPU_BASE == 0x5b8 &&
+               offsetof(HvCpu, slot_info) - HV_CPU_BASE == 0x5c0 && offsetof(HvCpu, slots) - HV_CPU_BASE == 0x5c8, "HvCpu layout"); /* host/enter.S */
+_Static_assert(offsetof(HvCpu, ret_salt) - HV_CPU_BASE == HV_CPU_RET_SALT, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, tcr_el1) - HV_CPU_BASE == HV_CPU_TCR_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, cntvoff) - HV_CPU_BASE == HV_CPU_CNTVOFF, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, win_base) - HV_CPU_BASE == HV_CPU_WIN_BASE, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ttbr0_el1) - HV_CPU_BASE == HV_CPU_TTBR0_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ttbr1_el1) - HV_CPU_BASE == HV_CPU_TTBR1_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, contextidr_el1) - HV_CPU_BASE == HV_CPU_CONTEXTIDR_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, vbar_el1) - HV_CPU_BASE == HV_CPU_VBAR_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, mair_el1) - HV_CPU_BASE == HV_CPU_MAIR_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, cpacr_el1) - HV_CPU_BASE == HV_CPU_CPACR_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, cntkctl_el1) - HV_CPU_BASE == HV_CPU_CNTKCTL_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, actlr_el1) - HV_CPU_BASE == HV_CPU_ACTLR_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, mdscr_el1) - HV_CPU_BASE == HV_CPU_MDSCR_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, amair_el1) - HV_CPU_BASE == HV_CPU_AMAIR_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, mpidr) - HV_CPU_BASE == HV_CPU_MPIDR, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, cntv_cval) - HV_CPU_BASE == HV_CPU_CNTV_CVAL, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, par_el1) - HV_CPU_BASE == HV_CPU_PAR_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ret_tab) - HV_CPU_BASE == HV_CPU_RET_TAB, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, gaddend) - HV_CPU_BASE == HV_CPU_GADDEND, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, xjump_thunk) - HV_CPU_BASE == HV_CPU_XJUMP_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, tpidr_el0) - HV_CPU_BASE == HV_CPU_TPIDR_EL0, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, daif) - HV_CPU_BASE == HV_CPU_DAIF, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, far_el1) - HV_CPU_BASE == HV_CPU_FAR_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, exit_req) - HV_CPU_BASE == HV_CPU_EXIT_REQ, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, last_stub) - HV_CPU_BASE == HV_CPU_LAST_STUB, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ijc_salt) - HV_CPU_BASE == HV_CPU_IJC_SALT, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, excl_addr) - HV_CPU_BASE == HV_CPU_EXCL_ADDR, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, el0_cnt) - HV_CPU_BASE == HV_CPU_EL0_CNT, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, excl_size) - HV_CPU_BASE == HV_CPU_EXCL_SIZE, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, excl_val) - HV_CPU_BASE == HV_CPU_EXCL_VAL, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, host_sp) - HV_CPU_BASE == HV_CPU_HOST_SP, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, lines_ptr) - HV_CPU_BASE == HV_CPU_LINES_PTR, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, helper_thunk) - HV_CPU_BASE == HV_CPU_HELPER_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, chain_thunk) - HV_CPU_BASE == HV_CPU_CHAIN_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ijc_thunk) - HV_CPU_BASE == HV_CPU_IJC_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, spsel) - HV_CPU_BASE == HV_CPU_SPSEL, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, sp_el1) - HV_CPU_BASE == HV_CPU_SP_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ijc_tab) - HV_CPU_BASE == HV_CPU_IJC_TAB, "HvCpu layout");
+_Static_assert(offsetof(HvTlbEntry, read_tag) == 0 && offsetof(HvTlbEntry, addend) == 8 &&
+               offsetof(HvTlbEntry, write_tag) == 16 && offsetof(HvTlbEntry, exec_tag) == 24, "HvTlbEntry layout");
 _Static_assert(HV_IJC_TABLES == 16, "ijc_tab has one pointer per table");
 _Static_assert(sizeof(HvTlbEntry) == 32, "TLB entries are indexed with lsl #5");
 
@@ -375,7 +379,13 @@ extern int hv_tlb_tmajor;
 static inline uint32_t hv_tlb_code(uint32_t slot, int table) {
     return hv_tlb_tmajor ? (uint32_t)table << HV_TLB_BITS | slot : slot << 2 | (uint32_t)table;
 }
-static inline HvTlbEntry *hv_tlb_ent(HvCpu *cpu, uint32_t slot, int table) { return &cpu->tlb[hv_tlb_code(slot, table)]; }
+static inline HvTlbEntry *hv_tlb_at(HvCpu *cpu, uint32_t code) {
+    return &cpu->tlb[HV_TLB_ENTRIES - 1u - code];
+}
+static inline uint32_t hv_tlb_index_of(const HvCpu *cpu, const HvTlbEntry *e) {
+    return HV_TLB_ENTRIES - 1u - (uint32_t)(e - &cpu->tlb[0]);
+}
+static inline HvTlbEntry *hv_tlb_ent(HvCpu *cpu, uint32_t slot, int table) { return hv_tlb_at(cpu, hv_tlb_code(slot, table)); }
 /* The tag of an empty entry at tlb[code]. */
 static inline uint64_t hv_tlb_none(uint32_t code) {
     uint32_t slot = hv_tlb_tmajor ? code & (HV_TLB_SIZE - 1) : code >> 2;
