@@ -45,6 +45,7 @@ typedef struct HvVirtioSnd {
     /* ring: written by the CPU thread, read by the backend */
     uint8_t *ring;
     _Atomic uint64_t written, consumed;
+    _Atomic uint64_t next_complete_end; /* pending_end of oldest uncompleted buffer, or UINT64_MAX */
     uint64_t clock_start_ns, clock_start_consumed; /* no backend: wall-clock drain */
     /* transmit buffers waiting for their audio to be played, in order */
     HvVirtqElem pending[HV_VSND_PENDING];

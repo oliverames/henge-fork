@@ -35,6 +35,7 @@ final class HengeAudio {
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, options: [.mixWithOthers])
+            try? session.setPreferredIOBufferDuration(0.020)
             try session.setActive(true)
             HengeLog.log("audio", "session active, output \(Self.describe(session.currentRoute)), \(Int(session.sampleRate)) Hz")
         } catch {

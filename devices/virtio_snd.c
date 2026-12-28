@@ -55,6 +55,11 @@ static void put32(uint8_t *p, uint32_t v) {
     memcpy(p, &v, 4);
 }
 
+static void update_next_complete(HvVirtioSnd *d) {
+    uint64_t next = d->phead != d->pcopy ? d->pending_end[d->phead % HV_VSND_PENDING] : UINT64_MAX;
+    atomic_store_explicit(&d->next_complete_end, next, memory_order_release);
+}
+
 /* ---- the host's player ---- */
 
 /* Start the host's player for the running stream. If it can't play now, the clock drains the ring
@@ -196,6 +201,7 @@ static uint32_t control(HvVirtioSnd *d, const HvVirtqElem *e) {
         /* Every buffer still held goes back now (the spec requires it). */
         for (; d->pcopy != d->ptail; d->pcopy++) d->pending_end[d->pcopy % HV_VSND_PENDING] = atomic_load(&d->written);
         atomic_store(&d->consumed, atomic_load(&d->written));
+        update_next_complete(d);
         break;
     default:
         status = S_NOT_SUPP;
@@ -221,7 +227,7 @@ static void fill_ring(HvVirtioSnd *d) {
         len = len > 4 ? len - 4 : 0;
         uint64_t w = atomic_load(&d->written);
         if (len > HV_VSND_RING) len = HV_VSND_RING;
-        if (w + len - atomic_load(&d->consumed) > HV_VSND_RING) return; /* full: later */
+        if (w + len - atomic_load(&d->consumed) > HV_VSND_RING) break; /* full: later */
         uint32_t off = 0;
         while (off < len) {
             uint32_t at = (uint32_t)((w + off) % HV_VSND_RING), n = len - off;
@@ -229,11 +235,13 @@ static void fill_ring(HvVirtioSnd *d) {
             hv_virtq_read(v, e, 4 + off, d->ring + at, n);
             off += n;
         }
-        atomic_store_explicit(&d->written, w + len, memory_order_release);
         d->pending_end[d->pcopy % HV_VSND_PENDING] = w + len;
         d->pcopy++;
         d->xfers++;
+        update_next_complete(d);
+        atomic_store_explicit(&d->written, w + len, memory_order_release);
     }
+    update_next_complete(d);
 }
 
 static void take_tx(HvVirtioSnd *d) {
@@ -290,6 +298,7 @@ void hv_virtio_snd_poll(HvVirtioSnd *d) {
         hv_virtio_interrupt(v);
         take_tx(d); /* room for more */
     }
+    update_next_complete(d);
 }
 
 uint32_t hv_virtio_snd_pull(HvVirtioSnd *d, void *buf, uint32_t len) {
@@ -308,8 +317,10 @@ uint32_t hv_virtio_snd_pull(HvVirtioSnd *d, void *buf, uint32_t len) {
         if (d->running) d->underruns++;
     }
     /* compare-exchange: a release on the CPU thread may have moved it on */
-    atomic_compare_exchange_strong(&d->consumed, &c, c + n);
-    if (n) hv_machine_wake(d->vio.m);
+    uint64_t next_c = c + n;
+    atomic_compare_exchange_strong(&d->consumed, &c, next_c);
+    if (n && next_c >= atomic_load_explicit(&d->next_complete_end, memory_order_acquire))
+        hv_machine_wake(d->vio.m);
     return n;
 }
 
@@ -351,6 +362,7 @@ HvVirtioSnd *hv_virtio_snd_create(HvMachine *m, HvPcie *bus) {
     memcpy(v->config + 8, &chmaps, 4);
     v->config_len = 12;
     d->ring = calloc(1, HV_VSND_RING);
+    atomic_init(&d->next_complete_end, UINT64_MAX);
     hv_pcie_attach(bus, &v->pci);
     return d;
 }

@@ -127,6 +127,30 @@ int hv_disk_writev(HvDisk *d, uint64_t off, const struct iovec *iov, int iovcnt,
 int hv_disk_zero(HvDisk *d, uint64_t off, uint64_t len) {
     static const uint8_t zeros[64 << 10];
     if (d->readonly || off > d->size || len > d->size - off) return -1;
+#ifdef F_PUNCHHOLE
+    if (len >= 4096) {
+        uint64_t file_off = d->offset + off;
+        uint64_t file_end = file_off + len;
+        uint64_t aligned_start = (file_off + 4095ull) & ~4095ull;
+        uint64_t aligned_end = file_end & ~4095ull;
+        if (aligned_end > aligned_start) {
+            int wfd = d->wfd >= 0 ? d->wfd : d->fd;
+            struct fpunchhole fp = {
+                .fp_flags = 0,
+                .reserved = 0,
+                .fp_offset = (off_t)aligned_start,
+                .fp_length = (off_t)(aligned_end - aligned_start),
+            };
+            if (fcntl(wfd, F_PUNCHHOLE, &fp) == 0) {
+                uint64_t head = aligned_start - file_off;
+                uint64_t tail = file_end - aligned_end;
+                if (head && hv_disk_write(d, off, zeros, head) != 0) return -1;
+                if (tail && hv_disk_write(d, off + (aligned_end - file_off), zeros, tail) != 0) return -1;
+                return 0;
+            }
+        }
+    }
+#endif
     while (len) {
         uint64_t n = len > sizeof zeros ? sizeof zeros : len;
         if (hv_disk_write(d, off, zeros, n) != 0) return -1;

@@ -4,6 +4,7 @@
 #include <TargetConditionals.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include <mach/mach_time.h>
 #include <os/lock.h>
 #include <stdatomic.h>
 #include <pthread.h>
@@ -411,9 +412,54 @@ void hv_vm_destroy(void) {
 
 static void *kicker_thread(void *unused) {
     (void)unused;
+    uint64_t last_dev_kick = mach_absolute_time();
     while (!atomic_load(&kicker_stopped)) {
-        usleep(1000);
-        hv_machine_kick_all(&m);
+        if (m.big_lock_on) {
+            usleep(1000);
+            hv_machine_kick_all(&m);
+            continue;
+        }
+        uint64_t now = mach_absolute_time();
+        uint64_t next_dev_kick = last_dev_kick + 8 * 24000ull; /* 8 ms at 24 MHz */
+        uint64_t earliest = next_dev_kick;
+        int n = m.ncpus;
+        for (int i = 0; i < n; i++) {
+            HvCpu *c = m.cpus[i];
+            if (!c || __atomic_load_n(&c->off, __ATOMIC_RELAXED) || !c->pc_state) continue;
+            if (!__atomic_load_n(&c->pc_state->active, __ATOMIC_RELAXED)) continue;
+            uint64_t due = __atomic_load_n(&c->timer_due, __ATOMIC_RELAXED);
+            if (due && due < earliest) earliest = due;
+        }
+        uint64_t cap = now + 8 * 24000ull;
+        uint64_t wake_at = earliest < cap ? earliest : cap;
+        uint32_t sleep_us = 250;
+        if (wake_at > now) {
+            uint64_t us = (wake_at - now) / 24;
+            if (us > 8000) us = 8000;
+            if (us > sleep_us) sleep_us = (uint32_t)us;
+        }
+        usleep(sleep_us);
+        if (atomic_load(&kicker_stopped)) break;
+        now = mach_absolute_time();
+        int kicked0 = 0;
+        for (int i = 0; i < n; i++) {
+            HvCpu *c = m.cpus[i];
+            if (!c || __atomic_load_n(&c->off, __ATOMIC_RELAXED) || !c->pc_state) continue;
+            if (!__atomic_load_n(&c->pc_state->active, __ATOMIC_RELAXED)) continue;
+            uint64_t due = __atomic_load_n(&c->timer_due, __ATOMIC_RELAXED);
+            if (due && now >= due) {
+                hv_cpu_kick(c);
+                if (i == 0) kicked0 = 1;
+            }
+        }
+        if (now >= next_dev_kick) {
+            HvCpu *c0 = n > 0 ? m.cpus[0] : NULL;
+            if (!kicked0 && c0 && !__atomic_load_n(&c0->off, __ATOMIC_RELAXED) && c0->pc_state &&
+                __atomic_load_n(&c0->pc_state->active, __ATOMIC_RELAXED)) {
+                hv_cpu_kick(c0);
+            }
+            last_dev_kick = now;
+        }
     }
     return NULL;
 }
