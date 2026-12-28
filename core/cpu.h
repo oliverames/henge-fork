@@ -17,17 +17,18 @@ typedef struct HvExitInfo {
     uint64_t target;
 } HvExitInfo;
 
-/* One software TLB entry. host = guest VA + addend. The exec tag is the guest
-   VA of the 16 KB page. The read and write tags are that minus HV_TLB_ADJ, so
-   translated code checks "same page, and the access ends in it" for any access
-   of up to 16 bytes with one subtract and shift: VA - tag = offset + 15 must
-   be below 16 KB. (An access in a page's last 15 bytes takes the slow path.)
-   An empty entry's tags are hv_tlb_none(its place): no address that looks in that slot is near them. */
+/* One software TLB entry (16 bytes). host = guest VA + addend.
+   Data tables (0 EL0, 1 EL1, 2 EL1+PAN) encode read/write permission in bit 0 of tag:
+   - RW: page_va - HV_TLB_ADJ (bit 0 == 1)
+   - RO or code-protected: page_va - (HV_TLB_ADJ + 1) (bit 0 == 0)
+   - Empty: hv_tlb_none(code) (bit 0 == 0; no address hashing to that slot is near it)
+   Translated loads check "same page, and the access ends in it" with one subtract and shift:
+   VA - tag must be below 16 KB (a load in the last 15/16 bytes takes the exact recheck).
+   Translated stores also test bit 0 (tbz tag, #0, slow) so RO/code-protected/empty entries miss.
+   Table 3 (dedicated iTLB) stores hv_exec_key(page_va | el, addend) in tag. */
 typedef struct HvTlbEntry {
-    uint64_t read_tag;
+    uint64_t tag;
     int64_t addend;
-    uint64_t write_tag;
-    uint64_t exec_tag;
 } HvTlbEntry;
 
 /* exec_tag is the page's VA and its addend in one word: a block chained across pages checks
@@ -41,17 +42,17 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
 #define HV_TLB_INVALID 0x8080808080808080ull /* what memset(0x80) leaves: the tags of an empty entry, but for four slots */
 /* The guest can form any 64-bit address, those just past an empty tag too. The ones past HV_TLB_INVALID look in slots
    0x201..0x203 (a group's check starts up to 4 KB lower), so there the empty tag is this one, whose addresses look in
-   slots 0x3f..0x41. Neither can be a real read or write tag: those end in 0x3ff1. */
+   slots 0x3f..0x41. Neither can be a real data tag: those end in 0x3ff0 or 0x3ff1. */
 #define HV_TLB_INVALID2 0x1010101010101010ull
 /* 16384 entries per EL: 256 MB of 16 KB pages (xnu's working set overflowed 64 MB). A build can pick another size
-   (-DHV_TLB_BITS=12) to weigh the table's cache footprint against more refills: each table is 32 << bits bytes. */
+   (-DHV_TLB_BITS=12) to weigh the table's cache footprint against more refills: each table is 16 << bits bytes. */
 #ifndef HV_TLB_BITS
 #define HV_TLB_BITS 14
 #endif
-_Static_assert(HV_TLB_BITS >= 7 && HV_TLB_BITS <= 14, "a table's offset is added as a multiple of 4 KB (put_tlb_slot), and the HvCpu has room for 14 bits");
+_Static_assert(HV_TLB_BITS >= 8 && HV_TLB_BITS <= 14, "a table's offset is added as a multiple of 4 KB (put_tlb_slot), and the HvCpu has room for 14 bits");
 #define HV_TLB_SIZE (1u << HV_TLB_BITS)
 #define HV_TLB_ENTRIES (HV_TLB_SIZE * 4u)
-#define HV_CPU_BASE (HV_TLB_ENTRIES * 32u) /* x28 = (uint8_t *)cpu + HV_CPU_BASE; TLB sits at small negative offsets */
+#define HV_CPU_BASE (HV_TLB_ENTRIES * 16u) /* x28 = (uint8_t *)cpu + HV_CPU_BASE; TLB sits at small negative offsets */
 #define HV_IJC_TABLES 16
 #ifndef HV_RET_BITS
 #define HV_RET_BITS 13 /* entries in a return table */
@@ -62,12 +63,12 @@ _Static_assert(HV_RET_BITS >= 8 && HV_RET_BITS <= 14, "return table size");
 
 /* Guest CPU state. While a translated block runs, host x28 points at &cpu->x[0]
    (offset HV_CPU_BASE inside HvCpu), so the software TLB sits at negative
-   offsets from x28 (reaching read_tag+addend or addend+write_tag in one LDP)
+   offsets from x28 (reaching tag+addend in one LDP)
    and the hot fields sit at small positive offsets. Guest x0..x17, x19..x27,
    x29 and x30 live in the same host registers; guest x18, x28 and SP stay here. */
 typedef struct HvCpu {
     /* Four TLB tables before x28: entry `code` lives at tlb[HV_TLB_ENTRIES - 1 - code],
-       byte address x28 - (code + 1) * 32. */
+       byte address x28 - (code + 1) * 16. */
     HvTlbEntry tlb[HV_TLB_ENTRIES] __attribute__((aligned(128)));
     /* Fixed layout: translated code and host/enter.S address below by offset from x28. */
     uint64_t x[31];          /* 0x000 */
@@ -283,7 +284,7 @@ typedef struct HvCpu {
 #endif
 #define HV_UCODE_BITS 18
 #define HV_IJC_TABLE_BYTES ((1u << HV_IJC_BITS) * 16)
-#define HV_CPU_TLB_EL      32 /* between a slot's tables */
+#define HV_CPU_TLB_EL      16 /* between a slot's tables */
 
 _Static_assert(offsetof(HvCpu, tlb) == 0, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, x) == HV_CPU_BASE, "HvCpu layout");
@@ -345,10 +346,9 @@ _Static_assert(offsetof(HvCpu, ijc_thunk) - HV_CPU_BASE == HV_CPU_IJC_THUNK, "Hv
 _Static_assert(offsetof(HvCpu, spsel) - HV_CPU_BASE == HV_CPU_SPSEL, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, sp_el1) - HV_CPU_BASE == HV_CPU_SP_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ijc_tab) - HV_CPU_BASE == HV_CPU_IJC_TAB, "HvCpu layout");
-_Static_assert(offsetof(HvTlbEntry, read_tag) == 0 && offsetof(HvTlbEntry, addend) == 8 &&
-               offsetof(HvTlbEntry, write_tag) == 16 && offsetof(HvTlbEntry, exec_tag) == 24, "HvTlbEntry layout");
+_Static_assert(offsetof(HvTlbEntry, tag) == 0 && offsetof(HvTlbEntry, addend) == 8, "HvTlbEntry layout");
 _Static_assert(HV_IJC_TABLES == 16, "ijc_tab has one pointer per table");
-_Static_assert(sizeof(HvTlbEntry) == 32, "TLB entries are indexed with lsl #5");
+_Static_assert(sizeof(HvTlbEntry) == 16, "TLB entries are indexed with lsl #4");
 
 /* Why the last block returned to the dispatcher. */
 enum {
@@ -387,6 +387,9 @@ extern int hv_tlb_tmajor;
 static inline uint32_t hv_tlb_code(uint32_t slot, int table) {
     return hv_tlb_tmajor ? (uint32_t)table << HV_TLB_BITS | slot : slot << 2 | (uint32_t)table;
 }
+static inline int hv_tlb_table_of(uint32_t code) {
+    return hv_tlb_tmajor ? (int)(code >> HV_TLB_BITS) : (int)(code & 3u);
+}
 static inline HvTlbEntry *hv_tlb_at(HvCpu *cpu, uint32_t code) {
     return &cpu->tlb[HV_TLB_ENTRIES - 1u - code];
 }
@@ -401,5 +404,11 @@ static inline uint64_t hv_tlb_none(uint32_t code) {
 }
 /* Is this the tag of an empty entry? */
 static inline int hv_tlb_is_none(uint64_t tag) { return tag == HV_TLB_INVALID || tag == HV_TLB_INVALID2; }
+/* Data-entry (tables 0..2) helpers: RW = page_va - 15 (bit 0 == 1), RO = page_va - 16 (bit 0 == 0). */
+static inline uint64_t hv_tlb_tag_va(uint64_t tag) {
+    return (tag + HV_TLB_ADJ + 1) & ~((1ull << HV_TLB_PAGE_BITS) - 1);
+}
+static inline int hv_tlb_is_r(uint64_t tag) { return !hv_tlb_is_none(tag); }
+static inline int hv_tlb_is_rw(uint64_t tag) { return !hv_tlb_is_none(tag) && (tag & 1); }
 
 #endif

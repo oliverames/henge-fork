@@ -395,10 +395,22 @@ retry_translate:
        invalidates what we make), and without the lock (it may scan every CPU's
        TLB; two CPUs doing it at once is harmless). */
     if (!__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) {
-        __atomic_store_n(&ram->code_pages[pg], 1, __ATOMIC_SEQ_CST); /* before the TLBs: see the end of tlb_fill */
+        __atomic_store_n(&ram->code_pages[pg], 1, __ATOMIC_SEQ_CST); /* before walk_seq check + TLB protect: see tlb_fill */
         m->stats.code_protects++;
-        for (int i = 0; i < m->ncpus; i++) /* in every CPU's TLB, or a write from another CPU goes unnoticed */
-            if (m->cpus[i]) hv_tlb_protect_code_page(m->cpus[i], ram, pg);
+        for (int i = 0; i < m->ncpus; i++) { /* in every CPU's TLB, or a write from another CPU goes unnoticed */
+            HvCpu *c = m->cpus[i];
+            if (!c) continue;
+            HvPerCpu *p = c->pc_state;
+            if (p && c != cpu) {
+                uint32_t s = __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST);
+                while (s & 1) {
+                    __asm__ volatile("yield" ::: "memory");
+                    uint32_t s2 = __atomic_load_n(&p->walk_seq, __ATOMIC_ACQUIRE);
+                    if (s2 != s) break;
+                }
+            }
+            hv_tlb_protect_code_page(c, ram, pg);
+        }
     }
     uint32_t wseq = __atomic_load_n(&ram->write_seq[pg], __ATOMIC_ACQUIRE);
     gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
@@ -514,7 +526,7 @@ static uint32_t wfe(HvCpu *cpu) {
     const HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), hv_tlb_table(cpu, cpu->el));
     uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
     if (spin || va == ~0ull || (size != 1 && size != 2 && size != 4 && size != 8) || (va & (size - 1)) ||
-        hv_tlb_is_none(e->read_tag) || e->read_tag + HV_TLB_ADJ != page) {
+        !hv_tlb_is_r(e->tag) || hv_tlb_tag_va(e->tag) != page) {
         __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_RELAXED); /* let another CPU run: the dispatcher's way */
         return 0;
     }

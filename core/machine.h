@@ -18,11 +18,6 @@ typedef struct HvRam {
     uint32_t *page_gen;  /* per page: bumped to invalidate the blocks translated from it */
     uint64_t *code_sub;  /* per 16 KB page: 64-bit bitmap of 256-byte chunks holding translated blocks */
     uint32_t *write_seq; /* per 16 KB page: bumped by writes to code pages to synchronize with code_sub */
-    /* Per page and CPU: up to three TLB entries (slot << 2 | table, plus 1;
-       16 bits each) that mapped the page writable, or HV_WHINT_MANY when there
-       were more. When the page becomes code only those are dropped, not a whole
-       TLB scanned. */
-    uint64_t *whint;     /* CPU-major: whint[cpu * npages + page], so CPUs filling the same pages write their own lines */
     /* Per page: the VA page (| 2) its blocks have been cached as branch targets under since its code last changed;
        0 none, ~0 more than one. So a code change drops just those cached targets (hv_invalidate_code). */
     uint64_t *ijc_va;
@@ -144,7 +139,8 @@ typedef struct HvStats {
 
 #define HV_MAX_CPUS 8
 _Static_assert(HV_MAX_CPUS <= UINT16_MAX, "HvBlock.maker width");
-#define HV_WHINT_MANY (1ull << 63) /* whint: more than three; else up to three TLB codes + 1, 16 bits each */
+#define HV_WRITE_BLOOM_BITS 32768u /* 4 KB per-CPU L1d-hot bloom filter of RAM pages mapped writable */
+#define HV_WRITE_BLOOM_WORDS (HV_WRITE_BLOOM_BITS / 64u)
 
 /* What each CPU has to itself and keeps across hv_cpu_reset (tests copy HvCpu
    structs around, so it lives here, by CPU index): its indirect-branch cache and
@@ -240,6 +236,7 @@ typedef struct HvPerCpu {
     uint32_t wc_gen, wc_seen_gen;
     uint64_t seen_pub_seq;   /* last m->jit_pub_seq this CPU synchronized with ISB */
     uint64_t seg_hits[HV_JIT_MAX_SEGS]; /* per-CPU block resolution hits per JIT segment (no cross-CPU atomic ping-pong) */
+    uint64_t write_bloom[HV_WRITE_BLOOM_WORDS]; /* RAM pages mapped writable since last full TLB flush */
 } HvPerCpu;
 
 enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };

@@ -39,7 +39,7 @@
 #ifndef HV_TLB_BITS
 #define HV_TLB_BITS 14
 #endif
-#define CPU_BASE_PAGES ((1 << HV_TLB_BITS) * 4 * 32 / 4096)
+#define CPU_BASE_PAGES ((1 << HV_TLB_BITS) * 4 * 16 / 4096)
 #define CPU_INFO 0x5a8
 #define CPU_JOIN 0x5b8
 #define CPU_SLOT_INFO 0x5c0
@@ -478,21 +478,22 @@ _hv_slow_thunk:
     ldr w7, [x15, #4]
     stp x0, x1, [x28]
     tbz w7, #19, 3f
-    // The fast check refuses a page's last 15 bytes. Exactly: is the last byte in the page too?
+    // The fast check refuses a page's last 15/16 bytes. Exactly: is the last byte in the page too?
     ubfx x0, x6, #14, #HV_TLB_BITS
-    sub x0, x28, x0, lsl #5
+    sub x0, x28, x0, lsl #4
     ubfx w1, w7, #9, #2
-    sub x0, x0, x1, lsl #(HV_TLB_BITS + 5)
-    ldur x1, [x0, #-32]
+    sub x0, x0, x1, lsl #(HV_TLB_BITS + 4)
+    ldur x1, [x0, #-16]           // tag
     tbz w7, #8, 1f
-    ldur x1, [x0, #-16]
-1:  sub x1, x6, x1
+    tbz x1, #0, 2f                // write: RO / code-protected / empty fails recheck
+1:  orr x1, x1, #1                // normalize RO tag (page_va - 16) -> page_va - 15 (no-op for RW)
+    sub x1, x6, x1
     ubfx x7, x7, #11, #6
     add x1, x1, x7
     sub x1, x1, #15
     lsr x1, x1, #14
     cbnz x1, 2f
-    ldur x7, [x0, #-24]           // it is: put addend in x7 and go on after the check
+    ldur x7, [x0, #-8]            // it is: put addend in x7 and go on after the check
     ldr w0, [x15, #12]
     lsr w0, w0, #14
     sub x0, x15, x0, lsl #2

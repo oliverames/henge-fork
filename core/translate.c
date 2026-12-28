@@ -47,10 +47,12 @@ enum { OOL_EXIT, OOL_SLOW, OOL_SYS, OOL_MRS, OOL_MSR, OOL_EXC, OOL_GROUP };
 
 typedef struct {
     uint32_t at;        /* the branch that jumps here */
+    uint32_t at2;       /* optional second branch jumping to the same stub (e.g. store TBZ bit 0) */
     uint32_t join;      /* slow paths come back here */
     uint64_t pc;        /* exit target, or the guest PC of the slow-path instruction */
     uint32_t insn;
     uint8_t kind;
+    uint8_t has_at2;
     uint8_t nrestore;
     uint8_t restore[4]; /* scratch registers to reload from cpu->spill first */
     /* Loads and stores: redo the TLB check exactly (the fast one rejects an
@@ -163,20 +165,22 @@ static __thread Emit E; /* each CPU translates on its own thread, outside the tr
 static void put(Emit *e, uint32_t w);
 
 /* T = pointer just past the TLB entry for the page of the address in register va, for table `table`
-   (0 EL0, 1 EL1, 2 EL1 with PAN). Returns the small negative offset (-32..-96) from T to the entry's
-   first field (read_tag), so LDP loads (read_tag, addend) at +0 or (addend, write_tag) at +8 in one op. */
+   (0 EL0, 1 EL1, 2 EL1 with PAN). Returns the small negative offset (-16..-64) from T to the entry's
+   first field (tag), so LDP loads (tag, addend) at +0 in one op. */
 static int32_t put_tlb_slot(Emit *e, int T, int va, int table) {
     put(e, UBFM_X(T, va, HV_TLB_PAGE_BITS, HV_TLB_PAGE_BITS + HV_TLB_BITS - 1));
     if (hv_tlb_tmajor) {
-        put(e, SUB_LSL(T, 28, T, 5));
-        if (table) put(e, 0xd1400000u | (uint32_t)table * (HV_TLB_SIZE * 32 / 4096) << 10 | (uint32_t)T << 5 | (uint32_t)T); /* sub T, T, #table's offset */
-        return -32;
+        put(e, SUB_LSL(T, 28, T, 4));
+        if (table) put(e, 0xd1400000u | (uint32_t)table * (HV_TLB_SIZE * 16 / 4096) << 10 | (uint32_t)T << 5 | (uint32_t)T); /* sub T, T, #table's offset */
+        return -16;
     }
-    put(e, SUB_LSL(T, 28, T, 7));
-    return -32 - table * HV_CPU_TLB_EL;
+    put(e, SUB_LSL(T, 28, T, 6));
+    return -16 - table * HV_CPU_TLB_EL;
 }
 #define CBNZ_X(t) (0xb5000000u | (t))
 #define CBZ_X(t) (0xb4000000u | (t))
+#define TBZ_X(t, b) (0x36000000u | ((uint32_t)(b) >> 5) << 31 | ((uint32_t)(b) & 31u) << 19 | (uint32_t)(t))
+#define ORR_X_IMM1(d, n) (0xb2400000u | (uint32_t)(n) << 5 | (uint32_t)(d))
 
 static void patch_branch(uint32_t *w, int64_t off);
 
@@ -483,7 +487,7 @@ static uint64_t cross_addend(Emit *e, uint64_t target) {
     uint64_t el = (e->flags & HV_BLOCK_EL1) ? 1ull : 0ull;
     const HvTlbEntry *te = hv_tlb_ent(cpu, (target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 3);
     uint64_t tpage = target & ~((1ull << HV_TLB_PAGE_BITS) - 1);
-    if (te->exec_tag == hv_exec_key(tpage | el, te->addend)) return (uint64_t)te->addend;
+    if (te->tag == hv_exec_key(tpage | el, te->addend)) return (uint64_t)te->addend;
     HvWalk w;
     hv_mmu_walk(cpu, target, HV_ACC_EXEC, (e->flags & HV_BLOCK_EL1) ? 1 : 0, &w);
     if (w.fsc || w.block_size < (1ull << HV_TLB_PAGE_BITS)) return 0;
@@ -550,11 +554,11 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     uint32_t to_miss = ~0u;
     if (xa) {
         /* The target page's fetch tag in the dedicated iTLB (table 3): its VA|el and addend,
-           against what they were. Entry `code` sits at x28 - (code + 1) * 32, exec_tag at +24. */
+           against what they were. Entry `code` sits at x28 - (code + 1) * 16, tag at +0. */
         uint64_t el = (e->flags & HV_BLOCK_EL1) ? 1ull : 0ull;
         uint32_t code = hv_tlb_code((uint32_t)(target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 3);
-        uint32_t down = (((code + 1u) * 32u) + 4095u) & ~4095u;
-        uint32_t pos = down - (code + 1u) * 32u + 24u;
+        uint32_t down = (((code + 1u) * 16u) + 4095u) & ~4095u;
+        uint32_t pos = down - (code + 1u) * 16u;
         put(e, 0xd1400000u | (down >> 12) << 10 | 28 << 5 | 7);  /* sub x7, x28, #down */
         put(e, LDR_X(7, 7, pos));
         put_lit(e, 15, hv_exec_key((target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | el, (int64_t)xa));
@@ -1473,13 +1477,18 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 e->pin_win = 1;
             } else {
                 int32_t gtlb = put_tlb_slot(e, 7, ch, g_el);
-                if (grp->store) put(e, LDP_X_S(7, 15, 7, gtlb + 8)); /* x7 = addend, x15 = write_tag */
-                else put(e, LDP_X_S(15, 7, 7, gtlb));                /* x15 = read_tag, x7 = addend */
+                put(e, LDP_X_S(15, 7, 7, gtlb)); /* x15 = tag, x7 = addend */
+                uint32_t tbz_at = 0;
+                if (grp->store) {
+                    tbz_at = e->n;
+                    put(e, TBZ_X(15, 0));
+                }
                 put(e, SUB_X(15, ch, 15));
                 if (len > HV_TLB_ADJ + 1) put_add_imm(e, 15, 15, len - 1 - HV_TLB_ADJ);
                 put(e, UBFM_X(15, 15, HV_TLB_PAGE_BITS, 63));
                 put(e, CBNZ_X(15));
                 put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)gid, .nrestore = 3, .restore = {6, 7, 15},
+                                 .at2 = tbz_at, .has_at2 = (uint8_t)(grp->store != 0),
                                  .addr = (uint8_t)ch, .retry = grp_retry,
                                  .flags = (uint32_t)(grp->store ? 1 : 0) | (uint32_t)g_el << 1});
                 if (grp->need_slot) put(e, STR_X(7, 28, HV_CPU_GADDEND + 8 * grp->slot));
@@ -1661,13 +1670,18 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             ch = op.rn;
         }
         int32_t gtlb = put_tlb_slot(e, T, ch, g_el);
-        if (grp->store) put(e, LDP_X_S(T, U, T, gtlb + 8)); /* T = addend, U = write_tag */
-        else put(e, LDP_X_S(U, T, T, gtlb));                /* U = read_tag, T = addend */
+        put(e, LDP_X_S(U, T, T, gtlb)); /* U = tag, T = addend */
+        uint32_t tbz_at = 0;
+        if (grp->store) {
+            tbz_at = e->n;
+            put(e, TBZ_X(U, 0));
+        }
         put(e, SUB_X(U, ch, U));
         if (len > HV_TLB_ADJ + 1) put_add_imm(e, U, U, len - 1 - HV_TLB_ADJ);
         put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
         put(e, CBNZ_X(U));
-        put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .nrestore = 3, .restore = {A, T, U}});
+        put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .nrestore = 3, .restore = {A, T, U},
+                         .at2 = tbz_at, .has_at2 = (uint8_t)(grp->store != 0)});
         put(e, STR_X(T, 28, HV_CPU_GADDEND + 8 * grp->slot));
         put(e, ADD_LSL(A, ch, T, 0)); /* host address of base + lo */
     } else if (role == 2) {
@@ -1751,8 +1765,14 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         win_access = e->n;
     } else if (!role) {
     int32_t tlb = put_tlb_slot(e, T, addr, el_idx);
-    if (op.store) put(e, LDP_X_S(T, U, T, tlb + 8)); /* T = addend (+8), U = write_tag (+16) */
-    else put(e, LDP_X_S(U, T, T, tlb));              /* U = read_tag (+0), T = addend (+8) */
+    put(e, LDP_X_S(U, T, T, tlb)); /* U = tag (+0), T = addend (+8) */
+    uint32_t tbz_at = 0;
+    if (op.store) {
+        tbz_at = e->n;
+        put(e, TBZ_X(U, 0)); /* bit 0 == 0 (RO, code-protected, or empty) -> slow */
+    } else if (op.align && op.bytes > 1) {
+        put(e, ORR_X_IMM1(U, U)); /* normalize RO tag (page_va - 16) to page_va - 15 before alignment subtract */
+    }
     put(e, SUB_X(U, addr, U));
     if (op.align && op.bytes > 1) {
         /* and U, U, #~(0x3fff & ~(bytes-1)) after taking the adjustment back off:
@@ -1771,9 +1791,11 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     uint32_t align_bit = (op.align && op.bytes > 1) ? (1u << 10) : 0;
     /* hv_tlb_refill's flags: bit 10 align, bit 9 set (refill enabled), bit 0 write, bits 2..1 table, 8..3 bytes - 1 */
     uint32_t rflags = can_refill ? (1u << 9) | align_bit | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
+    uint32_t recheck_max = op.store ? HV_TLB_ADJ : HV_TLB_ADJ + 1;
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
-                     /* Only narrower accesses need an exact recheck: the fast tag already checks all 16 bytes. */
-                     .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= HV_TLB_ADJ, .addr = (uint8_t)addr,
+                     .at2 = tbz_at, .has_at2 = (uint8_t)(op.store != 0),
+                     /* Loads up to 16 bytes need exact recheck for RO pages (tag = page_va - 16 misses off = 0x3ff0); stores up to 15 bytes. */
+                     .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= recheck_max, .addr = (uint8_t)addr,
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
                      .retry = retry, .rflags = rflags,
                      .flags = (can_refill ? (1u << 9) | align_bit : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3});
@@ -1891,16 +1913,22 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         plink(e, win_cbnz, 0, cold_full, 1);
         plink(e, win_adr, 0, cold_full, 1);
         int32_t tlb = put_tlb_slot(e, T, addr, el_idx);
-        if (op.store) put(e, LDP_X_S(T, U, T, tlb + 8));
-        else put(e, LDP_X_S(U, T, T, tlb));
+        put(e, LDP_X_S(U, T, T, tlb)); /* U = tag, T = addend */
+        uint32_t tbz_at = 0;
+        if (op.store) {
+            tbz_at = e->n;
+            put(e, TBZ_X(U, 0));
+        }
         put(e, SUB_X(U, addr, U));
         if (op.bytes > HV_TLB_ADJ + 1) put_add_imm(e, U, U, op.bytes - 1 - HV_TLB_ADJ);
         put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
         put(e, CBNZ_X(U));
         int can_refill = op.bytes <= 64;
         uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
+        uint32_t recheck_max = op.store ? HV_TLB_ADJ : HV_TLB_ADJ + 1;
         put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
-                         .recheck = hv_knob[HV_K_RECHECK] && op.bytes <= HV_TLB_ADJ, .addr = (uint8_t)addr,
+                         .at2 = tbz_at, .has_at2 = (uint8_t)(op.store != 0),
+                         .recheck = hv_knob[HV_K_RECHECK] && op.bytes <= recheck_max, .addr = (uint8_t)addr,
                          .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
                          .retry = retry, .retry_hot = 1, .reload_win = (uint8_t)win_reused, .rflags = rflags,
                          .flags = (can_refill ? 1u << 9 : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3});
@@ -1967,7 +1995,7 @@ static void translate_ic_ivau(Emit *e, uint32_t insn, uint64_t pc) {
     else put(e, MOV_X(A, rt)); /* rt 31 is XZR here */
     int el_idx = (e->flags & HV_BLOCK_PAN) ? 2 : 1;
     int32_t tlb = put_tlb_slot(e, T, A, el_idx);
-    put(e, LDP_X_S(U, T, T, tlb)); /* U = read_tag, T = addend */
+    put(e, LDP_X_S(U, T, T, tlb)); /* U = tag, T = addend */
     put(e, SUB_X(U, A, U));
     put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
     put(e, CBNZ_X(U));
@@ -2002,11 +2030,14 @@ static void translate_dc_zva(Emit *e, uint32_t insn, uint64_t pc) {
     put(e, 0x92400000u | 58u << 16 | 57u << 10 | A << 5 | A); /* and A, A, #~63 */
     int el_idx = !(e->flags & HV_BLOCK_EL1) ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1;
     int32_t tlb = put_tlb_slot(e, T, A, el_idx);
-    put(e, LDP_X_S(T, U, T, tlb + 8)); /* T = addend, U = write_tag */
+    put(e, LDP_X_S(U, T, T, tlb)); /* U = tag, T = addend */
+    uint32_t tbz_at = e->n;
+    put(e, TBZ_X(U, 0));
     put(e, SUB_X(U, A, U));
     put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
     put(e, CBNZ_X(U));
-    put_ool(e, (Ool){.kind = OOL_SYS, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U}});
+    put_ool(e, (Ool){.kind = OOL_SYS, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
+                     .at2 = tbz_at, .has_at2 = 1});
     uint32_t slow = e->nool - 1;
     put(e, ADD_LSL(A, A, T, 0));
     put(e, 0xd50b7420u | A); /* dc zva, A */
@@ -2795,9 +2826,12 @@ static void patch_branch(uint32_t *w, int64_t off) {
 static uint32_t link_site(Emit *e, uint32_t at, int from_cold) {
     if (!from_cold && !e->flat && (e->hot[at] & 0x7e000000) == 0x36000000) {
         uint32_t v = e->other_n++;
-        if (v < MAX_WORDS) e->hot[v] = B_OP;
+        if (v >= MAX_WORDS || (int64_t)v - at >= 8192) e->overflow = 1;
+        else e->hot[v] = B_OP;
         patch_branch(&e->hot[at], (int64_t)v - at);
         at = v;
+    } else if ((from_cold || e->flat) && ((e->flat ? e->hot[at] : e->cold[at]) & 0x7e000000) == 0x36000000) {
+        if ((int64_t)e->n - at >= 8192 || (int64_t)e->n - at < -8192) e->overflow = 1;
     }
     link_here(e, at, from_cold);
     return at;
@@ -2814,6 +2848,7 @@ static int slow_stub(Emit *e, const Ool *o) {
     uint32_t after = o->join - (o->at + 1), retry = o->join - o->retry;
     if (after >= 32 || retry >= 128) return 0;
     link_site(e, o->at, o->cold);
+    if (o->has_at2) link_site(e, o->at2, o->cold);
     if (o->addr != 6) put(e, MOV_X(6, o->addr));
     put(e, 0x10000000u | 2u << 5 | 15); /* adr x15, .+8 */
     put_island(e, ISLAND_SLOW);
@@ -2839,22 +2874,32 @@ static void emit_ool(Emit *e) {
             plink(e, e->n - 1, 1, o->retry, 0);
         }
         uint32_t site_at = link_site(e, o->at, o->cold);
-        if (o->recheck) { /* the fast check refuses a page's last 15 bytes: check exactly, and go back if it fits */
+        if (o->has_at2) link_site(e, o->at2, o->cold);
+        if (o->recheck) { /* the fast check refuses a page's last 15/16 bytes: check exactly, and go back if it fits */
             int store = o->flags & 1, el_idx = (o->flags >> 1) & 3;
             int32_t tlb = put_tlb_slot(e, o->t, o->addr, el_idx);
-            if (store) put(e, LDP_X_S(o->t, o->u, o->t, tlb + 8)); /* t = addend, u = write_tag */
-            else put(e, LDP_X_S(o->u, o->t, o->t, tlb));           /* u = read_tag, t = addend */
+            put(e, LDP_X_S(o->u, o->t, o->t, tlb)); /* u = tag, t = addend */
+            uint32_t skip_recheck = 0;
+            if (store) {
+                skip_recheck = e->n;
+                put(e, TBZ_X(o->u, 0)); /* RO / code-protected / empty cannot pass store recheck */
+            } else {
+                put(e, ORR_X_IMM1(o->u, o->u)); /* normalize RO tag (page_va - 16) -> page_va - 15 */
+            }
             put(e, SUB_X(o->u, o->addr, o->u));
-            put_add_imm(e, o->u, o->u, (int64_t)o->bytes - 1 - HV_TLB_ADJ);
+            if ((int64_t)o->bytes - 1 - HV_TLB_ADJ != 0)
+                put_add_imm(e, o->u, o->u, (int64_t)o->bytes - 1 - HV_TLB_ADJ);
             put(e, UBFM_X(o->u, o->u, HV_TLB_PAGE_BITS, 63));
             put(e, CBZ_X(o->u));
             plink(e, e->n - 1, 1, o->at + 1, o->cold);
+            if (store) patch_branch(&e->w[skip_recheck], (int64_t)e->n - skip_recheck);
         }
         if (o->kind == OOL_GROUP) {
             Group *g = &e->grp[o->pc];
             if (!g->win && compact(e) && !e->flat && !hv_knob[HV_K_TEST3] && !o->cold) {
                 int64_t len = g->hi - g->lo;
-                int64_t check_len = len > HV_TLB_ADJ + 1 ? len : HV_TLB_ADJ + 1;
+                /* RO read groups add +16 instead of +15, so guard against retrying when off + check_len == 16 KB. */
+                int64_t check_len = (len > HV_TLB_ADJ + 1 ? len : HV_TLB_ADJ + 1) + (!g->store ? 1 : 0);
                 put(e, UBFM_X(7, o->addr, 0, HV_TLB_PAGE_BITS - 1));
                 put_add_imm(e, 7, 7, check_len - 1);
                 put(e, 0x36000000u | (HV_TLB_PAGE_BITS << 19) | (2u << 5) | 7); /* tbz x7, #14, .+8 */

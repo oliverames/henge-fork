@@ -141,7 +141,7 @@ int main(void) {
     hv_mmu_access(&cpu, 0x100004000, HV_ACC_READ, 1, &pa);
     checks++;
     /* 0x40008000 is not RAM here, so nothing may be filled */
-    if ((*hv_tlb_ent(&cpu, (0x100004000 >> 14) & (HV_TLB_SIZE - 1), 1)).read_tag != HV_TLB_INVALID) {
+    if ((*hv_tlb_ent(&cpu, (0x100004000 >> 14) & (HV_TLB_SIZE - 1), 1)).tag != HV_TLB_INVALID) {
         printf("  FAIL TLB filled for non-RAM\n");
         failures++;
     }
@@ -160,7 +160,7 @@ int main(void) {
     hv_tlb_flush(&cpu);
     hv_mmu_access(&cpu, 0x12345678, HV_ACC_READ, 1, &pa);
     checks++;
-    if ((*hv_tlb_ent(&cpu, (0x12345678 >> 14) & (HV_TLB_SIZE - 1), 1)).read_tag != HV_TLB_INVALID) {
+    if ((*hv_tlb_ent(&cpu, (0x12345678 >> 14) & (HV_TLB_SIZE - 1), 1)).tag != HV_TLB_INVALID) {
         printf("  FAIL a 4K mapping went into the 16K TLB\n");
         failures++;
     }
@@ -185,7 +185,7 @@ int main(void) {
             for (int k = 0; k < 8; k++) {
                 uint64_t va = bases[b] + ((uint64_t)k << 14);
                 HvTlbEntry *t = &(*hv_tlb_ent(&cpu, (va >> 14) & (HV_TLB_SIZE - 1), table));
-                t->read_tag = va - HV_TLB_ADJ;
+                t->tag = va - HV_TLB_ADJ;
                 t->addend = 0;
             }
             cpu.el = 1;
@@ -193,7 +193,7 @@ int main(void) {
             hv_sysreg_sys(&cpu, 0xd5088221u, 0); /* tlbi rvae1is, x1 */
             for (int k = 0; k < 8; k++) {
                 uint64_t va = bases[b] + ((uint64_t)k << 14);
-                int dropped = (*hv_tlb_ent(&cpu, (va >> 14) & (HV_TLB_SIZE - 1), table)).read_tag == HV_TLB_INVALID;
+                int dropped = (*hv_tlb_ent(&cpu, (va >> 14) & (HV_TLB_SIZE - 1), table)).tag == HV_TLB_INVALID;
                 checks++;
                 if (dropped != (k < 6)) {
                     printf("  FAIL range TLBI, base %llx page %d: %s\n", (unsigned long long)bases[b], k,
@@ -219,12 +219,12 @@ int main(void) {
                 if ((ks[k] < (int32_t)ranges[r].pages) != inside) continue;
                 uint64_t va = base + ((uint64_t)ks[k] << 14);
                 HvTlbEntry *t = hv_tlb_ent(&cpu, (va >> 14) & (HV_TLB_SIZE - 1), 1);
-                t->read_tag = va - HV_TLB_ADJ;
+                t->tag = va - HV_TLB_ADJ;
                 t->addend = 0;
             }
             uint64_t uva = 0x100000000ull + ((uint64_t)7000 << 14); /* a process's page, in a slot outside the range's */
             HvTlbEntry *u = hv_tlb_ent(&cpu, (uva >> 14) & (HV_TLB_SIZE - 1), 0);
-            u->read_tag = uva - HV_TLB_ADJ;
+            u->tag = uva - HV_TLB_ADJ;
             u->addend = 0;
             cpu.el = 1;
             cpu.x[1] = 0ull << 48 | 2ull << 46 | (uint64_t)ranges[r].scale << 44 | (uint64_t)ranges[r].num << 39 | ((base >> 14) & 0x1fffffffffull);
@@ -232,7 +232,7 @@ int main(void) {
             for (int k = 0; k < 6; k++) {
                 if ((ks[k] < (int32_t)ranges[r].pages) != inside) continue;
                 uint64_t va = base + ((uint64_t)ks[k] << 14);
-                int dropped = hv_tlb_ent(&cpu, (va >> 14) & (HV_TLB_SIZE - 1), 1)->read_tag == HV_TLB_INVALID;
+                int dropped = hv_tlb_ent(&cpu, (va >> 14) & (HV_TLB_SIZE - 1), 1)->tag == HV_TLB_INVALID;
                 checks++;
                 if (dropped != inside) {
                     printf("  FAIL big kernel range %u pages, page %d: %s\n", ranges[r].pages, ks[k], dropped ? "dropped" : "kept");
@@ -240,7 +240,7 @@ int main(void) {
                 }
             }
             checks++;
-            if (hv_tlb_ent(&cpu, (uva >> 14) & (HV_TLB_SIZE - 1), 0)->read_tag == HV_TLB_INVALID) {
+            if (hv_tlb_ent(&cpu, (uva >> 14) & (HV_TLB_SIZE - 1), 0)->tag == HV_TLB_INVALID) {
                 printf("  FAIL big kernel range %u pages dropped a process's entry\n", ranges[r].pages);
                 failures++;
             }
@@ -402,15 +402,15 @@ int main(void) {
             for (int k = 0; k < 6; k++) {
                 uint64_t va = base + ((uint64_t)ks[k] << 14);
                 HvTlbEntry *t = hv_tlb_ent(&cpu2, (va >> 14) & (HV_TLB_SIZE - 1), 0);
-                t->read_tag = va - HV_TLB_ADJ;
+                t->tag = va - HV_TLB_ADJ;
                 t->addend = 0;
             }
             /* a stashed (switched-out) address space of ASID 5: one page inside the range, one past it */
             HvTlbStash *st = &p2->stash[0];
             st->ttbr0 = 5ull << 48 | 0x4000;
             st->n = 2;
-            st->ent[0] = (HvTlbEntry){.read_tag = base + (40ull << 14) - HV_TLB_ADJ, .write_tag = HV_TLB_INVALID, .exec_tag = HV_TLB_INVALID};
-            st->ent[1] = (HvTlbEntry){.read_tag = base + (200ull << 14) - HV_TLB_ADJ, .write_tag = HV_TLB_INVALID, .exec_tag = HV_TLB_INVALID};
+            st->ent[0] = (HvTlbEntry){.tag = base + (40ull << 14) - HV_TLB_ADJ, .addend = 0};
+            st->ent[1] = (HvTlbEntry){.tag = base + (200ull << 14) - HV_TLB_ADJ, .addend = 0};
             p2->nreq = 0, p2->req_flags = 0;
             cpu.el = 1;
             cpu.x[1] = 5ull << 48 | 2ull << 46 | 0ull << 44 | 31ull << 39 | ((base >> 14) & 0x1fffffffffull); /* (31+1) << 1 = 64 pages */
@@ -424,7 +424,7 @@ int main(void) {
             if (!knob) hv_cpu_process_requests(&cpu2); /* what it does when it next runs */
             for (int k = 0; k < 6; k++) {
                 uint64_t va = base + ((uint64_t)ks[k] << 14);
-                int dropped = hv_tlb_ent(&cpu2, (va >> 14) & (HV_TLB_SIZE - 1), 0)->read_tag == HV_TLB_INVALID;
+                int dropped = hv_tlb_ent(&cpu2, (va >> 14) & (HV_TLB_SIZE - 1), 0)->tag == HV_TLB_INVALID;
                 checks++;
                 if (dropped != (ks[k] < 64)) {
                     printf("  FAIL remote range (knob %d), page %d: %s\n", knob, ks[k], dropped ? "dropped" : "kept");
@@ -433,8 +433,8 @@ int main(void) {
             }
             if (knob) { /* the stash is the dropping CPU's job only on this path; the target's own TLBI handles it otherwise */
                 checks += 2;
-                if (st->ent[0].read_tag != HV_TLB_INVALID) printf("  FAIL remote range kept a stashed page in the range\n"), failures++;
-                if (st->ent[1].read_tag == HV_TLB_INVALID) printf("  FAIL remote range dropped a stashed page past the range\n"), failures++;
+                if (st->ent[0].tag != HV_TLB_INVALID) printf("  FAIL remote range kept a stashed page in the range\n"), failures++;
+                if (st->ent[1].tag == HV_TLB_INVALID) printf("  FAIL remote range dropped a stashed page past the range\n"), failures++;
             }
             st->ttbr0 = 0, st->n = 0;
         }
@@ -507,14 +507,15 @@ int main(void) {
             c4.ttbr0_el1 = B;
             hv_tlb_switch_user(&c4, A, B);
             for (int k = 0; k < 3; k++) {
-                int live = hv_tlb_ent(&c4, (vas[k] >> 14) & (HV_TLB_SIZE - 1), 0)->read_tag == vas[k] - HV_TLB_ADJ;
+                uint64_t tag = hv_tlb_ent(&c4, (vas[k] >> 14) & (HV_TLB_SIZE - 1), 0)->tag;
+                int live = hv_tlb_is_r(tag) && hv_tlb_tag_va(tag) == vas[k];
                 checks++;
                 if (live != (knob && k == 0)) printf("  FAIL shared keep %d, va %llx: %s\n", knob, (unsigned long long)vas[k], live ? "live" : "dropped"), failures++;
             }
             /* a kept entry is still on the list a later flush goes by */
             hv_tlb_flush_user(&c4);
             checks++;
-            if (hv_tlb_ent(&c4, (shared >> 14) & (HV_TLB_SIZE - 1), 0)->read_tag != HV_TLB_INVALID) printf("  FAIL shared keep %d: a flush left the kept entry\n", knob), failures++;
+            if (hv_tlb_ent(&c4, (shared >> 14) & (HV_TLB_SIZE - 1), 0)->tag != HV_TLB_INVALID) printf("  FAIL shared keep %d: a flush left the kept entry\n", knob), failures++;
             for (int i = 0; i < HV_STASHES; i++) c4.pc_state->stash[i].ttbr0 = 0;
         }
         hv_knob[HV_K_SHAREDKEEP] = 0;
@@ -670,6 +671,72 @@ int main(void) {
             printf("  FAIL hv_tlb_check_kernel missed stale kernel mapping\n");
             failures++;
         }
+
+        /* 16-byte bit-0 permission encoding: RO tags clear bit 0 (page_va - 16), RW tags set bit 0 (page_va - 15),
+           code-page protection strips bit 0 while keeping reads valid, and RO page-end refill matches the fast check. */
+        uint64_t ro_va = 0xffffffc01234c000ull;
+        map(r1a, 14, 39, ro_va, 3, (PT_PA + 0xc000) | PAGE | AF | AP(2), 0); /* EL1 RO */
+        hv_tlb_flush(&cpu);
+        checks++;
+        if (hv_tlb_refill(&cpu, ro_va + 0x3fef, (1u << 9) | (1u << 1) | (15u << 3)) != 0) {
+            printf("  FAIL RO refill rejected 16-byte load at off 0x3fef\n");
+            failures++;
+        }
+        uint64_t ro_tag = hv_tlb_ent(&cpu, (ro_va >> 14) & (HV_TLB_SIZE - 1), 1)->tag;
+        checks++;
+        if (!hv_tlb_is_r(ro_tag) || hv_tlb_is_rw(ro_tag) || hv_tlb_tag_va(ro_tag) != ro_va) {
+            printf("  FAIL RO TLB tag encoding mismatch: %llx\n", (unsigned long long)ro_tag);
+            failures++;
+        }
+        checks++;
+        if (hv_tlb_refill(&cpu, ro_va + 0x3ff0, (1u << 9) | (1u << 1) | (15u << 3)) == 0) {
+            printf("  FAIL RO refill accepted 16-byte unaligned load at off 0x3ff0 (would livelock fast check)\n");
+            failures++;
+        }
+        checks++;
+        if (hv_tlb_refill(&cpu, ro_va + 0x3ff8, (1u << 10) | (1u << 9) | (1u << 1) | (7u << 3)) != 0) {
+            printf("  FAIL aligned RO refill rejected aligned load at off 0x3ff8\n");
+            failures++;
+        }
+        /* RW entry protected when its page becomes code: loses bit 0 (writable) while keeping read hit. */
+        hv_tlb_refill(&cpu, kva, (1u << 9) | (1u << 1) | (7u << 3) | 1u);
+        uint64_t rw_tag = hv_tlb_ent(&cpu, (kva >> 14) & (HV_TLB_SIZE - 1), 1)->tag;
+        checks++;
+        if (!hv_tlb_is_rw(rw_tag) || hv_tlb_tag_va(rw_tag) != kva) {
+            printf("  FAIL RW TLB tag encoding mismatch: %llx\n", (unsigned long long)rw_tag);
+            failures++;
+        }
+        HvRam *pt_ram = hv_ram_lookup(&m, PT_PA + 0x8000);
+        uint64_t pt_pg = ((PT_PA + 0x8000) - pt_ram->pa) >> HV_TLB_PAGE_BITS;
+        pt_ram->code_pages[pt_pg] = 1;
+        hv_tlb_protect_code_page(&cpu, pt_ram, pt_pg);
+        uint64_t prot_tag = hv_tlb_ent(&cpu, (kva >> 14) & (HV_TLB_SIZE - 1), 1)->tag;
+        checks++;
+        if (!hv_tlb_is_r(prot_tag) || hv_tlb_is_rw(prot_tag) || hv_tlb_tag_va(prot_tag) != kva) {
+            printf("  FAIL code-protected TLB tag should stay readable but not writable: %llx\n", (unsigned long long)prot_tag);
+            failures++;
+        }
+        /* Stash restore must strip bit 0 when a stashed writable page became a code page while stashed. */
+        uint64_t st_va = 0x100010000ull;
+        map(r0b, 14, 48, st_va, 3, (PT_PA + 0x10000) | PAGE | AF | AP(1), 0);
+        cpu.ttbr0_el1 = (1ull << 48) | r0b;
+        hv_tlb_flush(&cpu);
+        hv_tlb_refill(&cpu, st_va, (1u << 9) | (0u << 1) | (7u << 3) | 1u);
+        uint64_t r0c = (2ull << 48) | r0a;
+        cpu.ttbr0_el1 = r0c;
+        hv_tlb_switch_user(&cpu, (1ull << 48) | r0b, r0c);
+        uint64_t st_pg = ((PT_PA + 0x10000) - pt_ram->pa) >> HV_TLB_PAGE_BITS;
+        pt_ram->code_pages[st_pg] = 1;
+        cpu.ttbr0_el1 = (1ull << 48) | r0b;
+        hv_tlb_switch_user(&cpu, r0c, (1ull << 48) | r0b);
+        uint64_t rest_tag = hv_tlb_ent(&cpu, (st_va >> 14) & (HV_TLB_SIZE - 1), 0)->tag;
+        checks++;
+        if (!hv_tlb_is_r(rest_tag) || hv_tlb_is_rw(rest_tag) || hv_tlb_tag_va(rest_tag) != st_va) {
+            printf("  FAIL stash restore left code page writable: %llx\n", (unsigned long long)rest_tag);
+            failures++;
+        }
+        pt_ram->code_pages[pt_pg] = 0;
+        pt_ram->code_pages[st_pg] = 0;
 
         m.stats_interval = 0;
         hv_knob[HV_K_WALKCACHE] = saved_wc;

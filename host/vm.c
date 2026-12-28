@@ -203,10 +203,10 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
         fprintf(stderr, "sp=%llx ram %llx size %llx\n", (unsigned long long)uc->uc_mcontext->__ss.__sp, (unsigned long long)(uintptr_t)board.ram, (unsigned long long)board.ram_size);
         {
             uint64_t x7 = uc->uc_mcontext->__ss.__x[7], x28 = uc->uc_mcontext->__ss.__x[28];
-            if (x7 <= x28 && x7 >= x28 - HV_CPU_BASE) {
-                const uint64_t *ent = (const uint64_t *)(uintptr_t)(x7 - 32);
+            if (x7 <= x28 && x7 >= x28 - HV_CPU_BASE + 16) {
+                const uint64_t *ent = (const uint64_t *)(uintptr_t)(x7 - 16);
                 fprintf(stderr, "tlb entry at -%llx:", (unsigned long long)(x28 - x7));
-                for (int i = 0; i < 4; i++) fprintf(stderr, " %llx", (unsigned long long)ent[i]);
+                for (int i = 0; i < 2; i++) fprintf(stderr, " %llx", (unsigned long long)ent[i]);
                 fprintf(stderr, "\n");
             }
         }
