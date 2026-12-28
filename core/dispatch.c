@@ -14,11 +14,12 @@
 #include "mmu.h"
 #include "sysreg.h"
 #include "translate.h"
+#include "window.h"
 
 /* Was this code translated before? (hashed, approximate). Cleared on a full flush or eviction so the
    diagnostic counts retranslations in the current cache window rather than saturating. */
-static uint64_t seen_va[1 << 18], seen_vapa[1 << 18];
-static void reset_retrans(void) { memset(seen_va, 0, sizeof seen_va); memset(seen_vapa, 0, sizeof seen_vapa); }
+static uint64_t seen_va[1 << 18], seen_pa[1 << 18], seen_vapa[1 << 18];
+static void reset_retrans(void) { memset(seen_va, 0, sizeof seen_va); memset(seen_pa, 0, sizeof seen_pa); memset(seen_vapa, 0, sizeof seen_vapa); }
 
 static int poison_on(void) {
     static int poison = -1;
@@ -402,10 +403,13 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     if (m->stats_interval) {
         m->stats.translated_words += m->jit.used - used0;
         uint32_t hv = (uint32_t)(((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull >> 40);
+        uint32_t ha = (uint32_t)((pa >> 2) * 0xc2b2ae3d27d4eb4full >> 40);
         uint32_t hp = (uint32_t)((((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull ^ pa * 0xc2b2ae3d27d4eb4full) >> 40);
         if (seen_va[hv >> 6] >> (hv & 63) & 1) m->stats.retrans_va++;
+        if (seen_pa[ha >> 6] >> (ha & 63) & 1) m->stats.retrans_pa++;
         if (seen_vapa[hp >> 6] >> (hp & 63) & 1) m->stats.retrans_vapa++;
         seen_va[hv >> 6] |= 1ull << (hv & 63);
+        seen_pa[ha >> 6] |= 1ull << (ha & 63);
         seen_vapa[hp >> 6] |= 1ull << (hp & 63);
     }
     m->nblocks++;
@@ -793,9 +797,9 @@ static void print_stats(HvCpu *cpu, int force) {
     HvStats *s = &m->stats;
 #define RATE(f) ((double)(s->f - last.f) / dt)
     fprintf(stderr,
-            "stats %5.0fs: blocks %.2fM/s, translated %.0f/s (again: va %.0f%% va+pa %.0f%%; %.0f%% of time, %.1f insns, %.1fx), slow mem %.0fK/s, mrs %.0fK/s msr %.0fK/s sys %.0fK/s, "
+            "stats %5.0fs: blocks %.2fM/s, translated %.0f/s (again: va %.0f%% pa %.0f%% va+pa %.0f%%; %.0f%% of time, %.1f insns, %.1fx), slow mem %.0fK/s, mrs %.0fK/s msr %.0fK/s sys %.0fK/s, "
             "exc %.0f/s irq %.0f/s, tlb flush %.0f/s, fetch walks %.0fK/s, wfi %.0f/s (%.0f%% idle), flushes %.0f/s (smc %.0f ic %.0f full %.0f), blocks held %d (%.0f MB, %llu full flushes, %llu evictions: %.0f ms (blocks %.0f, exits %.0f, icache %.0f), %.0fK blocks dropped, %.0fK exits unchained), chained %.0f/s ijc fills %.0fK/s resets %.0f/s, el%u pc %llx\n",
-            (double)(now - start_t) / 24e6, RATE(blocks) / 1e6, RATE(translations), 100.0 * RATE(retrans_va) / (RATE(translations) + 1e-9), 100.0 * RATE(retrans_vapa) / (RATE(translations) + 1e-9), 100.0 * (double)(s->translate_ticks - last.translate_ticks) / (double)(now - last_t), RATE(translated_insns) / (RATE(translations) + 1e-9), RATE(translated_words) / (RATE(translated_insns) + 1e-9), RATE(helper[HV_OP_MEM]) / 1e3,
+            (double)(now - start_t) / 24e6, RATE(blocks) / 1e6, RATE(translations), 100.0 * RATE(retrans_va) / (RATE(translations) + 1e-9), 100.0 * RATE(retrans_pa) / (RATE(translations) + 1e-9), 100.0 * RATE(retrans_vapa) / (RATE(translations) + 1e-9), 100.0 * (double)(s->translate_ticks - last.translate_ticks) / (double)(now - last_t), RATE(translated_insns) / (RATE(translations) + 1e-9), RATE(translated_words) / (RATE(translated_insns) + 1e-9), RATE(helper[HV_OP_MEM]) / 1e3,
             RATE(helper[HV_OP_MRS]) / 1e3, RATE(helper[HV_OP_MSR]) / 1e3, RATE(helper[HV_OP_SYS]) / 1e3,
             RATE(exceptions), RATE(interrupts), RATE(tlb_flushes), RATE(fetch_walks) / 1e3, RATE(wfi),
             100.0 * (double)(s->wfi_ticks - last.wfi_ticks) / (double)(now - last_t), RATE(block_flushes), RATE(flush_smc),
@@ -931,6 +935,11 @@ static void print_stats(HvCpu *cpu, int force) {
             fprintf(stderr, "  shared tables kept live: %.0f switches/s (%.0f entries each), %.0f checks found one stale\n", RATE(shared_keeps),
                     s->shared_keeps - last.shared_keeps ? (double)(s->shared_kept - last.shared_kept) / (s->shared_keeps - last.shared_keeps) : 0.0,
                     (double)(s->shared_bad - last.shared_bad));
+        if (hv_window_enabled() || s->win_maps != last.win_maps || s->win_misses != last.win_misses) {
+            double el0_ref = RATE(refill_map[0][0]) + RATE(refill_map[0][1]) + RATE(refill_map[0][2]);
+            fprintf(stderr, "  el0 window faults/s: mapped %.0f, fallback %.0f (maps/el0-refills %.2f)\n",
+                    RATE(win_maps), RATE(win_misses), el0_ref > 0 ? RATE(win_maps) / el0_ref : 0.0);
+        }
         fprintf(stderr, "  tlb misses K/s: el0 empty %.0f el0 conflict %.0f el1 empty %.0f el1 conflict %.0f\n",
                 RATE(tlb_miss_kind[0]) / 1e3, RATE(tlb_miss_kind[1]) / 1e3, RATE(tlb_miss_kind[2]) / 1e3, RATE(tlb_miss_kind[3]) / 1e3);
         fprintf(stderr, "  slow mem causes K/s: mmio %.0f code-page write %.0f page end %.0f tlb miss %.0f other %.0f entry-but-tag %.0f\n",
