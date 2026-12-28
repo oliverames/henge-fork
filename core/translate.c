@@ -1274,6 +1274,18 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
     patch_branch(&e->w[to_done], (int64_t)e->n - to_done);
 }
 
+/* Flag-free check that addr lies inside the EL0 window (dst == 0 iff in range).
+   win_bits == 12 is a 12 GB (3 * 2^32) window: (addr >> 32) in {0, 1, 2} iff ((addr >> 32) + 1) >> 2 == 0. */
+static void put_win_check(Emit *e, int dst, int addr, int win_bits) {
+    if (win_bits == 12) {
+        put(e, UBFM_X(dst, addr, 32, 63));
+        put(e, 0x91000400u | (uint32_t)dst << 5 | (uint32_t)dst); /* add dst, dst, #1 */
+        put(e, UBFM_X(dst, dst, 2, 63));
+    } else {
+        put(e, UBFM_X(dst, addr, (uint32_t)win_bits, 63));
+    }
+}
+
 static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     HvMemOp op;
     if (hv_mem_decode(insn, &op) != 0) {
@@ -1338,8 +1350,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             int gwin = win_bits && !e->in_cold && !e->flat && g_el == 0;
             grp->win = (uint8_t)gwin;
             if (gwin) {
-                /* Windowed group: ch < 2^win_bits guarantees ch + [0..GROUP_SPAN) stays inside the window + 16 KB guard. */
-                put(e, UBFM_X(15, ch, (uint32_t)win_bits, 63));
+                /* Windowed group: ch inside window guarantees ch + [0..GROUP_SPAN) stays inside window + 16 KB guard. */
+                put_win_check(e, 15, ch, win_bits);
                 put(e, CBNZ_X(15));
                 put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)gid, .nrestore = 3, .restore = {6, 7, 15}});
                 put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
@@ -1601,7 +1613,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     }
     uint32_t win_cbnz = 0, win_access = 0, win_adr = 0;
     if (win) {
-        put(e, UBFM_X(U, addr, (uint32_t)win_bits, 63)); /* lsr U, addr, #bits */
+        put_win_check(e, U, addr, win_bits);
         win_cbnz = e->n;
         put(e, CBNZ_X(U)); /* not-taken branch to cold Lfull */
         put(e, LDR_X(T, 28, HV_CPU_WIN_BASE));
@@ -3070,7 +3082,12 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         m->slots[slot] = (uint64_t)(uintptr_t)code;
         uint32_t at = e->site[k].at;
         int64_t off = code - ((e->site[k].cold ? cold : dst) + at);
-        if (off >= -(1 << 25) && off < (1 << 25)) (e->site[k].cold ? e->cold : e->hot)[at] = 0x14000000u | (uint32_t)(off & 0x3ffffff);
+        if (off >= -(1 << 25) && off < (1 << 25)) {
+            uint32_t *warr = e->site[k].cold ? e->cold : e->hot;
+            warr[at] = (off == 1 || (off == 2 && !e->site[k].cold && at + 1 < e->nhot && warr[at + 1] == 0xd503201fu))
+                     ? 0xd503201fu
+                     : (0x14000000u | (uint32_t)(off & 0x3ffffff));
+        }
         if (e->site[k].has_cond) hv_branch_retarget(&e->hot[e->site[k].cond_at], code - (dst + e->site[k].cond_at));
         if (m->stats_interval) m->stats.chained_early++;
     }

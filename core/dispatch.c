@@ -1027,7 +1027,10 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
     int64_t off = site ? b->code - site : 0;
     uint32_t *flush_site = NULL, *flush_cond = NULL;
     if (site && off >= -(1 << 25) && off < (1 << 25)) {
-        uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
+        /* A branch to the very next instruction (or over a 1-word alignment nop) becomes a zero-cycle NOP. */
+        uint32_t insn = (off == 1 || (off == 2 && site[1] == 0xd503201fu))
+                      ? 0xd503201fu
+                      : (0x14000000u | (uint32_t)(off & 0x3ffffff));
         hv_jit_write(&m->jit, site, &insn, 4);
         flush_site = site;
     }

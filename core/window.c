@@ -101,6 +101,12 @@ static void drop_all_locked(HvWindow *w) {
     w->n = 0;
 }
 
+static uint64_t window_size(int bits) {
+    if (bits == 12) return 3ull << 32; /* 12 GB: covers binary, stack, and all of macOS's dyld shared region (6-10 GB) */
+    if (bits >= 30 && bits <= 40) return 1ull << bits;
+    return 0;
+}
+
 int hv_window_attach(HvCpu *cpu) {
     int bits = hv_window_enabled();
     if (!bits || !cpu->pc_state) return 0;
@@ -109,10 +115,11 @@ int hv_window_attach(HvCpu *cpu) {
         cpu->win_base = (uint64_t)(uintptr_t)cpu->pc_state->win->base;
         return 0;
     }
-    if (bits < 30 || bits > 40) return -1;
+    uint64_t size = window_size(bits);
+    if (!size) return -1;
     HvWindow *w = calloc(1, sizeof *w);
     if (!w) return -1;
-    w->size = 1ull << bits;
+    w->size = size;
     void *p = mmap(NULL, w->size + WGUARD, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) {
         free(w);
@@ -127,13 +134,16 @@ int hv_window_attach(HvCpu *cpu) {
 int hv_window_reserve(HvMachine *m, int ncpus) {
     int bits = hv_window_enabled();
     if (!bits) return 0;
+    uint64_t size = window_size(bits);
+    if (!size) return -1;
     HvCpu *probe = calloc(1, sizeof *probe);
     if (!probe) return -1;
     for (int i = 0; i < ncpus && i < HV_MAX_CPUS; i++) {
         memset(probe, 0, sizeof *probe);
         probe->pc_state = &m->percpu[i];
         if (hv_window_attach(probe) != 0) {
-            fprintf(stderr, "henge: no room for %d CPUs' user-memory windows of %d bits; running without them\n", ncpus, bits);
+            fprintf(stderr, "henge: no room for %d CPUs' user-memory windows of %llu GB; running without them\n",
+                    ncpus, (unsigned long long)(size >> 30));
             for (int j = 0; j < HV_MAX_CPUS; j++) {
                 memset(probe, 0, sizeof *probe);
                 probe->pc_state = &m->percpu[j];
@@ -145,7 +155,7 @@ int hv_window_reserve(HvMachine *m, int ncpus) {
         }
     }
     free(probe);
-    fprintf(stderr, "henge: user-memory windows: %d CPUs x %llu GB\n", ncpus, (unsigned long long)(1ull << bits) >> 30);
+    fprintf(stderr, "henge: user-memory windows: %d CPUs x %llu GB\n", ncpus, (unsigned long long)(size >> 30));
     return 0;
 }
 
