@@ -18,11 +18,17 @@ extern void hv_helper_thunk(void);
 extern void hv_chain_thunk(void);
 extern void hv_ijc_thunk(void);
 extern void hv_xjump_thunk(void);
+extern void hv_slow_thunk(void);
+extern void hv_exit_thunk(void);
+extern void hv_chain_slot_thunk(void);
+extern void hv_xjump_slot_thunk(void);
+extern void hv_ijc_miss_thunk(void);
+extern void hv_ret_miss_thunk(void);
 
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_SHARED_KEEP", "HV_EL0_WINDOW", "HV_WALK_CACHE", "HV_REGCACHE"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_SHARED_KEEP", "HV_EL0_WINDOW", "HV_WALK_CACHE", "HV_REGCACHE", "HV_COMPACT"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -37,6 +43,7 @@ static void knobs_init(void) {
     if (!getenv("HV_DNS_PROXY")) hv_knob[HV_K_DNSPROXY] = 1;
     if (!getenv("HV_WALK_CACHE")) hv_knob[HV_K_WALKCACHE] = 1;
     if (!getenv("HV_REGCACHE")) hv_knob[HV_K_REGCACHE] = 1;
+    if (!getenv("HV_COMPACT")) hv_knob[HV_K_COMPACT] = 1;
 }
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {
@@ -117,11 +124,12 @@ static int init_rest(HvMachine *m) {
        costs ~13% of the code (Mac 2026-11-09: 296-300 against 259-261 bytes a block), and the phone's code cache
        fills every 40-60 s: worth a phone A/B (HV_RECHECK 0 vs 1 over a login), not a Mac one (~7K such accesses/s). */
     hv_knob[HV_K_RECHECK] = getenv("HV_RECHECK") ? atoi(getenv("HV_RECHECK")) : 1;
-    /* As many blocks as the region holds (a block is at least ~160 bytes of
-       code), so the region filling, not this table, is what flushes; two
+    /* Shared out-of-line thunks via per-chunk islands (upstream #260): shrinks blocks from ~308 to ~188 bytes. */
+    hv_knob[HV_K_COMPACT] = getenv("HV_COMPACT") ? atoi(getenv("HV_COMPACT")) : 1;
+    /* As many blocks as the region holds, so the region filling, not this table, is what flushes; two
        chainable exits each at most. Untouched entries cost nothing. */
     size_t bytes = m->jit.capacity * sizeof(uint32_t);
-    m->max_blocks = (uint32_t)(bytes / 160 < 4096 ? 4096 : bytes / 160);
+    m->max_blocks = (uint32_t)(bytes / 128 < 4096 ? 4096 : bytes / 128);
     m->max_slots = m->max_blocks * 2;
     m->block_chunk = m->max_blocks >= (1u << 16) ? 4096u : 32u;
     m->nblock_chunks = m->max_blocks / m->block_chunk;
@@ -147,8 +155,9 @@ static int init_rest(HvMachine *m) {
     m->slot_tseg = calloc(m->max_slots, sizeof *m->slot_tseg);
     m->slot_tprev = calloc(m->max_slots, sizeof *m->slot_tprev);
     m->slot_tnext = calloc(m->max_slots, sizeof *m->slot_tnext);
+    m->slot_info = calloc(m->max_slots, sizeof *m->slot_info);
     m->slot_free = calloc(m->max_slots, sizeof *m->slot_free);
-    if (!m->slot_free) return -1;
+    if (!m->slot_info || !m->slot_free) return -1;
     /* HV_JIT_SEGMENTS: the code cache is a ring of this many segments (default 8; 1: no ring, a full region drops
        everything). The boot of macOS 27 on a phone fills 1.5 GB in about three minutes and kept doing so: dropping
        it all meant translating the whole working set again each time. */
@@ -453,6 +462,7 @@ void hv_machine_free(HvMachine *m) {
     free(m->slot_tseg);
     free(m->slot_tprev);
     free(m->slot_tnext);
+    free(m->slot_info);
     free(m->slot_free);
     if (m->locks_initialized) {
         pthread_mutex_destroy(&m->big_mu);
@@ -730,6 +740,14 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->chain_thunk = (uint64_t)hv_chain_thunk;
     cpu->ijc_thunk = (uint64_t)hv_ijc_thunk;
     cpu->xjump_thunk = (uint64_t)hv_xjump_thunk;
+    cpu->slow_thunk = (uint64_t)hv_slow_thunk;
+    cpu->exit_thunk = (uint64_t)hv_exit_thunk;
+    cpu->chain_slot_thunk = (uint64_t)hv_chain_slot_thunk;
+    cpu->xjump_slot_thunk = (uint64_t)hv_xjump_slot_thunk;
+    cpu->ijc_miss_thunk = (uint64_t)hv_ijc_miss_thunk;
+    cpu->ret_miss_thunk = (uint64_t)hv_ret_miss_thunk;
+    cpu->slot_info = (uint64_t)(uintptr_t)m->slot_info;
+    cpu->slots = (uint64_t)(uintptr_t)m->slots;
     cpu->el = 1;
     cpu->spsel = 1;
     cpu->daif = HV_PSTATE_DAIF;

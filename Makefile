@@ -85,7 +85,7 @@ $(B)/%.o: core/%.c core/*.h host/*.h | $(B)
 $(B)/%.o: host/%.c host/*.h core/*.h devices/*.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(B)/%.o: host/%.S | $(B)
-	$(CC) -c $< -o $@
+	$(CC) $(ENGINE_DEFS) -c $< -o $@
 $(B)/%.o: devices/%.c devices/*.h core/*.h host/*.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -216,7 +216,7 @@ $(IB)/devices/pvg_metal.o: devices/pvg_metal.m devices/*.h core/*.h host/*.h
 	$(IOS_CC) $(IOS_CFLAGS) -fobjc-arc -Wno-unused-parameter -Wno-deprecated-declarations -c $< -o $@
 $(IB)/host/enter.o: host/enter.S
 	@mkdir -p $(dir $@)
-	$(IOS_CC) -c $< -o $@
+	$(IOS_CC) $(ENGINE_DEFS) -c $< -o $@
 $(IB)/libhengevm.a: $(IOS_OBJ)
 	rm -f $@
 	xcrun --sdk iphoneos libtool -static -o $@ $(IOS_OBJ)
