@@ -53,7 +53,10 @@ _Static_assert(HV_TLB_BITS >= 7 && HV_TLB_BITS <= 14, "a table's offset is added
 #define HV_TLB_ENTRIES (HV_TLB_SIZE * 4u)
 #define HV_CPU_BASE (HV_TLB_ENTRIES * 32u) /* x28 = (uint8_t *)cpu + HV_CPU_BASE; TLB sits at small negative offsets */
 #define HV_IJC_TABLES 16
+#ifndef HV_RET_BITS
 #define HV_RET_BITS 13 /* entries in a return table */
+#endif
+_Static_assert(HV_RET_BITS >= 8 && HV_RET_BITS <= 14, "return table size");
 #define HV_RET_TAB_BYTES ((1u << HV_RET_BITS) * 16)
 #define HV_CPU_RET_TAB 0x1000 /* 4 KB past x28 */
 
