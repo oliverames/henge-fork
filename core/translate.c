@@ -1006,13 +1006,9 @@ static void put_call(Emit *e, uint64_t ret, int x15_live) {
     put_branch_exit(e, ret, 1);
     patch_branch(&e->w[to_l], (int64_t)e->n - to_l);
     put(e, 0x91400000u | (off >> 12) << 10 | 28 << 5 | 7);                /* add x7, x28, #off, lsl #12 */
-    if (!x15_live) {
-        /* Write {tag, H} with a single 16-byte STP so put_return's 16-byte LDP gets clean store-to-load forwarding. */
+    if (!x15_live && (off & 0xfff) <= 496) {
+        /* When the entry fits STP's immediate range, write {tag, H} with one 16-byte STP (same 6 words). */
         uint32_t lo = off & 0xfff;
-        if (lo > 496) {
-            put(e, 0x91000000u | lo << 10 | 7 << 5 | 7);                  /* add x7, x7, #lo */
-            lo = 0;
-        }
         put(e, MOV_X(15, 30));                                            /* x15 = H */
         put_lit(e, 30, ret);
         put(e, LDR_X(6, 28, HV_CPU_RET_SALT + 8 * (e->flags & HV_BLOCK_EL1)));
