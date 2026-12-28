@@ -253,6 +253,7 @@ void hv_tlb_flush(HvCpu *cpu) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     hv_window_drop_all(cpu);
     wc_clear_all(cpu->pc_state);
+    if (cpu->pc_state) cpu->pc_state->shared_ttbr0 = 0;
     if (cpu->m) cpu->m->stats.reset_why[0]++;
     hv_ijc_reset(cpu, 0); /* mappings changed: branch targets cached by VA are no longer trusted */
     hv_ijc_reset(cpu, 1);
@@ -445,6 +446,7 @@ void hv_tlb_flush_user(HvCpu *cpu) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     hv_window_drop_all(cpu);
     wc_clear_half(cpu->pc_state, 0);
+    if (cpu->pc_state) cpu->pc_state->shared_ttbr0 = 0;
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;
     if (n <= HV_USER_FILLS) {
@@ -474,6 +476,7 @@ void hv_tlb_flush_user_all(HvCpu *cpu) {
 void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
     hv_window_drop_range(cpu, va, len);
     wc_clear_half(cpu->pc_state, 0);
+    if (cpu->pc_state) cpu->pc_state->shared_ttbr0 = 0;
     uint32_t n = cpu->nuser_fills;
     if (n > HV_USER_FILLS) {
         hv_tlb_flush_user(cpu);
@@ -1559,20 +1562,33 @@ static uint64_t user_l2_table(HvCpu *cpu, uint64_t ttbr0, uint64_t *attrs) {
     return t;
 }
 
+/* Valid chunks (bit c: SHARED_LO + c * 32 MB) in ttbr0's level 2 table (for holding across XNU's empty dummy TTBR0). */
+static int shared_chunks_valid(HvCpu *cpu, uint64_t ttbr0, uint64_t keep[SHARED_CHUNKS / 64]) {
+    memset(keep, 0, SHARED_CHUNKS / 8);
+    uint64_t a = 0, t = user_l2_table(cpu, ttbr0, &a);
+    if (!t) return 0;
+    uint64_t base_off = (SHARED_LO >> 25) * 8ull, span = (uint64_t)SHARED_CHUNKS * 8ull;
+    HvRam *r = ram_of(cpu->m, t + base_off);
+    if (!r || (t + base_off - r->pa) + span > r->size) return 0;
+    const uint64_t *p = (const uint64_t *)(const void *)(r->host + (t + base_off - r->pa));
+    uint64_t any = 0;
+    for (uint32_t w = 0; w < SHARED_CHUNKS / 64; w++) {
+        uint64_t bits = 0;
+        const uint64_t *pw = p + w * 64;
+        for (uint32_t b = 0; b < 64; b++)
+            if (__atomic_load_n(&pw[b], __ATOMIC_RELAXED) & 1) bits |= 1ull << b;
+        keep[w] = bits;
+        any |= bits;
+    }
+    return any != 0;
+}
+
 /* Chunks (bit c: SHARED_LO + c * 32 MB) that old and now reach through the same level 2 entry. */
 static int shared_chunks(HvCpu *cpu, uint64_t old, uint64_t now, uint64_t keep[SHARED_CHUNKS / 64]) {
     memset(keep, 0, SHARED_CHUNKS / 8);
     uint64_t ao = 0, an = 0, to = user_l2_table(cpu, old, &ao), tn = user_l2_table(cpu, now, &an);
-    if (!to || !tn || ao != an || to == tn) {
-        static int diag_miss;
-        if (cpu->m->stats_interval && cpu->m->stats.stash_saves > 500 && diag_miss < 3) {
-            diag_miss++;
-            fprintf(stderr, "henge: shared_keep miss: tcr=%llx old=%llx now=%llx to=%llx tn=%llx ao=%llx an=%llx\n",
-                    (unsigned long long)cpu->tcr_el1, (unsigned long long)old, (unsigned long long)now,
-                    (unsigned long long)to, (unsigned long long)tn, (unsigned long long)ao, (unsigned long long)an);
-        }
-        return 0; /* the same table: the same process, nothing to compare */
-    }
+    if (!to || !tn || ao != an) return 0;
+    if (to == tn) return shared_chunks_valid(cpu, now, keep); /* same L2 table (e.g. ProcA -> dummy -> ProcA) */
     uint64_t base_off = (SHARED_LO >> 25) * 8ull, span = (uint64_t)SHARED_CHUNKS * 8ull;
     HvRam *ro = ram_of(cpu->m, to + base_off), *rn = ram_of(cpu->m, tn + base_off);
     if (!ro || !rn || (to + base_off - ro->pa) + span > ro->size || (tn + base_off - rn->pa) + span > rn->size) return 0;
@@ -1589,16 +1605,6 @@ static int shared_chunks(HvCpu *cpu, uint64_t old, uint64_t now, uint64_t keep[S
         }
         keep[w] = bits;
         any |= bits;
-    }
-    if (!any) {
-        static int diag_zero;
-        if (cpu->m->stats_interval && cpu->m->stats.stash_saves > 500 && diag_zero < 3) {
-            diag_zero++;
-            fprintf(stderr, "henge: shared_keep 0 match: tcr=%llx to=%llx tn=%llx po[0..3]=%llx,%llx,%llx,%llx pn[0..3]=%llx,%llx,%llx,%llx\n",
-                    (unsigned long long)cpu->tcr_el1, (unsigned long long)to, (unsigned long long)tn,
-                    (unsigned long long)po[0], (unsigned long long)po[1], (unsigned long long)po[2], (unsigned long long)po[3],
-                    (unsigned long long)pn[0], (unsigned long long)pn[1], (unsigned long long)pn[2], (unsigned long long)pn[3]);
-        }
     }
     return any != 0;
 }
@@ -1627,8 +1633,11 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     m->stats.tlb_flushes++;
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;
+    uint64_t ao_chk = 0, an_chk = 0;
+    uint64_t to_l2 = user_l2_table(cpu, old, &ao_chk);
+    uint64_t tn_l2 = user_l2_table(cpu, now, &an_chk);
     HvTlbStash *s = NULL;
-    if (old && n <= HV_STASH_CAP) {
+    if (old && to_l2 && n <= HV_STASH_CAP) {
         for (int i = 0; i < HV_STASHES && !s; i++)
             if (p->stash[i].ttbr0 == old) s = &p->stash[i];
         for (int i = 0; i < HV_STASHES && !s; i++)
@@ -1645,7 +1654,29 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     }
     uint32_t k = 0;
     uint64_t keep[SHARED_CHUNKS / 64];
-    int keeping = shared_keep_on() && old && n <= HV_USER_FILLS && shared_chunks(cpu, old, now, keep);
+    int keeping = 0;
+    int verify_now = 0;
+    /* XNU switches TTBR0 through its empty kernel dummy table (to_l2/tn_l2 == 0) on every context switch:
+       ProcA -> dummy -> ProcB. Hold ProcA's shared-region entries across the dummy transition (remembering
+       shared_ttbr0 = ProcA), then compare shared_ttbr0 against ProcB when leaving dummy. */
+    if (shared_keep_on() && n <= HV_USER_FILLS) {
+        if (to_l2 && tn_l2) {
+            keeping = shared_chunks(cpu, old, now, keep);
+            p->shared_ttbr0 = 0;
+            verify_now = keeping;
+        } else if (to_l2 && !tn_l2) {
+            keeping = shared_chunks_valid(cpu, old, keep);
+            p->shared_ttbr0 = keeping ? old : 0;
+        } else if (!to_l2 && tn_l2 && p->shared_ttbr0) {
+            keeping = shared_chunks(cpu, p->shared_ttbr0, now, keep);
+            p->shared_ttbr0 = 0;
+            verify_now = keeping;
+        } else {
+            p->shared_ttbr0 = 0;
+        }
+    } else {
+        p->shared_ttbr0 = 0;
+    }
     uint32_t nkept = 0;
     if (n <= HV_USER_FILLS) {
         for (uint32_t i = 0; i < n; i++) {
@@ -1718,7 +1749,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     }
     walk_end(cpu);
     static _Thread_local uint32_t nth_kept;
-    if (keeping && shared_keep_on() >= 2 && !(nth_kept++ & 63) && hv_tlb_check_all(cpu)) {
+    if (verify_now && shared_keep_on() >= 2 && !(nth_kept++ & 63) && hv_tlb_check_all(cpu)) {
         if (m->stats_interval) m->stats.shared_bad++;
         hv_tlb_flush_user(cpu);
     }

@@ -234,6 +234,7 @@ typedef struct HvPerCpu {
     HvTlbStash stash[HV_STASHES];
     struct HvWindow *win;    /* HV_EL0_WINDOW (window.c): kept when the CPU is reset */
     uint64_t stash_clock;
+    uint64_t shared_ttbr0;   /* HV_SHARED_KEEP: last user TTBR0 whose shared-region entries stayed live across dummy TTBR0 */
     HvWalkCacheEntry wc_ent[HV_WALK_CACHE_SIZE];
     uint64_t wc_tcr;
     uint32_t wc_gen, wc_seen_gen;
