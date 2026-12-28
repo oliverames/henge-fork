@@ -567,7 +567,8 @@ int main(void) {
         expect("wc HPD0=1 allows EL0 exec", &cpu, 0x200008000ull, HV_ACC_EXEC, 0, 0x40018000ull, 0);
         cpu.tcr_el1 &= ~(1ull << 41);
 
-        /* Kernel half cached independently of user TTBR0 switches. */
+        /* Kernel and prior user address spaces survive user TTBR0 switches (keyed by ttbr_base). */
+        expect("wc user prime r0a", &cpu, 0x100004000ull, HV_ACC_READ, 0, 0x40004000ull, 0);
         expect("wc kernel prime", &cpu, 0xffffffc012340000ull, HV_ACC_READ, 1, 0x40020000ull, 0);
         cpu.ttbr0_el1 = r0b;
         hv_tlb_switch_user(&cpu, r0a, r0b);
@@ -579,6 +580,18 @@ int main(void) {
             printf("  FAIL user switch cleared kernel walk cache entry\n");
             failures++;
         }
+        /* Switching back to r0a should still hit r0a's cached L2 entry without walking L0..L2 again. */
+        cpu.ttbr0_el1 = r0a;
+        hv_tlb_switch_user(&cpu, r0b, r0a);
+        uint64_t uhits = m.stats.wc_hits;
+        expect("wc prior user TTBR0 survives round-trip switch", &cpu, 0x100008000ull, HV_ACC_WRITE, 0, 0x40008000ull, 0);
+        checks++;
+        if (m.stats.wc_hits <= uhits) {
+            printf("  FAIL round-trip TTBR0 switch missed walk cache\n");
+            failures++;
+        }
+        cpu.ttbr0_el1 = r0b;
+        hv_tlb_switch_user(&cpu, r0a, r0b);
 
         /* Repointing an L2 table descriptor + local VA TLBI or remote VA TLBI must see the new L3 table. */
         uint64_t new_l3_a = alloc_table(), new_l3_b = alloc_table();

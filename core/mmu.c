@@ -22,6 +22,8 @@ static int granule_bits(uint32_t tg, int ttbr1) {
    call nothing in libc: hv_tlb_refill runs them from translated code without
    saving the guest's SIMD registers, which libc's memory routines would use. */
 static HvRam *ram_of(HvMachine *m, uint64_t pa) {
+    HvRam *mr = m->main_ram;
+    if (mr && pa - mr->pa < mr->size) return mr;
     for (int i = 0; i < m->nram; i++)
         if (pa - m->ram[i].pa < m->ram[i].size) return &m->ram[i];
     return NULL;
@@ -35,10 +37,10 @@ static int read_desc(HvMachine *m, uint64_t pa, uint64_t *out) {
     return 0;
 }
 
-/* Per-vCPU 64-entry L2 page-walk cache (HV_WALK_CACHE). Caches valid L2->L3 table descriptors
-   (each covers 32 MiB on macOS's 16 KB granule) together with accumulated hierarchical table
-   permissions (APTable, PXNTable, UXNTable). Uses plain loops with no libc calls because this
-   file is built with -mgeneral-regs-only and called from hv_tlb_refill with guest SIMD live. */
+/* Per-vCPU 64-entry L2 page-walk cache (HV_WALK_CACHE). Caches valid L2->L3 host pointers
+   (each covers 32 MiB on macOS's 16 KB granule) keyed by (region, hi, granule, ttbr_base)
+   so entries survive user process switches and hits read L3 descriptors directly without ram_of.
+   Uses plain loops with no libc calls because this file is built with -mgeneral-regs-only. */
 static void wc_clear_all(HvPerCpu *p) {
     if (!p) return;
     for (int i = 0; i < HV_WALK_CACHE_SIZE; i++) p->wc_ent[i].tag = 0;
@@ -64,8 +66,9 @@ static void wc_drop_va(HvCpu *cpu, uint64_t va) {
     int l2_shift = g + (g - 3);
     uint64_t va_in = va & (inputsize >= 64 ? ~0ull : ((1ull << inputsize) - 1));
     uint64_t region = va_in >> l2_shift;
-    uint32_t slot = (uint32_t)((region ^ (region >> 6) ^ ((uint64_t)hi << 5)) & (HV_WALK_CACHE_SIZE - 1));
-    p->wc_ent[slot].tag = 0;
+    uint64_t want_tag = (region << 4) | ((uint64_t)hi << 3) | ((uint64_t)((g - 12) >> 1) << 1) | 1ull;
+    for (int i = 0; i < HV_WALK_CACHE_SIZE; i++)
+        if (p->wc_ent[i].tag == want_tag) p->wc_ent[i].tag = 0;
 }
 
 static void wc_bump_remote(HvCpu *target) {
@@ -108,8 +111,10 @@ static void mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out,
     int stride = g - 3;
     int levels = (inputsize - g + stride - 1) / stride;
     int level = 4 - levels;
-    uint64_t base = (hi ? cpu->ttbr1_el1 : cpu->ttbr0_el1) & OA_MASK & ~1ull;
+    uint64_t ttbr_base = (hi ? cpu->ttbr1_el1 : cpu->ttbr0_el1) & OA_MASK & ~1ull;
+    uint64_t base = ttbr_base;
     int ap_table = 0, pxn_table = 0, uxn_table = 0;
+    const uint64_t *l3_host = NULL;
 
     HvPerCpu *pc = (use_cache && levels >= 2) ? cpu->pc_state : NULL;
     uint64_t wc_tag = 0;
@@ -123,20 +128,15 @@ static void mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out,
         if (pc->wc_tcr != tcr) {
             wc_clear_all(pc);
             pc->wc_tcr = tcr;
-            pc->wc_ttbr[0] = pc->wc_ttbr[1] = ~0ull;
-        }
-        if (pc->wc_ttbr[hi] != base) {
-            wc_clear_half(pc, hi);
-            pc->wc_ttbr[hi] = base;
         }
         int l2_shift = g + stride;
         uint64_t va_in = va & (inputsize >= 64 ? ~0ull : ((1ull << inputsize) - 1));
         uint64_t region = va_in >> l2_shift;
         wc_tag = (region << 4) | ((uint64_t)hi << 3) | ((uint64_t)((g - 12) >> 1) << 1) | 1ull;
-        wc_slot = (uint32_t)((region ^ (region >> 6) ^ ((uint64_t)hi << 5)) & (HV_WALK_CACHE_SIZE - 1));
-        if (pc->wc_ent[wc_slot].tag == wc_tag) {
-            uint64_t val = pc->wc_ent[wc_slot].base_pa;
-            base = val & ~0xfffull;
+        wc_slot = (uint32_t)((region ^ (region >> 6) ^ (ttbr_base >> 14) ^ ((uint64_t)hi << 5)) & (HV_WALK_CACHE_SIZE - 1));
+        if (pc->wc_ent[wc_slot].tag == wc_tag && pc->wc_ent[wc_slot].ttbr_base == ttbr_base) {
+            uint64_t val = pc->wc_ent[wc_slot].l3_val;
+            l3_host = (const uint64_t *)(uintptr_t)(val & ~0xfffull);
             ap_table = (int)(val & 3);
             pxn_table = (int)((val >> 2) & 1);
             uxn_table = (int)((val >> 3) & 1);
@@ -152,7 +152,10 @@ static void mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out,
         int idx_bits = level == 4 - levels ? inputsize - shift : stride;
         uint64_t idx = (va >> shift) & ((1ull << idx_bits) - 1);
         uint64_t desc;
-        if (read_desc(cpu->m, base + idx * 8, &desc) != 0) {
+        if (l3_host) {
+            desc = __atomic_load_n(&l3_host[idx], __ATOMIC_RELAXED);
+            l3_host = NULL;
+        } else if (read_desc(cpu->m, base + idx * 8, &desc) != 0) {
             out->fsc = 0x14 + level; /* synchronous external abort on a table walk */
             out->s1ptw = 1;
             return;
@@ -169,8 +172,15 @@ static void mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out,
                 ap_table |= (desc >> 61) & 3;
             }
             if (level == 2 && pc) {
-                pc->wc_ent[wc_slot].base_pa = base | (uint64_t)(ap_table & 3) | ((uint64_t)pxn_table << 2) | ((uint64_t)uxn_table << 3);
-                pc->wc_ent[wc_slot].tag = wc_tag;
+                HvRam *r = ram_of(cpu->m, base);
+                if (r && base + (1ull << g) - r->pa <= r->size) {
+                    uintptr_t hp = (uintptr_t)(r->host + (base - r->pa));
+                    if (!(hp & 0xfffull)) {
+                        pc->wc_ent[wc_slot].l3_val = (uint64_t)hp | (uint64_t)(ap_table & 3) | ((uint64_t)pxn_table << 2) | ((uint64_t)uxn_table << 3);
+                        pc->wc_ent[wc_slot].ttbr_base = ttbr_base;
+                        pc->wc_ent[wc_slot].tag = wc_tag;
+                    }
+                }
             }
             continue;
         }
@@ -1254,6 +1264,8 @@ static int user_entry(const HvTlbEntry *e) {
 }
 
 static HvRam *ram_of_host(HvMachine *m, const uint8_t *host) {
+    HvRam *mr = m->main_ram;
+    if (mr && (uint64_t)(host - mr->host) < mr->size) return mr;
     for (int i = 0; i < m->nram; i++)
         if ((uint64_t)(host - m->ram[i].host) < m->ram[i].size) return &m->ram[i];
     return NULL;
@@ -1361,13 +1373,24 @@ static int shared_chunks(HvCpu *cpu, uint64_t old, uint64_t now, uint64_t keep[S
     memset(keep, 0, SHARED_CHUNKS / 8);
     uint64_t ao = 0, an = 0, to = user_l2_table(cpu, old, &ao), tn = user_l2_table(cpu, now, &an);
     if (!to || !tn || ao != an || to == tn) return 0; /* the same table: the same process, nothing to compare */
-    int any = 0;
-    for (uint32_t c = 0; c < SHARED_CHUNKS; c++) {
-        uint64_t off = ((SHARED_LO >> 25) + c) * 8, a, b;
-        if (read_desc(cpu->m, to + off, &a) != 0 || read_desc(cpu->m, tn + off, &b) != 0) return 0;
-        if (a == b && (a & 1)) keep[c / 64] |= 1ull << (c % 64), any = 1;
+    uint64_t base_off = (SHARED_LO >> 25) * 8ull, span = (uint64_t)SHARED_CHUNKS * 8ull;
+    HvRam *ro = ram_of(cpu->m, to + base_off), *rn = ram_of(cpu->m, tn + base_off);
+    if (!ro || !rn || (to + base_off - ro->pa) + span > ro->size || (tn + base_off - rn->pa) + span > rn->size) return 0;
+    const uint64_t *po = (const uint64_t *)(const void *)(ro->host + (to + base_off - ro->pa));
+    const uint64_t *pn = (const uint64_t *)(const void *)(rn->host + (tn + base_off - rn->pa));
+    uint64_t any = 0;
+    for (uint32_t w = 0; w < SHARED_CHUNKS / 64; w++) {
+        uint64_t bits = 0;
+        const uint64_t *ao_w = po + w * 64, *an_w = pn + w * 64;
+        for (uint32_t b = 0; b < 64; b++) {
+            uint64_t a = __atomic_load_n(&ao_w[b], __ATOMIC_RELAXED);
+            uint64_t bv = __atomic_load_n(&an_w[b], __ATOMIC_RELAXED);
+            if (a == bv && (a & 1)) bits |= 1ull << b;
+        }
+        keep[w] = bits;
+        any |= bits;
     }
-    return any;
+    return any != 0;
 }
 
 static int entry_kept(const HvTlbEntry *e, const uint64_t keep[SHARED_CHUNKS / 64]) {
@@ -1383,7 +1406,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     HvPerCpu *p = cpu->pc_state;
     HvMachine *m = cpu->m;
     if (old == now) return; /* the same address space: a TLB tagged by ASID would keep everything too */
-    wc_clear_half(p, 0);
+    /* WalkCache entries are keyed by ttbr_base so active processes keep their L2 descriptors warm across switches. */
     static int no_stash = -1; /* HV_NO_STASH: a switch just drops the user entries */
     if (no_stash < 0) no_stash = getenv("HV_NO_STASH") != NULL;
     if (!p || current_asid(cpu) < 0 || m->watch_va || m->watch_pa || no_stash) {

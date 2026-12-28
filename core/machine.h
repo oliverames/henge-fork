@@ -166,8 +166,9 @@ typedef struct HvTlbStash {
 
 #define HV_WALK_CACHE_SIZE 64
 typedef struct HvWalkCacheEntry {
-    uint64_t tag;     /* valid when bit 0 is set: region << 4 | hi << 3 | granule << 1 | 1 */
-    uint64_t base_pa; /* L3 table base PA | ap_table[1:0] | pxn_table[2] | uxn_table[3] */
+    uint64_t tag;       /* valid when bit 0 is set: region << 4 | hi << 3 | granule << 1 | 1 */
+    uint64_t ttbr_base; /* TTBR0/TTBR1 base PA this entry belongs to (survives TTBR switches) */
+    uint64_t l3_val;    /* (uintptr_t)l3_host | ap_table[1:0] | pxn_table[2] | uxn_table[3] */
 } HvWalkCacheEntry;
 
 typedef struct HvPerCpu {
@@ -228,7 +229,6 @@ typedef struct HvPerCpu {
     struct HvWindow *win;    /* HV_EL0_WINDOW (window.c): kept when the CPU is reset */
     uint64_t stash_clock;
     HvWalkCacheEntry wc_ent[HV_WALK_CACHE_SIZE];
-    uint64_t wc_ttbr[2];
     uint64_t wc_tcr;
     uint32_t wc_gen, wc_seen_gen;
 } HvPerCpu;

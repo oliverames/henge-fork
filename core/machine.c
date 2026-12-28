@@ -45,6 +45,7 @@ static void knobs_init(void) {
     if (!getenv("HV_REGCACHE")) hv_knob[HV_K_REGCACHE] = 1;
     if (!getenv("HV_COMPACT")) hv_knob[HV_K_COMPACT] = 1;
     if (!getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = 1;
+    if (!getenv("HV_RANGE_DROP")) hv_knob[HV_K_RANGEDROP] = 256;
 }
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {
@@ -129,6 +130,8 @@ static int init_rest(HvMachine *m) {
     hv_knob[HV_K_COMPACT] = getenv("HV_COMPACT") ? atoi(getenv("HV_COMPACT")) : 1;
     /* Pinned host-base memory grouping with cold-only fallback copies (upstream #262). */
     hv_knob[HV_K_GROUPS] = getenv("HV_GROUPS") ? atoi(getenv("HV_GROUPS")) : 1;
+    /* Single-pass remote range TLBI drops up to 256 pages, avoiding per-page stash rescans and synchronous ack waits. */
+    hv_knob[HV_K_RANGEDROP] = getenv("HV_RANGE_DROP") ? atoi(getenv("HV_RANGE_DROP")) : 256;
     /* As many blocks as the region holds, so the region filling, not this table, is what flushes; two
        chainable exits each at most. Untouched entries cost nothing. */
     size_t bytes = m->jit.capacity * sizeof(uint32_t);
@@ -508,6 +511,8 @@ int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
 }
 
 HvRam *hv_ram_lookup(HvMachine *m, uint64_t pa) {
+    HvRam *mr = m->main_ram;
+    if (mr && pa - mr->pa < mr->size) return mr;
     for (int i = 0; i < m->nram; i++) {
         HvRam *r = &m->ram[i];
         if (pa - r->pa < r->size) return r;
@@ -726,7 +731,6 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     memset(p->ijc_hint, 0, sizeof p->ijc_hint);
     memset(p->jc, 0, sizeof p->jc);
     memset(p->wc_ent, 0, sizeof p->wc_ent);
-    p->wc_ttbr[0] = p->wc_ttbr[1] = ~0ull;
     p->wc_tcr = 0;
     p->wc_gen = p->wc_seen_gen = 0;
     cpu->ijc = (uint64_t)(uintptr_t)p->ijc;

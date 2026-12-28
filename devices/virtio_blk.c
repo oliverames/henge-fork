@@ -221,10 +221,11 @@ static void fail_request(HvVirtio *v, const HvVirtqElem *e) {
    behind for room is taken when a request before it completes. */
 static void notify(HvVirtio *v, int q) {
     HvVirtioBlk *b = v->dev;
-    int any = 0;
+    uint32_t added = 0;
     if (b->stopping) return; /* nobody to work on it: it stays in the guest's ring until the workers are back */
-    for (uint32_t left = v->q[q].size; left && b->submitted - b->published < HV_VBLK_RING && b->queued_bytes < MAX_BYTES; left--) {
-        HvVblkReq *r = &b->ring[b->submitted % HV_VBLK_RING];
+    uint32_t next = b->submitted;
+    for (uint32_t left = v->q[q].size; left && next - b->published < HV_VBLK_RING && b->queued_bytes < MAX_BYTES; left--) {
+        HvVblkReq *r = &b->ring[next % HV_VBLK_RING];
         int got = hv_virtq_pop(v, q, &r->e);
         if (got == 0) break;
         uint64_t bytes = all_bytes(&r->e);
@@ -247,12 +248,15 @@ static void notify(HvVirtio *v, int q) {
         if (r->type == T_DISCARD || r->type == T_WRITE_ZEROES) bytes += b->disk->size;
         r->bytes = bytes;
         b->queued_bytes += bytes;
-        pthread_mutex_lock(&b->mu);
-        __atomic_store_n(&b->submitted, b->submitted + 1, __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&b->mu);
-        any = 1;
+        next++;
+        added++;
     }
-    if (any) pthread_cond_broadcast(&b->cv);
+    if (added) {
+        pthread_mutex_lock(&b->mu);
+        __atomic_store_n(&b->submitted, next, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&b->cv);
+        pthread_mutex_unlock(&b->mu);
+    }
 }
 
 void hv_virtio_blk_drain(HvVirtioBlk *b) {
