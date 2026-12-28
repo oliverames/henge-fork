@@ -1388,9 +1388,16 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
 }
 
 /* Flag-free check that addr lies inside the EL0 window (dst == 0 iff in range).
-   win_bits == 12 is a 12 GB (3 * 2^32) window: (addr >> 32) in {0, 1, 2} iff ((addr >> 32) + 1) >> 2 == 0. */
+   win_bits == 8:   8 GB  [4 GB, 12 GB): (addr >> 32) in {1, 2} iff ((addr >> 32) - 1) >> 1 == 0.
+   win_bits == 16: 16 GB  [4 GB, 20 GB): (addr >> 32) in {1..4} iff ((addr >> 32) - 1) >> 2 == 0.
+   win_bits == 12: 12 GB  [0, 12 GB):    (addr >> 32) in {0..2} iff ((addr >> 32) + 1) >> 2 == 0.
+   win_bits 30..40: 2^win_bits [0, 2^win_bits). */
 static void put_win_check(Emit *e, int dst, int addr, int win_bits) {
-    if (win_bits == 12) {
+    if (win_bits == 8 || win_bits == 16) {
+        put(e, UBFM_X(dst, addr, 32, 63));
+        put(e, 0xd1000400u | (uint32_t)dst << 5 | (uint32_t)dst); /* sub dst, dst, #1 */
+        put(e, UBFM_X(dst, dst, win_bits == 8 ? 1u : 2u, 63));
+    } else if (win_bits == 12) {
         put(e, UBFM_X(dst, addr, 32, 63));
         put(e, 0x91000400u | (uint32_t)dst << 5 | (uint32_t)dst); /* add dst, dst, #1 */
         put(e, UBFM_X(dst, dst, 2, 63));

@@ -97,6 +97,7 @@ typedef struct HvStats {
     uint64_t code_protects;   /* pages that became code (every CPU's TLB scanned for writable entries) */
     uint64_t tlb_miss_kind[4]; /* TLB misses: EL0 empty, EL0 other page there, EL1 empty, EL1 other page there */
     uint64_t win_maps, win_misses; /* HV_EL0_WINDOW faults: pages mapped, accesses sent to their TLB path */
+    uint64_t win_pages, win_switches, win_pool_hits, win_pool_misses, win_evicts; /* HV_EL0_WINDOW pool & batch stats */
     uint64_t shared_keeps, shared_kept, shared_bad; /* HV_SHARED_KEEP: switches that kept shared-table entries live, entries kept, checks that found one stale */
     uint64_t stash_stale;     /* process switches that found the stash dropped by a TLBI meanwhile */
     uint64_t slow_why[6];
@@ -331,6 +332,7 @@ typedef struct HvMachine {
     HvCpu *cpus[HV_MAX_CPUS]; /* every CPU, so device and invalidation code can ask them to leave */
     int ncpus;
     HvPerCpu percpu[HV_MAX_CPUS];
+    struct HvWindowPool *win_pool; /* HV_EL0_WINDOW: machine-wide ASID-pinned persistent window pool */
     /* With more than one CPU, only the holder of this runs guest code (a fair
        ticket lock, handed over at every kick and while a CPU sleeps). */
     int big_lock_on;

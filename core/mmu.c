@@ -441,9 +441,8 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
 
 /* TTBR0 changed or an ASID was dropped: only user-half (TTBR0) translations go;
    the kernel's TTBR1 entries stay. */
-void hv_tlb_flush_user(HvCpu *cpu) {
+static void tlb_flush_user_slots(HvCpu *cpu) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
-    hv_window_drop_all(cpu);
     wc_clear_half(cpu->pc_state, 0);
     if (cpu->pc_state) cpu->pc_state->shared_ttbr0 = 0;
     uint32_t n = cpu->nuser_fills;
@@ -464,6 +463,11 @@ void hv_tlb_flush_user(HvCpu *cpu) {
         }
 }
 
+void hv_tlb_flush_user(HvCpu *cpu) {
+    hv_window_drop_all(cpu);
+    tlb_flush_user_slots(cpu);
+}
+
 void hv_tlb_flush_user_all(HvCpu *cpu) {
     hv_tlb_flush_user(cpu);
     hv_tlb_stash_drop(cpu, -1);
@@ -472,13 +476,13 @@ void hv_tlb_flush_user_all(HvCpu *cpu) {
 
 /* A TLBI for a big user range: only the user entries filled since the last
    flush that fall in it (all of them if there were too many to list). */
-void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
-    hv_window_drop_range(cpu, va, len);
+void hv_tlb_flush_user_range_asid(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
+    hv_window_drop_range_asid(cpu, va, len, asid);
     wc_clear_half(cpu->pc_state, 0);
     if (cpu->pc_state) cpu->pc_state->shared_ttbr0 = 0;
     uint32_t n = cpu->nuser_fills;
     if (n > HV_USER_FILLS) {
-        hv_tlb_flush_user(cpu);
+        tlb_flush_user_slots(cpu);
         return;
     }
     if (cpu->m) if (cpu->m->stats_interval) cpu->m->stats.tlb_range_flushes++;
@@ -492,6 +496,10 @@ void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
         uint64_t pg = tag & 0x00ffffffffffffffull & ~(uint64_t)PAGE_MASK;
         if (pg < lo + len && pg + PAGE_MASK + 1 > lo) tlb_empty(cpu, e);
     }
+}
+
+void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
+    hv_tlb_flush_user_range_asid(cpu, va, len, -1);
 }
 
 /* A big range of kernel VAs. A full flush here also dropped every process's entries and both halves of the branch
@@ -530,7 +538,6 @@ void hv_tlb_protect_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
     uint64_t *hint = &ram->whint[(size_t)cpu->index * ram->npages + pg];
     uint64_t h = __atomic_exchange_n(hint, 0, __ATOMIC_SEQ_CST);
     const uint8_t *host_page = ram->host + (pg << HV_TLB_PAGE_BITS);
-    hv_window_protect(cpu, host_page);
     if (cpu->m) if (cpu->m->stats_interval) cpu->m->stats.protect_kind[h & HV_WHINT_MANY ? 2 : h ? 1 : 0]++;
     if (h & HV_WHINT_MANY) {
         hv_tlb_protect_code(cpu, host_page);
@@ -651,7 +658,7 @@ void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
     int kernel = (va >> 55) & 1;
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     hv_ijc_drop_va(cpu, va, asid);
-    if (!kernel) hv_tlb_stash_drop(cpu, asid), hv_window_drop_range(cpu, va, 1);
+    if (!kernel) hv_tlb_stash_drop(cpu, asid), hv_window_drop_range_asid(cpu, va, 1, asid);
     tlb_empty_va_tables(cpu, idx, kernel);
 }
 
@@ -664,7 +671,7 @@ void hv_tlb_flush_va_page_leaf(HvCpu *cpu, uint64_t va, int asid, int leaf) {
     int kernel = (va >> 55) & 1;
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     hv_ijc_drop_va(cpu, va, asid);
-    if (!kernel && cpu->pc_state) stash_drop_va(cpu->pc_state, va, asid), hv_window_drop_range(cpu, va, 1);
+    if (!kernel && cpu->pc_state) stash_drop_va(cpu->pc_state, va, asid), hv_window_drop_range_asid(cpu, va, 1, asid);
     tlb_empty_va_tables(cpu, idx, kernel);
 }
 
@@ -681,7 +688,7 @@ void hv_tlb_flush_va_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid, int 
     uint64_t npages = ((end - first) + PAGE_MASK) >> HV_TLB_PAGE_BITS;
     if (!kernel && cpu->pc_state) {
         stash_drop_range(cpu->pc_state, first, npages, asid);
-        hv_window_drop_range(cpu, first, npages << HV_TLB_PAGE_BITS);
+        hv_window_drop_range_asid(cpu, first, npages << HV_TLB_PAGE_BITS, asid);
     }
     for (uint64_t p = first; p < end; p += 1ull << HV_TLB_PAGE_BITS) {
         if (!leaf) wc_drop_va(cpu, p);
@@ -692,7 +699,8 @@ void hv_tlb_flush_va_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid, int 
 
 void hv_tlb_flush_asid(HvCpu *cpu, uint16_t asid) {
     int cur = current_asid(cpu);
-    if (cur == (int)asid || cur < 0) hv_tlb_flush_user(cpu);
+    hv_window_drop_asid(cpu, cur < 0 ? -1 : (int)asid);
+    if (cur == (int)asid || cur < 0) tlb_flush_user_slots(cpu);
     else wc_clear_half(cpu->pc_state, 0);
     hv_tlb_stash_drop(cpu, (int)asid);
 }
@@ -991,8 +999,9 @@ int hv_tlbi_drop_remote_va_leaf(HvCpu *target, uint64_t va, int asid, int leaf) 
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     /* The window's mapping of the page goes after the TLB slots: its fault handler maps a page only while the slot
        is valid, under the window lock, so a map that read the slot before this is undone here, and one after sees
-       it gone. */
-    if (!kernel) hv_window_drop_range(target, va, 1);
+       it gone. The initiator already dropped matching pool windows; here we drop target's attached window to close
+       any race before target's slots were cleared. */
+    if (!kernel) hv_window_drop_range_cpu(target, va, 1, asid);
     /* Its cached branch targets in the page too: a cache fill checks the TLB
        entry first (hv_ijc_fill_checked), so one after this sees it gone, and one
        during it changed ijc_seq. */
@@ -1042,7 +1051,7 @@ int hv_tlbi_drop_remote_range_leaf(HvCpu *target, uint64_t va, uint64_t npages, 
         }
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (!kernel) hv_window_drop_range(target, va, npages << HV_TLB_PAGE_BITS); /* after the slots, as for one page */
+    if (!kernel) hv_window_drop_range_cpu(target, va, npages << HV_TLB_PAGE_BITS, asid); /* after the slots, as for one page */
     for (uint64_t i = 0; i < npages; i++)
         if (!ijc_drop_va(target, va + (i << HV_TLB_PAGE_BITS), asid, 1)) return -1;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -1703,12 +1712,14 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     uint64_t keep[SHARED_CHUNKS / 64];
     int keeping = 0;
     int verify_now = 0;
+    uint64_t keep_src_ttbr0 = 0;
     /* XNU switches TTBR0 through its empty kernel dummy table (to_l2/tn_l2 == 0) on every context switch:
        ProcA -> dummy -> ProcB. Hold ProcA's shared-region entries across the dummy transition (remembering
        shared_ttbr0 = ProcA), then compare shared_ttbr0 against ProcB when leaving dummy. */
     if (shared_keep_on() && n <= HV_USER_FILLS) {
         if (to_l2 && tn_l2) {
             keeping = shared_chunks(cpu, old, now, keep);
+            keep_src_ttbr0 = keeping ? old : 0;
             p->shared_ttbr0 = 0;
             verify_now = keeping;
         } else if (to_l2 && !tn_l2) {
@@ -1716,6 +1727,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
             p->shared_ttbr0 = keeping ? old : 0;
         } else if (!to_l2 && tn_l2 && p->shared_ttbr0) {
             keeping = shared_chunks(cpu, p->shared_ttbr0, now, keep);
+            keep_src_ttbr0 = keeping ? p->shared_ttbr0 : 0;
             p->shared_ttbr0 = 0;
             verify_now = keeping;
         } else {
@@ -1747,8 +1759,8 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     }
     if (s) s->n = k;
     cpu->nuser_fills = nkept;
-    if (keeping) hv_window_drop_except(cpu, SHARED_LO, keep, SHARED_CHUNKS);
-    else hv_window_drop_all(cpu);
+    int new_is_real = granule_bits((cpu->tcr_el1 >> 14) & 3, 0) == 14 ? (tn_l2 != 0) : (now != 0);
+    hv_window_switch(cpu, old, now, new_is_real, keep_src_ttbr0, SHARED_LO, keeping ? keep : NULL, SHARED_CHUNKS);
     if (keeping && m->stats_interval) m->stats.shared_keeps++, m->stats.shared_kept += nkept;
 
     for (int i = 0; i < HV_STASHES; i++) {

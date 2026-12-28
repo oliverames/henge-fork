@@ -399,6 +399,7 @@ retry_translate:
         m->stats.code_protects++;
         for (int i = 0; i < m->ncpus; i++) /* in every CPU's TLB, or a write from another CPU goes unnoticed */
             if (m->cpus[i]) hv_tlb_protect_code_page(m->cpus[i], ram, pg);
+        hv_window_protect(cpu, ram->host + (pg << HV_TLB_PAGE_BITS));
     }
     uint32_t wseq = __atomic_load_n(&ram->write_seq[pg], __ATOMIC_ACQUIRE);
     gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
@@ -1017,8 +1018,13 @@ static void print_stats(HvCpu *cpu, int force) {
                     (double)(s->shared_bad - last.shared_bad));
         if (hv_window_enabled() || s->win_maps != last.win_maps || s->win_misses != last.win_misses) {
             double el0_ref = RATE(refill_map[0][0]) + RATE(refill_map[0][1]) + RATE(refill_map[0][2]);
-            fprintf(stderr, "  el0 window faults/s: mapped %.0f, fallback %.0f (maps/el0-refills %.2f)\n",
-                    RATE(win_maps), RATE(win_misses), el0_ref > 0 ? RATE(win_maps) / el0_ref : 0.0);
+            double maps_d = (double)(s->win_maps - last.win_maps);
+            double sw_d = (double)(s->win_switches - last.win_switches);
+            fprintf(stderr, "  el0 window faults/s: mapped %.0f (%.1f pg/fault), fallback %.0f (maps/el0-refills %.2f); pool %.0f/s (%.0f%% hit, %.0f evicts/s)\n",
+                    RATE(win_maps), maps_d > 0 ? (double)(s->win_pages - last.win_pages) / maps_d : 0.0,
+                    RATE(win_misses), el0_ref > 0 ? RATE(win_maps) / el0_ref : 0.0,
+                    RATE(win_switches), sw_d > 0 ? 100.0 * (double)(s->win_pool_hits - last.win_pool_hits) / sw_d : 0.0,
+                    RATE(win_evicts));
         }
         fprintf(stderr, "  tlb misses K/s: el0 empty %.0f el0 conflict %.0f el1 empty %.0f el1 conflict %.0f\n",
                 RATE(tlb_miss_kind[0]) / 1e3, RATE(tlb_miss_kind[1]) / 1e3, RATE(tlb_miss_kind[2]) / 1e3, RATE(tlb_miss_kind[3]) / 1e3);

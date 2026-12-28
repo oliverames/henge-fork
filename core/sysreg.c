@@ -365,10 +365,11 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
             if (!shift) cpu->m->stats.flush_why[6]++, hv_tlb_flush(cpu);
             else if ((va >> 55) & 1) hv_tlb_flush_kernel_range(cpu, va, len);
             else {
-                hv_tlb_flush_user_range(cpu, va, len);
-                hv_tlb_stash_drop(cpu, all_asids ? -1 : (int)(xt >> 48));
+                int asid = all_asids ? -1 : (int)(xt >> 48);
+                hv_tlb_flush_user_range_asid(cpu, va, len, asid);
+                hv_tlb_stash_drop(cpu, asid);
                 cpu->m->stats.reset_why[7]++;
-                hv_ijc_drop_range(cpu, va, len, all_asids ? -1 : (int)(xt >> 48));
+                hv_ijc_drop_range(cpu, va, len, asid);
             }
         } else {
             int leaf = (op2 == 5 || op2 == 7);
