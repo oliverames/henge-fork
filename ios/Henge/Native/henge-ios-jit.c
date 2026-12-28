@@ -546,7 +546,7 @@ static void henge_ios_hold_high(void)
     }
 }
 
-static void henge_ios_release_high_hold(void)
+HENGE_EXPORT void henge_ios_release_high_hold(void)
 {
     if (g_high_hold_given) return;
     for (int i = 0; i < 3; i++)
@@ -554,14 +554,6 @@ static void henge_ios_release_high_hold(void)
             vm_deallocate(mach_task_self(), g_high_hold[i], (vm_size_t)g_high_parts[i].bytes);
             g_high_hold[i] = 0;
         }
-}
-
-/* Frees the high address-space holds before guest RAM is sized, so the largest mapping reflects the room the
-   guest can actually get. Only when nothing has been handed the holds yet (before a Mac app's allocators take
-   them, and before QEMU starts): once given, the holds are the app's and must stay. */
-HENGE_EXPORT void henge_ios_release_high_room_for_sizing(void)
-{
-    henge_ios_release_high_hold();
 }
 
 /* The held blocks, once, for the translation layer to place large reservations in (they stay held: those are mapped
@@ -1018,7 +1010,7 @@ HengeDualMapping henge_ios_jit_allocate(size_t bytes)
     return henge_ios_jit_allocate_real(bytes);
 }
 int henge_ios_take_high_room(void **base, size_t *bytes) { (void)base, (void)bytes; return 0; }
-void henge_ios_release_high_room_for_sizing(void) {}
+void henge_ios_release_high_hold(void) {}
 bool henge_ios_jit_prewarm(size_t bytes) { (void)bytes; return false; }
 void henge_ios_jit_prewarm_allow_retry(void) {}
 bool henge_ios_jit_prewarm_self(size_t bytes) { (void)bytes; return false; }

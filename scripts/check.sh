@@ -12,7 +12,7 @@ TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 
 run "JIT script protocol tests (node)" node tests/test_henge_jit_script.js
 dt_fixup() {
-  "${CC:-cc}" -std=gnu11 -O1 -pthread -Ihost tests/test_dt_fixup.c host/dt_fixup.c -o "$TMP/test_dt_fixup" && "$TMP/test_dt_fixup" > "$TMP/dt.log" 2>&1 || { tail -20 "$TMP/dt.log"; return 1; }
+  "${CC:-cc}" -std=gnu11 -O1 -pthread -Ihost -Idevices tests/test_dt_fixup.c host/dt_fixup.c devices/platform.c devices/serial.c -o "$TMP/test_dt_fixup" && "$TMP/test_dt_fixup" > "$TMP/dt.log" 2>&1 || { tail -20 "$TMP/dt.log"; return 1; }
 }
 run "device tree identity rewrite" dt_fixup
 run "JSON files parse" python3 -c 'import json,subprocess,sys; [json.load(open(f)) for f in subprocess.check_output(["git","ls-files","*.json"],text=True).split()]'

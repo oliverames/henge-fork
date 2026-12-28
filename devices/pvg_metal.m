@@ -56,6 +56,7 @@ static int cursor_scale(const uint8_t *page, uint32_t width) {
 
 #include "pvg_lite.h"
 #include "metallib.h"
+#include "pvg_hash.h"
 
 #if !TARGET_OS_IPHONE
 #import <CoreGraphics/CoreGraphics.h>
@@ -1563,18 +1564,7 @@ static IOSurfaceRef make_iosurface(HvObject *to, const uint8_t *desc, uint64_t a
     return made;
 }
 
-/* A sample of every 64th byte, to tell cheaply whether pixels changed. */
-static uint64_t hash_bytes(const uint8_t *from, uint64_t len) {
-    uint64_t hash = 0xcbf29ce484222325ull;
-    for (uint64_t i = 0; i + 8 <= len; i += 64) {
-        uint64_t v;
-        memcpy(&v, from + i, 8);
-        hash = (hash ^ v) * 0x100000001b3ull;
-    }
-    return hash;
-}
-
-static uint64_t guest_hash(HvObject *s) { return hash_bytes(s->mapped + s->first, s->alloc); }
+static uint64_t guest_hash(HvObject *s) { return hv_pvg_hash_bytes(s->mapped + s->first, s->alloc); }
 
 /* Plane i of a multi-plane surface in the guest's memory, or 0 bytes if its layout does not fit the allocation, which
    newSurface made sure is mapped from first on. */
@@ -1596,7 +1586,7 @@ static void sync_iosurface(HvObject *s) {
     uint64_t *have = s->shared_hashes ? (uint64_t *)s->shared_hashes.mutableBytes : s->plane_hash;
     if (by_plane) {
         for (uint32_t i = 0; i < s->plane_count && i < 4; i++) {
-            hashes[i] = hash_bytes(plane_at(s, i), plane_bytes(s, i));
+            hashes[i] = hv_pvg_hash_bytes(plane_at(s, i), plane_bytes(s, i));
             if (hashes[i] != have[i]) changed |= 1u << i;
         }
         if (!changed) return;
@@ -1676,7 +1666,7 @@ static void sync_iosurface_to_guest(HvObject *s) {
             size_t bytes = MIN((size_t)dst_row, src_row);
             for (size_t y = 0; y < rows; y++)
                 memcpy(to + dst_off + y * dst_row, src + y * src_row, bytes);
-            have[i] = hash_bytes(plane_at(s, i), plane_bytes(s, i));
+            have[i] = hv_pvg_hash_bytes(plane_at(s, i), plane_bytes(s, i));
         }
     } else {
         const uint8_t *base = IOSurfaceGetBaseAddress(s->iosurface);

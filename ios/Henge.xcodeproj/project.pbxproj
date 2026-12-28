@@ -51,6 +51,7 @@
 		ABA15BD97286B8309F446B2E /* DisplayRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10C63E3DA2C0CDB58C4916B6 /* DisplayRouter.swift */; };
 		AC7041EF7630AD1A9B242334 /* LICENSE-idevice-MIT.txt in Resources */ = {isa = PBXBuildFile; fileRef = 5CE24771D31A949AC21DA76F /* LICENSE-idevice-MIT.txt */; };
 		AE389525FC41454538946D31 /* RSDPortResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30CCFCC8CAC8AA6027F13D51 /* RSDPortResolver.swift */; };
+		B0E3782F5277FD3C8056DF47 /* VirtualMac.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B739A61498E0ECB101BDF6B /* VirtualMac.swift */; };
 		B140FFA37E63B5B805C8AF36 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = 8E193EBCC4426989933FE722 /* AppIcon.icon */; };
 		B26CDE7687F34B82593806CB /* RangedDownload.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8CD434100531EF349A2BE04 /* RangedDownload.swift */; };
 		B3F6BD9D674FD16A0F95621F /* Autopilot.swift in Sources */ = {isa = PBXBuildFile; fileRef = A17CD4DF57D36DE39932CF8E /* Autopilot.swift */; };
@@ -60,6 +61,7 @@
 		BB8B82FF2C8DFE8D6FC31D6C /* RemotePairingChoice.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB20CF4CD925E71B7003B291 /* RemotePairingChoice.swift */; };
 		C0C00E8EBEDE33490B794F85 /* JITNetworkAdvice.swift in Sources */ = {isa = PBXBuildFile; fileRef = 027CFD5D21F5081DFFADD45F /* JITNetworkAdvice.swift */; };
 		C11C789FC53D493212E1A1D7 /* MacSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DFB7FBB3622E84F6E9ED4CF /* MacSettingsView.swift */; };
+		C2492AB6661F01EDBCEF3697 /* AccountCompatibility.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A20B1B0732DCD31C36D6AF4 /* AccountCompatibility.swift */; };
 		C43BE704423F5A5490F3AB84 /* DisplayTargetSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34705E8C24BDDB869764A2D0 /* DisplayTargetSelection.swift */; };
 		CCFE0E132151FA6639DC9439 /* InstantResume.swift in Sources */ = {isa = PBXBuildFile; fileRef = 318099265D35CCEA979A920D /* InstantResume.swift */; };
 		D44A0F05EFA78FFABA131118 /* henge-jit.js in Resources */ = {isa = PBXBuildFile; fileRef = D21C670A3670007F9B0F70E4 /* henge-jit.js */; };
@@ -111,6 +113,7 @@
 		17E401589FEECCFCAB760BB5 /* henge-tl.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "henge-tl.c"; sourceTree = "<group>"; };
 		1ECD0ED7C262A97EDC7F4F43 /* henge-ios-jit.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "henge-ios-jit.c"; sourceTree = "<group>"; };
 		21A03D1AB3231060AC5DBB17 /* LegacyExternalDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LegacyExternalDisplay.swift; sourceTree = "<group>"; };
+		2B739A61498E0ECB101BDF6B /* VirtualMac.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VirtualMac.swift; sourceTree = "<group>"; };
 		2C267D27F802A9A83E5D624A /* henge-vm.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "henge-vm.c"; sourceTree = "<group>"; };
 		2E431CB130CFE32DDD88978F /* HengeLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HengeLog.swift; sourceTree = "<group>"; };
 		30CCFCC8CAC8AA6027F13D51 /* RSDPortResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSDPortResolver.swift; sourceTree = "<group>"; };
@@ -130,6 +133,7 @@
 		5CE24771D31A949AC21DA76F /* LICENSE-idevice-MIT.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "LICENSE-idevice-MIT.txt"; sourceTree = "<group>"; };
 		6347741B04C5FA876E4EB674 /* PhysicalMouseButtons.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhysicalMouseButtons.swift; sourceTree = "<group>"; };
 		69CA2EA2FD7E00A0A82B45C0 /* tcg-apple-jit.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "tcg-apple-jit.h"; sourceTree = "<group>"; };
+		6A20B1B0732DCD31C36D6AF4 /* AccountCompatibility.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountCompatibility.swift; sourceTree = "<group>"; };
 		6AAD00C76B550A4E173F1600 /* MacScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacScreen.swift; sourceTree = "<group>"; };
 		6CF3B5232759C987D49B9BDA /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		6DFB7FBB3622E84F6E9ED4CF /* MacSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacSettingsView.swift; sourceTree = "<group>"; };
@@ -233,6 +237,7 @@
 		9CDECB30F9419E802C22C6FC /* Henge */ = {
 			isa = PBXGroup;
 			children = (
+				6A20B1B0732DCD31C36D6AF4 /* AccountCompatibility.swift */,
 				8E193EBCC4426989933FE722 /* AppIcon.icon */,
 				9BE904F1491A24361E07A9B5 /* Assets.xcassets */,
 				A17CD4DF57D36DE39932CF8E /* Autopilot.swift */,
@@ -275,6 +280,7 @@
 				7C6DBCD964DFF71DDC7E0018 /* StoppedMacView.swift */,
 				6CF3B5232759C987D49B9BDA /* Theme.swift */,
 				070B106508162613180EB014 /* Trackpad.swift */,
+				2B739A61498E0ECB101BDF6B /* VirtualMac.swift */,
 				D2D90A50D8A7FE29C1B15166 /* VolumeClicks.swift */,
 				FA15D647654125B58380BA4D /* JIT */,
 				2DF78E8CFF623DF95C71DFD0 /* Native */,
@@ -503,6 +509,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				C2492AB6661F01EDBCEF3697 /* AccountCompatibility.swift in Sources */,
 				B3F6BD9D674FD16A0F95621F /* Autopilot.swift in Sources */,
 				68AF8EACC2866384123E8037 /* BootDisplay.swift in Sources */,
 				DDEAA579961CA60877686048 /* BootROM.swift in Sources */,
@@ -551,6 +558,7 @@
 				3412FBC0FA733B93AD6248E3 /* TXMDetection.swift in Sources */,
 				3E8FCB32258B673AA3EE0497 /* Theme.swift in Sources */,
 				DAE4D44797FB6964F14E3534 /* Trackpad.swift in Sources */,
+				B0E3782F5277FD3C8056DF47 /* VirtualMac.swift in Sources */,
 				94655015B1D114710B0EBA7B /* VolumeClicks.swift in Sources */,
 				4BB8ADAB8EFB7213BEC61CF2 /* henge-brk.S in Sources */,
 				9AA445A3E92DB6F305AED656 /* henge-ios-jit.c in Sources */,
