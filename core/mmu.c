@@ -449,295 +449,8 @@ static inline void note_kernel_fill(HvCpu *cpu, uint16_t code) {
     if (cpu->nkernel_fills <= HV_KERNEL_FILLS) cpu->nkernel_fills++;
 }
 
-/* ---- Fast L1d-checked cross-page chaining generations (kern_xgen & shared_xgen) ---- */
-static inline void xgen_lock(HvMachine *m) {
-    while (atomic_exchange_explicit(&m->xgen_lock, 1u, memory_order_acquire))
-        while (atomic_load_explicit(&m->xgen_lock, memory_order_relaxed)) __asm__ volatile("yield");
-}
-static inline void xgen_unlock(HvMachine *m) {
-    atomic_store_explicit(&m->xgen_lock, 0u, memory_order_release);
-}
-
-static inline int kern_xpages_hits(const HvMachine *m, uint64_t va, uint64_t npages) {
-    if (!m || !__atomic_load_n(&m->kern_xgen, __ATOMIC_RELAXED)) return 0;
-    if (npages >= 65536) return 1;
-    uint64_t pg0 = va >> HV_TLB_PAGE_BITS;
-    for (uint64_t i = 0; i < npages; i++) {
-        uint32_t h = (uint32_t)((pg0 + i) & 65535u);
-        if ((__atomic_load_n(&m->kern_xpages[h >> 6], __ATOMIC_RELAXED) >> (h & 63)) & 1ull) return 1;
-    }
-    return 0;
-}
-
-static void kern_xgen_bump_all(HvMachine *m) {
-    if (!m) return;
-    xgen_lock(m);
-    uint32_t g = m->kern_xgen;
-    uint32_t ng = (g && g < 4095u) ? g + 1u : 0u;
-    __atomic_store_n(&m->kern_xgen, ng, __ATOMIC_SEQ_CST);
-    for (int i = 0; i < 1024; i++) m->kern_xpages[i] = 0;
-    for (int i = 0; i < m->ncpus; i++) {
-        HvCpu *c = m->cpus[i];
-        if (!c) continue;
-        if (__atomic_load_n(&c->kern_xgen, __ATOMIC_RELAXED))
-            __atomic_store_n(&c->kern_xgen, ng, __ATOMIC_RELEASE);
-    }
-    xgen_unlock(m);
-}
-
-static void kern_xgen_on_flush(HvCpu *cpu) {
-    HvMachine *m = cpu->m;
-    if (!m) return;
-    __atomic_store_n(&cpu->shared_xgen, 0u, __ATOMIC_RELEASE);
-    xgen_lock(m);
-    if (!(cpu->sctlr_el1 & 1u)) {
-        __atomic_store_n(&cpu->kern_xgen, 0u, __ATOMIC_RELEASE);
-        xgen_unlock(m);
-        return;
-    }
-    uint32_t g = m->kern_xgen;
-    if (g && cpu->ttbr1_el1 == m->kern_xgen_ttbr1 && cpu->tcr_el1 == m->kern_xgen_tcr &&
-        cpu->mair_el1 == m->kern_xgen_mair) {
-        uint32_t cg = __atomic_load_n(&cpu->kern_xgen, __ATOMIC_RELAXED);
-        if (!cg || cg < g) {
-            /* Secondary CPU turning MMU on, or catching up after another CPU already bumped m->kern_xgen
-               during a broadcast TLBI VMALLE1IS: join active gen without bumping a second time. */
-            __atomic_store_n(&cpu->kern_xgen, g, __ATOMIC_RELEASE);
-        } else {
-            uint32_t ng = g < 4095u ? g + 1u : 0u;
-            __atomic_store_n(&m->kern_xgen, ng, __ATOMIC_SEQ_CST);
-            for (int i = 0; i < 1024; i++) m->kern_xpages[i] = 0;
-            __atomic_store_n(&cpu->kern_xgen, ng, __ATOMIC_RELEASE);
-        }
-    } else {
-        uint32_t ng = g < 4095u ? g + 1u : 0u;
-        m->kern_xgen_ttbr1 = cpu->ttbr1_el1;
-        m->kern_xgen_tcr = cpu->tcr_el1;
-        m->kern_xgen_mair = cpu->mair_el1;
-        for (int i = 0; i < 1024; i++) m->kern_xpages[i] = 0;
-        __atomic_store_n(&m->kern_xgen, ng, __ATOMIC_SEQ_CST);
-        for (int i = 0; i < m->ncpus; i++) {
-            HvCpu *c = m->cpus[i];
-            if (!c || c == cpu) continue;
-            if (!(c->sctlr_el1 & 1u) || c->ttbr1_el1 != m->kern_xgen_ttbr1 ||
-                c->tcr_el1 != m->kern_xgen_tcr || c->mair_el1 != m->kern_xgen_mair)
-                __atomic_store_n(&c->kern_xgen, 0u, __ATOMIC_RELEASE);
-        }
-        __atomic_store_n(&cpu->kern_xgen, ng, __ATOMIC_RELEASE);
-    }
-    xgen_unlock(m);
-}
-
-static inline int sx_avail_hits(const HvMachine *m, uint64_t va, uint64_t len) {
-    if (!m || !len || !__atomic_load_n(&m->sx_gen, __ATOMIC_RELAXED)) return 0;
-    uint64_t lo = va & 0x00ffffffffffffffull;
-    uint64_t shi = SHARED_LO + ((uint64_t)SHARED_CHUNKS << 25);
-    if (lo >= shi) return 0;
-    uint64_t hi = (len >= shi - lo) ? shi : lo + len;
-    if (hi <= SHARED_LO) return 0;
-    if (lo < SHARED_LO) lo = SHARED_LO;
-    uint32_t c0 = (uint32_t)((lo - SHARED_LO) >> 25);
-    uint32_t c1 = (uint32_t)((hi - 1 - SHARED_LO) >> 25);
-    for (uint32_t c = c0; c <= c1; c++)
-        if ((__atomic_load_n(&m->sx_avail[c >> 6], __ATOMIC_RELAXED) >> (c & 63)) & 1ull) return 1;
-    return 0;
-}
-
-static void sx_gen_bump(HvMachine *m) {
-    if (!m) return;
-    xgen_lock(m);
-    uint32_t g = m->sx_gen;
-    if (g) {
-        uint32_t ng = g < 4095u ? g + 1u : 0u;
-        __atomic_store_n(&m->sx_gen, ng, __ATOMIC_SEQ_CST);
-        for (int i = 0; i < m->ncpus; i++)
-            if (m->cpus[i]) __atomic_store_n(&m->cpus[i]->shared_xgen, 0u, __ATOMIC_RELEASE);
-    }
-    xgen_unlock(m);
-}
-
-static void ux_invalidate_asid(HvMachine *m, int asid) {
-    if (!m) return;
-    xgen_lock(m);
-    if (asid < 0) {
-        for (int i = 0; i < HV_UX_SLOTS; i++) {
-            m->ux_tab[i].gen = 0;
-            m->ux_tab[i].ttbr0_base = 0;
-        }
-        for (int i = 0; i < 1024; i++) m->ux_pages[i] = 0;
-        for (int i = 0; i < m->ncpus; i++)
-            if (m->cpus[i]) __atomic_store_n(&m->cpus[i]->user_xgen, 0u, __ATOMIC_RELEASE);
-    } else {
-        for (int i = 0; i < HV_UX_SLOTS; i++) {
-            if (m->ux_tab[i].gen && m->ux_tab[i].asid == (uint16_t)asid) {
-                uint32_t dead = m->ux_tab[i].gen;
-                m->ux_tab[i].gen = 0;
-                m->ux_tab[i].ttbr0_base = 0;
-                for (int j = 0; j < m->ncpus; j++) {
-                    HvCpu *c = m->cpus[j];
-                    if (c && __atomic_load_n(&c->user_xgen, __ATOMIC_RELAXED) == dead)
-                        __atomic_store_n(&c->user_xgen, 0u, __ATOMIC_RELEASE);
-                }
-            }
-        }
-        for (int j = 0; j < m->ncpus; j++) {
-            HvCpu *c = m->cpus[j];
-            if (c && (int)(__atomic_load_n(&c->ttbr0_el1, __ATOMIC_RELAXED) >> 48) == asid)
-                __atomic_store_n(&c->user_xgen, 0u, __ATOMIC_RELEASE);
-        }
-    }
-    xgen_unlock(m);
-}
-
-static inline void ux_on_user_tlbi_va(HvMachine *m, uint64_t va, int asid) {
-    if (!m) return;
-    uint32_t h = (uint32_t)((va >> HV_TLB_PAGE_BITS) & 65535u);
-    if (!(__atomic_load_n(&m->ux_pages[h >> 6], __ATOMIC_ACQUIRE) & (1ull << (h & 63)))) return;
-    ux_invalidate_asid(m, asid);
-}
-
-static inline void ux_on_user_tlbi_range(HvMachine *m, uint64_t first, uint64_t npages, int asid) {
-    if (!m || !npages) return;
-    if (npages > 256u) {
-        ux_invalidate_asid(m, asid);
-        return;
-    }
-    for (uint64_t k = 0; k < npages; k++) {
-        uint32_t h = (uint32_t)(((first >> HV_TLB_PAGE_BITS) + k) & 65535u);
-        if (__atomic_load_n(&m->ux_pages[h >> 6], __ATOMIC_ACQUIRE) & (1ull << (h & 63))) {
-            ux_invalidate_asid(m, asid);
-            return;
-        }
-    }
-}
-
-static void ux_on_switch(HvCpu *cpu, uint64_t now) {
-    __atomic_store_n(&cpu->user_xgen, 0u, __ATOMIC_RELEASE);
-    HvMachine *m = cpu->m;
-    if (!m || !(cpu->sctlr_el1 & 1u) || ((cpu->tcr_el1 >> 22) & 1u)) return;
-    uint64_t base = now & 0x0000ffffffffffffull;
-    if (!base) return;
-    uint16_t asid = (uint16_t)(now >> 48);
-    uint64_t tcr = cpu->tcr_el1, mair = cpu->mair_el1;
-    uint32_t found = 0;
-    xgen_lock(m);
-    for (int i = 0; i < HV_UX_SLOTS; i++) {
-        if (m->ux_tab[i].gen && m->ux_tab[i].ttbr0_base == base && m->ux_tab[i].asid == asid &&
-            m->ux_tab[i].tcr == tcr && m->ux_tab[i].mair == mair) {
-            found = m->ux_tab[i].gen;
-            break;
-        }
-    }
-    if (found) __atomic_store_n(&cpu->user_xgen, found, __ATOMIC_RELEASE);
-    xgen_unlock(m);
-}
-
-static uint32_t ux_lookup_or_assign(HvCpu *cpu) {
-    HvMachine *m = cpu->m;
-    if (!m || !(cpu->sctlr_el1 & 1u) || ((cpu->tcr_el1 >> 22) & 1u)) return 0;
-    uint64_t ttbr0 = __atomic_load_n(&cpu->ttbr0_el1, __ATOMIC_ACQUIRE);
-    uint64_t base = ttbr0 & 0x0000ffffffffffffull;
-    if (!base) return 0;
-    uint16_t asid = (uint16_t)(ttbr0 >> 48);
-    uint64_t tcr = cpu->tcr_el1, mair = cpu->mair_el1;
-    uint32_t gen = 0;
-    xgen_lock(m);
-    int empty = -1;
-    for (int i = 0; i < HV_UX_SLOTS; i++) {
-        if (m->ux_tab[i].gen && m->ux_tab[i].ttbr0_base == base && m->ux_tab[i].asid == asid &&
-            m->ux_tab[i].tcr == tcr && m->ux_tab[i].mair == mair) {
-            gen = m->ux_tab[i].gen;
-            break;
-        }
-        if (!m->ux_tab[i].gen && empty < 0) empty = i;
-    }
-    if (!gen && m->ux_next < 4095u) {
-        int slot = empty >= 0 ? empty : (int)(m->ux_clock++ & (HV_UX_SLOTS - 1));
-        if (m->ux_tab[slot].gen) {
-            uint32_t dead = m->ux_tab[slot].gen;
-            for (int j = 0; j < m->ncpus; j++) {
-                HvCpu *c = m->cpus[j];
-                if (c && __atomic_load_n(&c->user_xgen, __ATOMIC_RELAXED) == dead)
-                    __atomic_store_n(&c->user_xgen, 0u, __ATOMIC_RELEASE);
-            }
-        }
-        gen = ++m->ux_next;
-        m->ux_tab[slot].ttbr0_base = base;
-        m->ux_tab[slot].tcr = tcr;
-        m->ux_tab[slot].mair = mair;
-        m->ux_tab[slot].asid = asid;
-        m->ux_tab[slot].gen = gen;
-    }
-    if (gen) __atomic_store_n(&cpu->user_xgen, gen, __ATOMIC_RELEASE);
-    xgen_unlock(m);
-    return gen;
-}
-
-int hv_xgen_prepare(HvCpu *cpu, uint64_t block_va, uint64_t target, int el1, uint32_t *gen_out) {
-    if (!cpu || !cpu->m || !gen_out) return 0;
-    HvMachine *m = cpu->m;
-    if (el1) {
-        if (!((block_va >> 55) & 1u) || !((target >> 55) & 1u) || !(cpu->sctlr_el1 & 1u)) return 0;
-        uint32_t g = __atomic_load_n(&cpu->kern_xgen, __ATOMIC_ACQUIRE);
-        if (!g || g > 4095u || g != __atomic_load_n(&m->kern_xgen, __ATOMIC_ACQUIRE)) return 0;
-        uint32_t h = (uint32_t)((target >> HV_TLB_PAGE_BITS) & 65535u);
-        uint64_t bit = 1ull << (h & 63);
-        if (!(__atomic_load_n(&m->kern_xpages[h >> 6], __ATOMIC_RELAXED) & bit))
-            __atomic_fetch_or(&m->kern_xpages[h >> 6], bit, __ATOMIC_SEQ_CST);
-        else
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if (g != __atomic_load_n(&m->kern_xgen, __ATOMIC_ACQUIRE) ||
-            g != __atomic_load_n(&cpu->kern_xgen, __ATOMIC_ACQUIRE))
-            return 0;
-        *gen_out = g;
-        return 2;
-    }
-    if (((block_va >> 55) & 1u) || ((target >> 55) & 1u) || !(cpu->sctlr_el1 & 1u)) return 0;
-    uint64_t bva = block_va & 0x00ffffffffffffffull;
-    uint64_t tva = target & 0x00ffffffffffffffull;
-    uint64_t shi = SHARED_LO + ((uint64_t)SHARED_CHUNKS << 25);
-    if (bva >= SHARED_LO && bva < shi && tva >= SHARED_LO && tva < shi) {
-        uint32_t g = __atomic_load_n(&cpu->shared_xgen, __ATOMIC_ACQUIRE);
-        if (g && g <= 4095u && g == __atomic_load_n(&m->sx_gen, __ATOMIC_ACQUIRE)) {
-            uint32_t c = (uint32_t)((tva - SHARED_LO) >> 25);
-            if ((__atomic_load_n(&m->sx_avail[c >> 6], __ATOMIC_ACQUIRE) >> (c & 63)) & 1ull) {
-                *gen_out = g;
-                return 3;
-            }
-        }
-    }
-    uint32_t g = __atomic_load_n(&cpu->user_xgen, __ATOMIC_ACQUIRE);
-    if (!g) g = ux_lookup_or_assign(cpu);
-    if (!g || g > 4095u) return 0;
-    uint32_t h = (uint32_t)((target >> HV_TLB_PAGE_BITS) & 65535u);
-    uint64_t bit = 1ull << (h & 63);
-    if (!(__atomic_load_n(&m->ux_pages[h >> 6], __ATOMIC_RELAXED) & bit))
-        __atomic_fetch_or(&m->ux_pages[h >> 6], bit, __ATOMIC_SEQ_CST);
-    else
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (g != __atomic_load_n(&cpu->user_xgen, __ATOMIC_ACQUIRE)) return 0;
-    *gen_out = g;
-    return 4;
-}
-
-int hv_xgen_still_valid(HvCpu *cpu, int xkind, uint32_t gen) {
-    if (!cpu || !cpu->m || !gen) return 0;
-    HvMachine *m = cpu->m;
-    if (xkind == 2)
-        return __atomic_load_n(&cpu->kern_xgen, __ATOMIC_ACQUIRE) == gen &&
-               __atomic_load_n(&m->kern_xgen, __ATOMIC_ACQUIRE) == gen;
-    if (xkind == 3)
-        return __atomic_load_n(&cpu->shared_xgen, __ATOMIC_ACQUIRE) == gen &&
-               __atomic_load_n(&m->sx_gen, __ATOMIC_ACQUIRE) == gen;
-    if (xkind == 4)
-        return __atomic_load_n(&cpu->user_xgen, __ATOMIC_ACQUIRE) == gen;
-    return 0;
-}
-
 void hv_tlb_flush(HvCpu *cpu) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
-    kern_xgen_on_flush(cpu);
-    ux_invalidate_asid(cpu->m, -1);
     hv_window_drop_all(cpu);
     wc_clear_all(cpu->pc_state);
     sp_tlb_clear_all(cpu);
@@ -1058,8 +771,6 @@ static void tlb_flush_user_slots(HvCpu *cpu) {
     wc_clear_half(cpu->pc_state, 0);
     sp_tlb_clear_half(cpu, 0);
     cpu->ijc_shared_salt = 0;
-    __atomic_store_n(&cpu->shared_xgen, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&cpu->user_xgen, 0u, __ATOMIC_RELEASE);
     if (cpu->pc_state) {
         cpu->pc_state->shared_ttbr0 = 0;
         cpu->pc_state->shared_ijc_seed_ttbr0 = 0;
@@ -1110,8 +821,6 @@ void hv_tlb_flush_user_range_asid(HvCpu *cpu, uint64_t va, uint64_t len, int asi
     int hits_shared = !len || lo + len < lo ||
                       (lo < SHARED_LO + ((uint64_t)SHARED_CHUNKS << 25) && lo + len > SHARED_LO);
     if (cpu->pc_state && hits_shared) cpu->pc_state->shared_ttbr0 = 0;
-    if (cpu->m && sx_avail_hits(cpu->m, va, len)) sx_gen_bump(cpu->m);
-    if (cpu->m) ux_invalidate_asid(cpu->m, asid);
     uint32_t n = cpu->nuser_fills, ns = cpu->nshared_fills;
     if (n > HV_USER_FILLS || ns > HV_SHARED_FILLS) {
         tlb_flush_user_slots(cpu);
@@ -1158,7 +867,6 @@ void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
         return;
     }
     uint64_t lo = first & 0x00ffffffffffffffull, hi = (va + len) & 0x00ffffffffffffffull; /* tagged addresses: by the low 56 bits */
-    kern_xgen_bump_all(cpu->m);
     sp_tlb_clear_half(cpu, 1);
     for (int t = 0; t < 4; t++)
         for (uint32_t i = 0; i < HV_TLB_SIZE; i++) {
@@ -1379,11 +1087,6 @@ void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
     /* Tagged addresses may sit in any slot's tag byte, so check by the low 56 bits. */
     wc_drop_va(cpu, va);
     int kernel = (va >> 55) & 1;
-    if (kernel && kern_xpages_hits(cpu->m, va, 1)) kern_xgen_bump_all(cpu->m);
-    else if (!kernel) {
-        if (sx_avail_hits(cpu->m, va, 1)) sx_gen_bump(cpu->m);
-        ux_on_user_tlbi_va(cpu->m, va, asid);
-    }
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     hv_ijc_drop_va(cpu, va, asid);
     if (!kernel) hv_tlb_stash_drop(cpu, asid), hv_window_drop_range_asid(cpu, va, 1, asid);
@@ -1398,11 +1101,6 @@ void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
 static void tlb_flush_va_page_leaf_impl(HvCpu *cpu, uint64_t va, int asid, int leaf, int drop_win) {
     if (!leaf) wc_drop_va(cpu, va);
     int kernel = (va >> 55) & 1;
-    if (kernel && kern_xpages_hits(cpu->m, va, 1)) kern_xgen_bump_all(cpu->m);
-    else if (!kernel) {
-        if (sx_avail_hits(cpu->m, va, 1)) sx_gen_bump(cpu->m);
-        ux_on_user_tlbi_va(cpu->m, va, asid);
-    }
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     hv_ijc_drop_va(cpu, va, asid);
     if (!kernel && cpu->pc_state) {
@@ -1428,11 +1126,6 @@ static void tlb_flush_va_range_impl(HvCpu *cpu, uint64_t va, uint64_t len, int a
     uint64_t first = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
     uint64_t end = va + len;
     uint64_t npages = ((end - first) + PAGE_MASK) >> HV_TLB_PAGE_BITS;
-    if (kernel && kern_xpages_hits(cpu->m, first, npages)) kern_xgen_bump_all(cpu->m);
-    else if (!kernel) {
-        if (sx_avail_hits(cpu->m, first, npages << HV_TLB_PAGE_BITS)) sx_gen_bump(cpu->m);
-        ux_on_user_tlbi_range(cpu->m, first, npages, asid);
-    }
     if (!kernel && cpu->pc_state) {
         stash_drop_range(cpu->pc_state, first, npages, asid);
         if (drop_win && hv_knob[HV_K_EL0WINDOW]) hv_window_drop_range_asid(cpu, first, npages << HV_TLB_PAGE_BITS, asid);
@@ -1451,7 +1144,6 @@ void hv_tlb_flush_va_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid, int 
 
 void hv_tlb_flush_asid(HvCpu *cpu, uint16_t asid) {
     int cur = current_asid(cpu);
-    ux_invalidate_asid(cpu->m, cur < 0 ? -1 : (int)asid);
     hv_window_drop_asid(cpu, cur < 0 ? -1 : (int)asid);
     if (cur == (int)asid || cur < 0) tlb_flush_user_slots(cpu);
     else {
@@ -3747,10 +3439,8 @@ int hv_mmu_match_shared_l2(HvCpu *cpu, uint64_t ttbr0, uint64_t va_lo, uint64_t 
 static void shared_ijc_on_switch(HvCpu *cpu, uint64_t old, uint64_t to_l2, uint64_t ao,
                                  uint64_t tn_l2, uint64_t an, const uint64_t *keep) {
     HvPerCpu *p = cpu->pc_state;
-    HvMachine *m = cpu->m;
     if (!tn_l2) {
         cpu->ijc_shared_salt = 0;
-        __atomic_store_n(&cpu->shared_xgen, 0u, __ATOMIC_RELEASE);
         if (to_l2) p->shared_ijc_seed_ttbr0 = old;
         return;
     }
@@ -3766,64 +3456,9 @@ static void shared_ijc_on_switch(HvCpu *cpu, uint64_t old, uint64_t to_l2, uint6
     HvRam *rn = ram_of(cpu->m, tn_l2 + base_off);
     if (!rn || (tn_l2 + base_off - rn->pa) + span > rn->size) {
         cpu->ijc_shared_salt = 0;
-        __atomic_store_n(&cpu->shared_xgen, 0u, __ATOMIC_RELEASE);
         return;
     }
     const uint64_t *pn = (const uint64_t *)(const void *)(rn->host + (tn_l2 + base_off - rn->pa));
-    /* Machine-wide canonical shared-region cross-page chaining gen (shared_xgen): seed once from the
-       first pair of processes sharing L2 chunks, then verify all sx_avail chunks on each switch. */
-    if (m) {
-        uint32_t sxg = __atomic_load_n(&m->sx_gen, __ATOMIC_ACQUIRE);
-        if (!sxg && src_l2 && src_l2 != tn_l2 && src_attrs == an) {
-            HvRam *ro = ram_of(m, src_l2 + base_off);
-            if (ro && (src_l2 + base_off - ro->pa) + span <= ro->size) {
-                const uint64_t *po = (const uint64_t *)(const void *)(ro->host + (src_l2 + base_off - ro->pa));
-                xgen_lock(m);
-                if (!m->sx_gen) {
-                    uint32_t found = 0;
-                    for (uint32_t w = 0; w < 4; w++) {
-                        uint64_t bits = 0;
-                        for (uint32_t b = 0; b < 64; b++) {
-                            uint32_t c = w * 64u + b;
-                            uint64_t a = __atomic_load_n(&po[c], __ATOMIC_RELAXED);
-                            uint64_t bv = __atomic_load_n(&pn[c], __ATOMIC_RELAXED);
-                            if (a == bv && (a & 3u) == 3u) {
-                                m->sx_l2[c] = a;
-                                bits |= 1ull << b;
-                                found++;
-                            }
-                        }
-                        m->sx_avail[w] = bits;
-                    }
-                    if (found) {
-                        m->sx_attrs = an;
-                        __atomic_store_n(&m->sx_gen, 1u, __ATOMIC_RELEASE);
-                        sxg = 1u;
-                    }
-                } else {
-                    sxg = m->sx_gen;
-                }
-                xgen_unlock(m);
-            }
-        }
-        uint32_t ok_gen = 0;
-        if (sxg && an == m->sx_attrs) {
-            ok_gen = sxg;
-            for (uint32_t w = 0; w < 4 && ok_gen; w++) {
-                uint64_t u = m->sx_avail[w];
-                while (u) {
-                    uint32_t b = (uint32_t)__builtin_ctzll(u);
-                    u &= u - 1;
-                    uint32_t c = w * 64u + b;
-                    if (__atomic_load_n(&pn[c], __ATOMIC_RELAXED) != m->sx_l2[c]) {
-                        ok_gen = 0;
-                        break;
-                    }
-                }
-            }
-        }
-        __atomic_store_n(&cpu->shared_xgen, ok_gen, __ATOMIC_RELEASE);
-    }
     if (!p->shared_ijc_cid) {
         if (src_l2 && src_l2 != tn_l2 && src_attrs == an) {
             HvRam *ro = ram_of(cpu->m, src_l2 + base_off);
@@ -3908,7 +3543,6 @@ static void tlb_switch_user_impl(HvCpu *cpu, uint64_t old, uint64_t now, int win
     }
     walk_begin(cpu, HV_WALK_ANY);
     __atomic_store_n(&cpu->ttbr0_el1, now, __ATOMIC_SEQ_CST);
-    ux_on_switch(cpu, now);
     sp_tlb_clear_half(cpu, 0);
     m->stats.tlb_flushes++;
     uint32_t n = cpu->nuser_fills, ns = cpu->nshared_fills;

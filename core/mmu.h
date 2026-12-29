@@ -32,9 +32,6 @@ typedef struct HvWalk {
 void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out);
 /* Return the host 16 KB L3 table (2048 descriptors, 32 MiB) and hierarchical ap_table for EL0 VA `va`, or NULL. */
 const uint64_t *hv_mmu_el0_l3_table(HvCpu *cpu, uint64_t va, int *ap_table_out);
-/* Prepare/verify fast generation-checked cross-page chaining (returns 2=kern_xgen, 3=shared_xgen, 0=standard iTLB). */
-int hv_xgen_prepare(HvCpu *cpu, uint64_t block_va, uint64_t target, int el1, uint32_t *gen_out);
-int hv_xgen_still_valid(HvCpu *cpu, int xkind, uint32_t gen);
 
 void hv_tlb_flush(HvCpu *cpu);
 void hv_tlb_flush_va(HvCpu *cpu, uint64_t va);

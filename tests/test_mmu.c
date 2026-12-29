@@ -1172,48 +1172,6 @@ int main(void) {
                        (unsigned long long)eb1_ov->tag);
                 failures++;
             }
-            /* Wave 57: kern_xgen preserves gen on kernel data-page TLBI and bumps on targeted code-page TLBI. */
-            hv_tlb_flush(&cpu);
-            uint32_t kg0 = 0;
-            int kk0 = hv_xgen_prepare(&cpu, 0xffffffc080000000ull, 0xffffffc080004000ull, 1, &kg0);
-            hv_tlb_flush_va_page_leaf(&cpu, 0xffffffc080010000ull, -1, 1); /* untargeted kernel data page */
-            int still_ok = hv_xgen_still_valid(&cpu, kk0, kg0);
-            hv_tlb_flush_va_page_leaf(&cpu, 0xffffffc080004000ull, -1, 1); /* targeted kernel code page */
-            int bumped = !hv_xgen_still_valid(&cpu, kk0, kg0);
-            checks += 3;
-            if (kk0 != 2 || !kg0) {
-                printf("  FAIL kern_xgen_prepare returned k=%d g=%u\n", kk0, kg0);
-                failures++;
-            }
-            if (!still_ok) {
-                printf("  FAIL kern_xgen bumped on untargeted kernel data TLBI\n");
-                failures++;
-            }
-            if (!bumped) {
-                printf("  FAIL kern_xgen missed targeted kernel code TLBI\n");
-                failures++;
-            }
-            /* Wave 59: user_xgen covers non-shared EL0 regions (main binary / JSC JIT), survives
-               untargeted user data TLBI, invalidates on targeted user code TLBI, and isolates TTBR0. */
-            uint32_t ug0 = 0;
-            int uk0 = hv_xgen_prepare(&cpu, 0x2000000000ull, 0x2000004000ull, 0, &ug0);
-            hv_tlb_flush_va_page_leaf(&cpu, 0x2000010000ull, (int)(cpu.ttbr0_el1 >> 48), 1); /* untargeted user data page */
-            int u_still_ok = hv_xgen_still_valid(&cpu, uk0, ug0);
-            hv_tlb_flush_va_page_leaf(&cpu, 0x2000004000ull, (int)(cpu.ttbr0_el1 >> 48), 1); /* targeted user code page */
-            int u_bumped = !hv_xgen_still_valid(&cpu, uk0, ug0);
-            checks += 3;
-            if (uk0 != 4 || !ug0) {
-                printf("  FAIL user_xgen_prepare returned k=%d g=%u\n", uk0, ug0);
-                failures++;
-            }
-            if (!u_still_ok) {
-                printf("  FAIL user_xgen bumped on untargeted user data TLBI\n");
-                failures++;
-            }
-            if (!u_bumped) {
-                printf("  FAIL user_xgen missed targeted user code TLBI\n");
-                failures++;
-            }
         }
 
         m.stats_interval = 0;
