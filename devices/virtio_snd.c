@@ -256,6 +256,7 @@ static void take_tx(HvVirtioSnd *d) {
 
 void hv_virtio_snd_poll(HvVirtioSnd *d) {
     if (!d) return;
+    if (!d->running && d->phead == d->ptail && !atomic_load_explicit(&d->host_kick, memory_order_relaxed)) return;
     HvVirtio *v = &d->vio;
     if (atomic_exchange(&d->host_kick, 0) && d->running) { /* the host's audio came back: a new player */
         host_stop(d);

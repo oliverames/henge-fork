@@ -405,10 +405,14 @@ void hv_cpu_wake(HvCpu *cpu) {
     __asm__ volatile("sev" ::: "memory");
     if (cpu->m->stats_interval) cpu->m->stats.kick_src[1]++;
     HvPerCpu *p = cpu->pc_state;
-    pthread_mutex_lock(&p->wake_mu);
-    p->wake_pending = 1;
-    pthread_cond_signal(&p->wake_cv);
-    pthread_mutex_unlock(&p->wake_mu);
+    /* Dekker-paired with p->sleeping set under p->wake_mu in wait_for_interrupt / wait_while_off:
+       skip the mutex and cond_signal syscall on the fast path when the target vCPU is actively running. */
+    __atomic_store_n(&p->wake_pending, 1, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&p->sleeping, __ATOMIC_SEQ_CST), 0)) {
+        pthread_mutex_lock(&p->wake_mu);
+        pthread_cond_signal(&p->wake_cv);
+        pthread_mutex_unlock(&p->wake_mu);
+    }
 }
 
 void hv_machine_kick_all(HvMachine *m) {

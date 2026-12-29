@@ -442,6 +442,9 @@ void hv_vm_destroy(void) {
 
 static void *kicker_thread(void *unused) {
     (void)unused;
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
     uint64_t last_dev_kick = mach_absolute_time();
     while (!atomic_load(&kicker_stopped)) {
         if (m.big_lock_on) {
@@ -453,20 +456,29 @@ static void *kicker_thread(void *unused) {
         uint64_t next_dev_kick = last_dev_kick + 8 * 24000ull; /* 8 ms at 24 MHz */
         uint64_t earliest = next_dev_kick;
         int n = m.ncpus;
+        int any_active = 0;
         for (int i = 0; i < n; i++) {
             HvCpu *c = m.cpus[i];
             if (!c || __atomic_load_n(&c->off, __ATOMIC_RELAXED) || !c->pc_state) continue;
             if (!__atomic_load_n(&c->pc_state->active, __ATOMIC_RELAXED)) continue;
+            any_active = 1;
             uint64_t due = __atomic_load_n(&c->timer_due, __ATOMIC_RELAXED);
             if (due && due < earliest) earliest = due;
         }
-        uint64_t cap = now + 8 * 24000ull;
-        uint64_t wake_at = earliest < cap ? earliest : cap;
-        uint32_t sleep_us = 250;
-        if (wake_at > now) {
-            uint64_t us = (wake_at - now) / 24;
-            if (us > 8000) us = 8000;
-            if (us > sleep_us) sleep_us = (uint32_t)us;
+        uint32_t sleep_us;
+        if (!any_active) {
+            /* All vCPUs are parked in WFI/CPU_OFF and wake directly via hv_cpu_wake or their WFI timeout. */
+            sleep_us = 16000;
+        } else {
+            uint64_t cap = now + 8 * 24000ull;
+            uint64_t wake_at = earliest < cap ? earliest : cap;
+            sleep_us = 1000; /* floor at 1 ms if a timer is already past due to avoid 4 kHz spin */
+            if (wake_at > now) {
+                uint64_t us = (wake_at - now) / 24;
+                if (us > 8000) us = 8000;
+                if (us < 250) us = 250;
+                sleep_us = (uint32_t)us;
+            }
         }
         usleep(sleep_us);
         if (atomic_load(&kicker_stopped)) break;

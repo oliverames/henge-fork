@@ -33,10 +33,12 @@ static void report(const char *what, OSStatus st) {
 
 static OSStatus render(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus,
                        UInt32 frames, AudioBufferList *io) {
-    (void)flags, (void)ts, (void)bus, (void)frames;
+    (void)ts, (void)bus, (void)frames;
     HvVirtioSnd *d = ref;
+    uint32_t pulled = 0;
     for (UInt32 i = 0; i < io->mNumberBuffers; i++)
-        hv_virtio_snd_pull(d, io->mBuffers[i].mData, io->mBuffers[i].mDataByteSize);
+        pulled += hv_virtio_snd_pull(d, io->mBuffers[i].mData, io->mBuffers[i].mDataByteSize);
+    if (!pulled && flags) *flags |= kAudioUnitRenderAction_OutputIsSilence;
     return noErr;
 }
 

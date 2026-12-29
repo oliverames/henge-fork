@@ -34,9 +34,12 @@
 #define MAX_TIMERS 64
 #define MAX_POLL 1024
 
+#define INLINE_FRAME 2048
+
 typedef struct Frame {
     uint32_t len;
     uint8_t *data;
+    uint8_t inline_buf[INLINE_FRAME];
 } Frame;
 
 typedef struct Queue {
@@ -86,7 +89,14 @@ static int push(Queue *q, const uint8_t *data, uint32_t len) {
     int ok = q->tail - q->head < QUEUE;
     if (ok) {
         Frame *f = &q->f[q->tail % QUEUE];
-        f->data = malloc(len);
+        if (len <= INLINE_FRAME) f->data = f->inline_buf;
+        else {
+            f->data = malloc(len);
+            if (!f->data) {
+                pthread_mutex_unlock(&q->mu);
+                return 0;
+            }
+        }
         memcpy(f->data, data, len);
         f->len = len;
         q->tail++;
@@ -260,16 +270,28 @@ static void *net_thread(void *unused) {
             rx_need_wake = 0;
             for (;;) {
                 if (!atomic_load_explicit(&to_host.pending, memory_order_seq_cst)) break;
+                uint8_t stack_buf[INLINE_FRAME];
+                uint8_t *heap_buf = NULL;
+                const uint8_t *src = NULL;
+                uint32_t flen = 0;
                 pthread_mutex_lock(&to_host.mu);
-                Frame f = {0, NULL};
                 if (to_host.head != to_host.tail) {
-                    f = to_host.f[to_host.head++ % QUEUE];
+                    Frame *f = &to_host.f[to_host.head++ % QUEUE];
+                    flen = f->len;
+                    if (f->data == f->inline_buf) {
+                        memcpy(stack_buf, f->inline_buf, flen);
+                        src = stack_buf;
+                    } else {
+                        heap_buf = f->data;
+                        src = heap_buf;
+                    }
+                    f->data = NULL;
                     atomic_store_explicit(&to_host.pending, to_host.tail - to_host.head, memory_order_seq_cst);
                 }
                 pthread_mutex_unlock(&to_host.mu);
-                if (!f.data) break;
-                slirp_input(slirp, f.data, (int)f.len);
-                free(f.data);
+                if (!src) break;
+                slirp_input(slirp, src, (int)flen);
+                free(heap_buf);
             }
             in_slirp_poll = 0;
             if (rx_need_wake) {
@@ -313,16 +335,16 @@ void hv_net_poll(void) {
     for (;;) {
         if (!atomic_load_explicit(&to_guest.pending, memory_order_acquire)) return;
         const uint8_t *frames[BATCH];
-        uint8_t *ptrs[BATCH];
+        uint8_t *heap_ptrs[BATCH];
         uint32_t lens[BATCH];
         int n = 0;
         pthread_mutex_lock(&to_guest.mu);
         uint32_t h = to_guest.head, t = to_guest.tail;
         while (h != t && n < BATCH) {
-            Frame f = to_guest.f[h % QUEUE];
-            frames[n] = f.data;
-            ptrs[n] = f.data;
-            lens[n] = f.len;
+            Frame *f = &to_guest.f[h % QUEUE];
+            frames[n] = f->data;
+            heap_ptrs[n] = f->data == f->inline_buf ? NULL : f->data;
+            lens[n] = f->len;
             n++;
             h++;
         }
@@ -335,7 +357,7 @@ void hv_net_poll(void) {
         to_guest.head += (uint32_t)sent;
         atomic_store_explicit(&to_guest.pending, to_guest.tail - to_guest.head, memory_order_release);
         pthread_mutex_unlock(&to_guest.mu);
-        for (int i = 0; i < sent; i++) free(ptrs[i]);
+        for (int i = 0; i < sent; i++) free(heap_ptrs[i]);
         if (sent < n) return;
     }
 }
@@ -406,7 +428,10 @@ void hv_net_detach(void) {
         Queue *queues[] = {&to_guest, &to_host};
         for (int i = 0; i < 2; i++) {
             Queue *q = queues[i];
-            while (q->head != q->tail) free(q->f[q->head++ % QUEUE].data);
+            while (q->head != q->tail) {
+                Frame *f = &q->f[q->head++ % QUEUE];
+                if (f->data != f->inline_buf) free(f->data);
+            }
             pthread_mutex_destroy(&q->mu);
             memset(q, 0, sizeof *q);
         }

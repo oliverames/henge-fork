@@ -211,6 +211,10 @@ typedef struct HvPerCpu {
     pthread_mutex_t wake_mu;
     pthread_cond_t wake_cv;
     int wake_pending;
+    int sleeping; /* 1 while inside wait_for_interrupt / wait_while_off under wake_mu (Dekker paired with wake_pending) */
+    uint64_t blocks;
+    uint64_t recent[16];
+    uint32_t nrecent;
     const uint8_t *vtimer_level; /* &gic->cpu[i].level[HV_PPI_VTIMER], for lock-free fast MSR CNTV_TVAL/CVAL */
     /* Work other CPUs ask of this one (only the owner may touch its TLB and
        branch cache while it runs). Posting bumps req_seq; the owner does the
@@ -523,5 +527,14 @@ void hv_cpu_kick(HvCpu *cpu);
 /* From any thread: device work is waiting for the CPU thread's tick. Makes a
    running block leave and ends a WFI sleep. */
 void hv_machine_wake(HvMachine *m);
+
+/* Total blocks executed across all vCPUs (kept per-CPU to avoid cross-core cache-line bouncing). */
+static inline uint64_t hv_machine_blocks(const HvMachine *m) {
+    uint64_t total = 0;
+    int n = m->ncpus > 0 ? m->ncpus : 1;
+    if (n > HV_MAX_CPUS) n = HV_MAX_CPUS;
+    for (int i = 0; i < n; i++) total += __atomic_load_n(&m->percpu[i].blocks, __ATOMIC_RELAXED);
+    return total;
+}
 
 #endif

@@ -187,6 +187,9 @@ static uint64_t now_us(void) {
    after it starts until it is done, so their ordering meaning holds. */
 static void *worker(void *opaque) {
     HvVirtioBlk *b = opaque;
+#ifdef __APPLE__
+    if (!b->disk->offset) pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
     /* HV_BLK_STATS: requests, bytes, flushes and how busy this worker was, every 10 s. */
     int stats = getenv("HV_BLK_STATS") != NULL;
     uint64_t every = stats && atoi(getenv("HV_BLK_STATS")) > 0 ? (uint64_t)atoi(getenv("HV_BLK_STATS")) * 1000000 : 10000000;
@@ -233,7 +236,8 @@ static void *worker(void *opaque) {
         if (b->fence && b->inflight == 0) pthread_cond_broadcast(&b->done_cv);
         if (fence) pthread_cond_broadcast(&b->cv);
         pthread_mutex_unlock(&b->mu);
-        hv_machine_wake(b->vio.m);
+        if (__atomic_exchange_n(&b->wake_pending, 1, __ATOMIC_SEQ_CST) == 0)
+            hv_machine_wake(b->vio.m);
     }
     return NULL;
 }
@@ -341,6 +345,7 @@ void hv_virtio_blk_destroy(HvVirtioBlk *b) {
    a slot is reused once it and every slot before it are back. */
 void hv_virtio_blk_poll(HvVirtioBlk *b) {
     if (!b) return;
+    __atomic_store_n(&b->wake_pending, 0, __ATOMIC_SEQ_CST);
     int q = -1;
     for (uint32_t i = b->published; i != b->submitted; i++) {
         HvVblkReq *r = &b->ring[i % HV_VBLK_RING];

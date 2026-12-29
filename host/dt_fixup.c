@@ -1001,9 +1001,12 @@ void hv_dt_fixup_poll(void) {
 
 static void *scan_thread(void *arg) {
     (void)arg;
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
     while (atomic_load(&active)) {
         hv_dt_fixup_poll();
-        usleep(1000);
+        usleep(10000);
     }
     return NULL;
 }

@@ -47,6 +47,7 @@ typedef struct HvVirtioBlk {
     pthread_cond_t cv;
     pthread_t worker[HV_VBLK_WORKERS];
     int stopping, workers_started;
+    int wake_pending;    /* coalesces hv_machine_wake across concurrent worker completions */
 } HvVirtioBlk;
 
 HvVirtioBlk *hv_virtio_blk_create(HvMachine *m, HvPcie *bus, HvDisk *disk, int apple_variant);

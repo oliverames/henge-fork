@@ -769,7 +769,7 @@ void hv_debug_el0_in_kernel(HvCpu *cpu, const char *what) {
                             "miss site %llx\n  recent:", b ? (unsigned long long)b->va : 0ull, b ? b->flags : 0, lo, m->nblocks,
                     (unsigned long long)m->stats.block_flushes, (unsigned long long)cpu->last_stub,
                     (unsigned long long)cpu->miss_site);
-            for (int k = 15; k >= 0; k--) fprintf(stderr, " %llx", (unsigned long long)m->stats.recent[(m->stats.nrecent - 1 - k) & 15]);
+            for (int k = 15; k >= 0; k--) fprintf(stderr, " %llx", (unsigned long long)cpu->pc_state->recent[(cpu->pc_state->nrecent - 1 - k) & 15]);
             fprintf(stderr, "\n  (%s) el changes, oldest first:\n", what);
             for (int k = 15; k >= 0; k--) {
                 uint32_t i = (m->stats.nelchg - 1 - k) & 15;
@@ -825,11 +825,13 @@ static int wait_for_interrupt(HvCpu *cpu) {
         __asm__ volatile("clrex" ::: "memory");
     }
     pthread_mutex_lock(&p->wake_mu);
-    if (!p->wake_pending) {
+    __atomic_store_n(&p->sleeping, 1, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&p->wake_pending, __ATOMIC_SEQ_CST)) {
         struct timespec ts = {(time_t)(wait_ticks / 24000000), (long)(wait_ticks % 24000000) * 1000 / 24};
         pthread_cond_timedwait_relative_np(&p->wake_cv, &p->wake_mu, &ts);
     }
-    p->wake_pending = 0;
+    __atomic_store_n(&p->sleeping, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->wake_pending, 0, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&p->wake_mu);
     unpark(cpu);
     hv_big_lock(m);
@@ -923,6 +925,7 @@ static void print_stats(HvCpu *cpu, int force) {
     static HvStats last;
     HvMachine *m = cpu->m;
     uint64_t now = mach_absolute_time();
+    m->stats.blocks = hv_machine_blocks(m);
     if (!start_t || m->stats.blocks < last.blocks) {
         memset(&last, 0, sizeof last);
         start_t = last_t = now;
@@ -1204,10 +1207,12 @@ static void wait_while_off(HvCpu *cpu) {
     park(cpu);
     pthread_mutex_lock(&p->wake_mu);
     __atomic_store_n(&cpu->parked_off, 1, __ATOMIC_SEQ_CST);
-    while (__atomic_load_n(&cpu->off, __ATOMIC_ACQUIRE) && !cpu->halted) {
-        p->wake_pending = 0;
+    __atomic_store_n(&p->sleeping, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&cpu->off, __ATOMIC_ACQUIRE) && !atomic_load(&cpu->halted)) {
+        __atomic_store_n(&p->wake_pending, 0, __ATOMIC_RELAXED);
         pthread_cond_wait(&p->wake_cv, &p->wake_mu);
     }
+    __atomic_store_n(&p->sleeping, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&cpu->parked_off, 0, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&p->wake_mu);
     unpark(cpu);
@@ -1363,7 +1368,7 @@ static int run_loop(HvCpu *cpu, int one) {
                         last_reason, why, (unsigned long long)cpu->miss_site, (unsigned long long)cpu->elr_el1,
                         (unsigned long long)cpu->spsr_el1, (unsigned long long)cpu->x[30], (unsigned long long)m->stats.fast_resumes);
                 for (int k = 0; k < 16; k++)
-                    fprintf(stderr, " %llx", (unsigned long long)m->stats.recent[(m->stats.nrecent + k) & 15]);
+                    fprintf(stderr, " %llx", (unsigned long long)cpu->pc_state->recent[(cpu->pc_state->nrecent + k) & 15]);
                 fprintf(stderr, "\n");
             }
         }
@@ -1466,7 +1471,7 @@ static int run_loop(HvCpu *cpu, int one) {
         prev_pc = cpu->pc;
         prev_b = b;
         if (m->stats_interval) m->stats.why[why]++;
-        m->stats.recent[m->stats.nrecent++ & 15] = cpu->pc | cpu->el;
+        cpu->pc_state->recent[cpu->pc_state->nrecent++ & 15] = cpu->pc | cpu->el;
         if (why == 5 && m->stats_interval) {
             int kind = 6;
             /* A plain walk: fetching could raise an abort in the guest. */
@@ -1488,8 +1493,8 @@ static int run_loop(HvCpu *cpu, int one) {
         cpu->exit_reason = HV_EXIT_BRANCH;
         cpu->last_stub = 0;
         cpu->icount++;
-        m->stats.blocks++;
-        if (m->stats_interval && cpu->index == 0 && (m->stats.blocks & 0xffff) == 0) print_stats(cpu, 0);
+        cpu->pc_state->blocks++;
+        if (m->stats_interval && cpu->index == 0 && (cpu->pc_state->blocks & 0xffff) == 0) print_stats(cpu, 0);
         if (m->gen_checks && ((uint64_t)(b->code - m->jit.base) >= hv_jit_extent(&m->jit) || b->jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)))
             fprintf(stderr, "hengevm: cpu %u entering %p (rx+%llx, used %llx) for va %llx: block gen %u, now %u, maker %u\n", cpu->index, (void *)b->code, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen, b->maker);
         uintptr_t entry = (uintptr_t)b->code;
