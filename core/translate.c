@@ -1553,21 +1553,35 @@ static int try_unroll_back_branch(Emit *e, uint32_t bare, uint64_t target, uint6
     if (ti >= e->cur_i || !e->insn_clean[ti]) return 0;
     uint32_t body_n = e->cur_i - ti;
     if (body_n < 1u || body_n > 8u) return 0;
+    uint32_t n_exits = 0;
     for (uint32_t k = ti; k <= e->cur_i; k++) {
         uint64_t kpc = e->block_va + 4ull * k;
         if (kpc == e->m->stop_pc || kpc == e->m->stop_pc2) return 0;
         if (k > ti && (e->is_merge[k] || e->is_loop_hdr[k])) return 0;
         if (k < e->cur_i) {
             HvInsnKind kk = (HvInsnKind)e->kind[k];
-            if (kk != HV_INSN_COPY && kk != HV_INSN_MEMORY && kk != HV_INSN_PCREL &&
-                kk != HV_INSN_LOAD_LITERAL && kk != HV_INSN_PAC && kk != HV_INSN_PREFETCH)
+            if (kk == HV_INSN_BRANCH) {
+                uint32_t binsn = e->src_code[k];
+                int cond = (binsn & 0x7c000000u) != 0x14000000u &&
+                           ((binsn & 0xff000000u) != 0x54000000u || (binsn & 0xfu) < 14u);
+                if (!cond) return 0;
+                int64_t boff = (binsn & 0xff000000u) == 0x54000000u ? (sext((binsn >> 5) & 0x7ffff, 19) << 2)
+                             : (binsn & 0x7e000000u) == 0x36000000u ? (sext((binsn >> 5) & 0x3fff, 14) << 2)
+                                                                   : (sext((binsn >> 5) & 0x7ffff, 19) << 2);
+                uint64_t bt = kpc + (uint64_t)boff;
+                /* Allow up to 2 forward early-exit guards targeting strictly past the loop back-edge. */
+                if (boff <= 0 || bt <= pc || ++n_exits > 2u) return 0;
+            } else if (kk != HV_INSN_COPY && kk != HV_INSN_MEMORY && kk != HV_INSN_PCREL &&
+                       kk != HV_INSN_LOAD_LITERAL && kk != HV_INSN_PAC && kk != HV_INSN_PREFETCH) {
                 return 0;
+            }
         }
     }
-    uint32_t extra = body_n <= 3u ? 3u : 1u;
+    uint32_t extra = (body_n <= 3u && n_exits == 0) ? 3u : 1u;
     uint32_t est = extra * (body_n * WORDS_PER_INSN_MAX + 6u) + 32u;
     if (e->n + est >= MAX_WORDS || e->other_n + est >= MAX_WORDS ||
-        e->npool + extra * 8u >= MAX_LITS || e->nool + extra * 12u >= MAX_OOL || e->nrel + extra * 16u >= MAX_RELS)
+        e->npool + extra * 8u >= MAX_LITS || e->nool + extra * 12u >= MAX_OOL ||
+        e->nfwd + extra * n_exits >= MAX_OOL || e->nrel + extra * 16u >= MAX_RELS)
         return 0;
     uint32_t inv_bare = ((bare & 0xff000000u) == 0x54000000u) ? (bare ^ 1u) : (bare ^ (1u << 24));
     rc_reset(e);
