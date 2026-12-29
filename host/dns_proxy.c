@@ -43,7 +43,9 @@ typedef struct Query {
     Answer ans[MAX_ANSWERS];
     int nans, nodata, failed, done;
     DNSServiceRef ref;
+    dispatch_source_t read_src;
     dispatch_source_t timer;
+    int finishing;
     struct Query *prev, *next;
 } Query;
 
@@ -139,7 +141,6 @@ static void DNSSD_API on_record(DNSServiceRef ref, DNSServiceFlags flags, uint32
     } else if (err) {
         q->failed = 1;
         q->done = 1;
-        finish_query(q, 1);
         return;
     } else if (flags & kDNSServiceFlagsAdd) {
         /* Records of the type asked for, under the name asked for: a CNAME chain on the way (an intermediate
@@ -152,10 +153,7 @@ static void DNSSD_API on_record(DNSServiceRef ref, DNSServiceFlags flags, uint32
         }
     }
     /* Done at the end of a batch that answered (or said there is nothing); a batch of CNAMEs alone is not the end. */
-    if (!more && (q->nans || q->nodata)) {
-        q->done = 1;
-        finish_query(q, 1);
-    }
+    if (!more && (q->nans || q->nodata)) q->done = 1;
 }
 
 static uint16_t ip_checksum(const uint8_t *p, uint32_t n) {
@@ -234,6 +232,8 @@ static void reply(Query *q, int rcode) {
 }
 
 static void finish_query(Query *q, int send_reply) {
+    if (q->finishing) return;
+    q->finishing = 1;
     if (q->prev) q->prev->next = q->next;
     else if (active_head == q) active_head = q->next;
     if (q->next) q->next->prev = q->prev;
@@ -242,10 +242,6 @@ static void finish_query(Query *q, int send_reply) {
         dispatch_source_cancel(q->timer);
         dispatch_release(q->timer);
         q->timer = NULL;
-    }
-    if (q->ref) {
-        DNSServiceRefDeallocate(q->ref);
-        q->ref = NULL;
     }
     if (send_reply && !atomic_load(&stopping)) {
         if (!q->done || q->failed) {
@@ -260,6 +256,17 @@ static void finish_query(Query *q, int send_reply) {
         reply(q, q->done && !q->failed ? 0 : 2); /* SERVFAIL when nothing came */
         atomic_fetch_add(&answered, 1);
     }
+    if (q->read_src) {
+        dispatch_source_t rs = q->read_src;
+        q->read_src = NULL;
+        dispatch_source_cancel(rs);
+        dispatch_release(rs);
+        return; /* cancel handler deallocates q->ref after kqueue unregisters fd, then frees q */
+    }
+    if (q->ref) {
+        DNSServiceRefDeallocate(q->ref);
+        q->ref = NULL;
+    }
     free(q);
     lookup_finished();
 }
@@ -272,8 +279,8 @@ static void start_query_on_queue(Query *q) {
     }
     DNSServiceErrorType err = DNSServiceQueryRecord(&q->ref, kDNSServiceFlagsReturnIntermediates, 0, q->name, q->qtype,
                                                     q->qclass, on_record, q);
-    if (err == kDNSServiceErr_NoError) err = DNSServiceSetDispatchQueue(q->ref, dns_queue);
-    if (err != kDNSServiceErr_NoError) {
+    int fd = err == kDNSServiceErr_NoError ? DNSServiceRefSockFD(q->ref) : -1;
+    if (err != kDNSServiceErr_NoError || fd < 0) {
         if (q->ref) {
             DNSServiceRefDeallocate(q->ref);
             q->ref = NULL;
@@ -289,12 +296,30 @@ static void start_query_on_queue(Query *q) {
     q->next = active_head;
     if (active_head) active_head->prev = q;
     active_head = q;
+    q->read_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, dns_queue);
+    dispatch_source_set_event_handler(q->read_src, ^{
+        if (q->finishing) return;
+        if (DNSServiceProcessResult(q->ref) != kDNSServiceErr_NoError) {
+            q->failed = 1;
+            q->done = 1;
+        }
+        if (q->done) finish_query(q, 1);
+    });
+    dispatch_source_set_cancel_handler(q->read_src, ^{
+        if (q->ref) {
+            DNSServiceRefDeallocate(q->ref);
+            q->ref = NULL;
+        }
+        free(q);
+        lookup_finished();
+    });
     q->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dns_queue);
     dispatch_source_set_timer(q->timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)TIMEOUT_MS * NSEC_PER_MSEC),
                               DISPATCH_TIME_FOREVER, 50 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(q->timer, ^{
         finish_query(q, 1);
     });
+    dispatch_resume(q->read_src);
     dispatch_resume(q->timer);
 }
 
