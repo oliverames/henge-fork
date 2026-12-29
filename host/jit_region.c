@@ -83,31 +83,12 @@ void hv_jit_write(HvJitRegion *region, uint32_t *start, const void *src, size_t 
     memcpy(start, src, bytes);
 }
 
-static int host_dic_ok(void) {
-    static int ok = -1;
-    if (ok < 0) {
-        if (getenv("HV_NO_DIC")) {
-            ok = 0;
-        } else {
-            uint64_t ctr = 0;
-            __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-            /* DIC (bit 29): instruction cache invalidation to PoU not required; IDC (bit 28): DC CVAU not required;
-               L1Ip (bits 15:14) == 3: PIPT I-cache so split RX/RW aliases stay coherent. */
-            ok = ((ctr >> 29) & 1u) && ((ctr >> 28) & 1u) && (((ctr >> 14) & 3u) == 3u);
-        }
-    }
-    return ok;
-}
-
 void hv_jit_finish(HvJitRegion *region, uint32_t *start, size_t words) {
     (void)region;
 #if TARGET_OS_OSX
     if (!region->rw_diff) pthread_jit_write_protect_np(1);
 #endif
-    if (start && words) {
-        if (host_dic_ok()) __asm__ volatile("dsb ish\n\tisb" ::: "memory");
-        else sys_icache_invalidate(start, words * sizeof(uint32_t));
-    }
+    if (start && words) sys_icache_invalidate(start, words * sizeof(uint32_t));
 }
 
 void hv_jit_finish_words(HvJitRegion *region, uint32_t *const *words, size_t n) {
@@ -115,10 +96,6 @@ void hv_jit_finish_words(HvJitRegion *region, uint32_t *const *words, size_t n) 
 #if TARGET_OS_OSX
     if (!region->rw_diff) pthread_jit_write_protect_np(1);
 #endif
-    if (host_dic_ok()) {
-        __asm__ volatile("dsb ish\n\tisb" ::: "memory");
-        return;
-    }
     __asm__ volatile("dsb ish" ::: "memory");
     uintptr_t last = 0;
     for (size_t k = 0; k < n; k++) {
@@ -162,10 +139,6 @@ void hv_jit_finish2(HvJitRegion *region, uint32_t *a, size_t na, uint32_t *b, si
 #if TARGET_OS_OSX
     if (!region->rw_diff) pthread_jit_write_protect_np(1);
 #endif
-    if (host_dic_ok()) {
-        __asm__ volatile("dsb ish\n\tisb" ::: "memory");
-        return;
-    }
     int n = 0;
     __asm__ volatile("dsb ish" ::: "memory");
     ic_lines(a, na, &n);
@@ -178,10 +151,6 @@ void hv_jit_finish_branch(HvJitRegion *region, uint32_t *word) {
 #if TARGET_OS_OSX
     if (!region->rw_diff) pthread_jit_write_protect_np(1);
 #endif
-    if (host_dic_ok()) {
-        __asm__ volatile("dsb ishst" ::: "memory");
-        return;
-    }
     /* The store first (so a refetch finds the new word), then the line, with no wait for every CPU's cache. */
     __asm__ volatile("dsb ish\n\tic ivau, %0" ::"r"((uintptr_t)word & ~(uintptr_t)63) : "memory");
 }
