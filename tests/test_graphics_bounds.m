@@ -1166,6 +1166,7 @@ static void test_pipelines(HvReplay *r) {
 - (id)blitCommandEncoder { return blit = noted(300); }
 - (void)addCompletedHandler:(void (^)(id))block { handler = block; }
 - (void)encodeSignalEvent:(id)event value:(uint64_t)value { (void)event; (void)value; }
+- (void)encodeWaitForEvent:(id)event value:(uint64_t)value { (void)event; (void)value; }
 - (id)error { return nil; }
 - (void)commit { handler(self); }
 @end
@@ -1473,6 +1474,8 @@ static void test_links(HvReplay *r) {
 @end
 @implementation RefusedCommands
 - (void)addCompletedHandler:(MTLCommandBufferHandler)handler { done = handler; }
+- (void)encodeSignalEvent:(id)event value:(uint64_t)value { (void)event; (void)value; }
+- (void)encodeWaitForEvent:(id)event value:(uint64_t)value { (void)event; (void)value; }
 - (void)commit { done((id)self); }
 - (NSError *)error { return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorAccessRevoked userInfo:@{NSLocalizedDescriptionKey: @"Ignored (a test)"}]; }
 @end
