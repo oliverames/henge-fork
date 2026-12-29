@@ -736,6 +736,9 @@ static const Gpu *gpu_of(id<MTLDevice> device) {
     os_unfair_lock_unlock(&lock);
     return g;
 }
+static inline const Gpu *replay_gpu(HvReplay *r) {
+    return (r->gpu && r->gpu->device == (__bridge const void *)r->device) ? r->gpu : gpu_of(r->device);
+}
 static BOOL format_is(const Gpu *gpu, NSUInteger f, uint16_t what) { return f < FORMATS && (gpu->format[f] & what) == what; }
 
 /* The largest texture of each type, and as many levels as its longest side can be halved into. */
@@ -1366,7 +1369,8 @@ API_AVAILABLE(ios(17.0))
         [self complain:[NSString stringWithFormat:@"pipeline %u with a function of another stage", tag]];
         return nil;
     }
-    if (tag == 0xe ? !render_pipeline_ok(gpu, descriptor) : tag == 0x33 && !tile_pipeline_ok(gpu, descriptor)) {
+    const Gpu *g = replay_gpu(self);
+    if (tag == 0xe ? !render_pipeline_ok(g, descriptor) : tag == 0x33 && !tile_pipeline_ok(g, descriptor)) {
         [self complain:[NSString stringWithFormat:@"pipeline %u is not possible on this GPU", tag]];
         return nil;
     }
@@ -1656,7 +1660,7 @@ static unsigned long long archive_cap(void) {
             [self complain:@"sampler description out of range"];
             return nil;
         }
-        fit_sampler(gpu, d);
+        fit_sampler(replay_gpu(self), d);
         id s = [device newSamplerStateWithDescriptor:d];
         if (!s) [self complain:@"sampler failed"];
         return s;
@@ -1841,7 +1845,7 @@ enum { MOST_LINKS = 16 };
             return;
         }
         if (h.tag == 7) o->object = [from newTextureViewWithPixelFormat:(MTLPixelFormat)v.format];
-        else if (h.tag == 8 || gpu->family < 3) o->object = [from newTextureViewWithPixelFormat:(MTLPixelFormat)v.format textureType:type levels:levels slices:slices];
+        else if (h.tag == 8 || replay_gpu(self)->family < 3) o->object = [from newTextureViewWithPixelFormat:(MTLPixelFormat)v.format textureType:type levels:levels slices:slices];
         else o->object = [from newTextureViewWithPixelFormat:(MTLPixelFormat)v.format textureType:type levels:levels slices:slices
                                                      swizzle:safe_swizzle(v.swizzle, (const uint8_t *)&v, sizeof v, "view")];
         if (!o->object) [self complain:[NSString stringWithFormat:@"view tag %u of format %lu as %u failed", h.tag, (unsigned long)from.pixelFormat, v.format]];
@@ -2765,7 +2769,7 @@ static BOOL place_ok(id<MTLTexture> t, NSUInteger level, NSUInteger slice, NSUIn
     }
     if (d.renderTargetWidth > w) d.renderTargetWidth = w;
     if (d.renderTargetHeight > h) d.renderTargetHeight = h;
-    if (![device supportsFamily:MTLGPUFamilyApple5]) layers = 0; /* Metal ends the process on any: the pass draws into the first alone */
+    if (replay_gpu(self)->family < 5) layers = 0; /* Metal ends the process on any: the pass draws into the first alone */
     if (d.renderTargetArrayLength > layers) d.renderTargetArrayLength = layers;
     if (d.defaultRasterSampleCount && ![device supportsTextureSampleCount:d.defaultRasterSampleCount]) return NO;
     NSUInteger tw = d.tileWidth, th = d.tileHeight;
@@ -3033,7 +3037,7 @@ static BOOL group_ok(const Gpu *gpu, MTLSize s) {
     case 114: case 161: { /* fragment, tile textures */
         uint32_t index = U32(0), count = U32(4);
         if (!in_range(index, count, MOST_TEXTURES) || r.size < 8 + count * 4ull) break;
-        if (!(count = textures_that_fit(gpu, index, count))) break;
+        if (!(count = textures_that_fit(replay_gpu(self), index, count))) break;
         __unsafe_unretained id<MTLTexture> items[MOST_TEXTURES];
         for (uint32_t i = 0; i < count; i++)
             items[i] = hv_get_fast(self, tbl, U32(8 + i * 4), KIND_TEXTURE, task);
@@ -3110,7 +3114,7 @@ static BOOL group_ok(const Gpu *gpu, MTLSize s) {
     case 129: { /* vertex textures: {index, count}, refs */
         uint32_t index = U32(0), count = U32(4);
         if (!in_range(index, count, MOST_TEXTURES) || r.size < 8 + count * 4ull) break;
-        if (!(count = textures_that_fit(gpu, index, count))) break;
+        if (!(count = textures_that_fit(replay_gpu(self), index, count))) break;
         __unsafe_unretained id<MTLTexture> items[MOST_TEXTURES];
         for (uint32_t i = 0; i < count; i++)
             items[i] = hv_get_fast(self, tbl, U32(8 + i * 4), KIND_TEXTURE, task);
@@ -3429,7 +3433,7 @@ outside:
     case 206: {
         uint32_t index = U32(0), count = U32(4);
         if (!in_range(index, count, MOST_TEXTURES) || r.size < 8 + count * 4ull) break;
-        if (!(count = textures_that_fit(gpu, index, count))) break;
+        if (!(count = textures_that_fit(replay_gpu(self), index, count))) break;
         __unsafe_unretained id<MTLTexture> items[MOST_TEXTURES];
         for (uint32_t i = 0; i < count; i++)
             items[i] = hv_get_fast(self, tbl, U32(8 + i * 4), KIND_TEXTURE, task);
@@ -3457,7 +3461,7 @@ outside:
         memcpy(&a, r.p, sizeof a), memcpy(&b, r.p + sizeof a, sizeof b);
         if (tracing) fprintf(stderr, "trace:  dispatch %u %lux%lux%lu by %lux%lux%lu\n", tag, (unsigned long)a.width, (unsigned long)a.height,
                              (unsigned long)a.depth, (unsigned long)b.width, (unsigned long)b.height, (unsigned long)b.depth);
-        if (!group_ok(gpu, b)) { [self complain:@"dispatch with a threadgroup out of range skipped"]; break; }
+        if (!group_ok(replay_gpu(self), b)) { [self complain:@"dispatch with a threadgroup out of range skipped"]; break; }
         if (tag == 200) [e dispatchThreadgroups:a threadsPerThreadgroup:b];
         else [e dispatchThreads:a threadsPerThreadgroup:b];
         break;
