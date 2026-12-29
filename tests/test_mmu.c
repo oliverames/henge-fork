@@ -1985,6 +1985,47 @@ int main(void) {
                                    (unsigned long long)wcpu.pc, (unsigned long long)wcpu.esr_el1);
                             failures++;
                         }
+                        /* Regression: 5 overlapping EL1 groups where the 5th (ADRP out-of-kwin const-VA) drops
+                           to SW-TLB (gwin==0) must NOT reuse/clobber group 0's gaddend[0]. */
+                        uint64_t kout0_va = 0xfffffe0100100000ull; /* 4 GB above kwin (different 2 GB bucket) */
+                        uint64_t kout4_va = 0xfffffe0080100000ull; /* +2 GB from kcode_va via ADRP (different 2 GB bucket) */
+                        map(r1, 14, 48, kout0_va, 3, kdata2_pa | PAGE | AF | AP(0), 0);
+                        map(r1, 14, 48, kout4_va, 3, kpan_pa   | PAGE | AF | AP(0), 0);
+                        *(uint64_t *)(wmem + (kdata2_pa - PT_PA) + 8) = 0x1111222233334444ull;
+                        *(uint64_t *)(wmem + (kpan_pa - PT_PA) + 8)   = 0x5555666677778888ull;
+                        uint32_t kprog5[] = {
+                            0xf940000au, /* ldr x10, [x0, #0]  (group 0 -> slot 0, out-of-kwin SW-TLB) */
+                            0xf940002bu, /* ldr x11, [x1, #0]  (group 1 -> slot 1) */
+                            0xf940004cu, /* ldr x12, [x2, #0]  (group 2 -> slot 2) */
+                            0xf940006du, /* ldr x13, [x3, #0]  (group 3 -> slot 3) */
+                            0x90400004u, /* adrp x4, +0x80000000 (kout4_va: const VA outside kwin) */
+                            0xf940008eu, /* ldr x14, [x4, #0]  (5th overlapping group: gwin==0, no slot) */
+                            0xf940048fu, /* ldr x15, [x4, #8]  */
+                            0xf9400470u, /* ldr x16, [x3, #8]  */
+                            0xf9400451u, /* ldr x17, [x2, #8]  */
+                            0xf9400432u, /* ldr x18, [x1, #8]  */
+                            0xf9400413u, /* ldr x19, [x0, #8]  (reads gaddend[0]: must NOT be clobbered by x4) */
+                            0xd503201fu, /* nop (stop_pc) */
+                        };
+                        memcpy(wmem + (kcode_pa - PT_PA) + 0x200, kprog5, sizeof kprog5);
+                        hv_flush_blocks(&wm);
+                        wcpu.pstate_extra = HV_PSTATE_PAN;
+                        wcpu.pc = kcode_va + 0x200;
+                        wcpu.x[0] = kout0_va;
+                        wcpu.x[1] = kdata_va;
+                        wcpu.x[2] = kdata_va;
+                        wcpu.x[3] = kdata_va;
+                        wcpu.x[10] = wcpu.x[14] = wcpu.x[15] = wcpu.x[19] = 0;
+                        wm.stop_pc = kcode_va + 0x200 + 11 * 4;
+                        hv_run(&wcpu);
+                        checks++;
+                        if (wcpu.x[10] != new_val || wcpu.x[19] != 0x1111222233334444ull ||
+                            wcpu.x[14] != pan_val || wcpu.x[15] != 0x5555666677778888ull) {
+                            printf("  FAIL EL1 5-group gaddend slot clobber: x10=%llx x19=%llx x14=%llx x15=%llx\n",
+                                   (unsigned long long)wcpu.x[10], (unsigned long long)wcpu.x[19],
+                                   (unsigned long long)wcpu.x[14], (unsigned long long)wcpu.x[15]);
+                            failures++;
+                        }
                         /* Wave 70D: hv_kwindow_reset_latch must clear kwin so a TTBR1 switch re-latches cleanly. */
                         hv_kwindow_reset_latch(&wcpu);
                         wcpu.tcr_el1 = saved_tcr;
@@ -2568,18 +2609,18 @@ int main(void) {
                                 0xf9400804u, /* ldr  x4, [x0, #16]  (after g->end: must check win1, not reuse insn 1's proof) */
                                 0xd503201fu, /* nop (stop_pc) */
                             };
-                            memcpy(wmem + (pa_c78 - PT_PA) + 0x200u, prog78_grp, sizeof prog78_grp);
+                            memcpy(wmem + (pa_c78 - PT_PA) + 0x400u, prog78_grp, sizeof prog78_grp);
                             *(uint64_t *)(wmem + (pa_below - PT_PA) + 0x3ff8u) = 0xeeee000000000001ull;
                             hv_knob[HV_K_GROUPS] = 1;
                             hv_flush_blocks(&wm);
                             hv_tlb_flush(&wcpu);
-                            wcpu.pc = code78_va + 0x200u;
+                            wcpu.pc = code78_va + 0x400u;
                             wcpu.x[0] = bkt_a;              /* out of win1 (64 GB) */
                             wcpu.x[1] = below_va + 0x3ff8u; /* out of win1 AND crosses page boundary -> forces g->copy_at */
                             wcpu.x[2] = 0;                  /* mismatch value so casa reads p_a0[0] without clobbering it */
                             wcpu.x[9] = 0;
                             wcpu.x[4] = wcpu.x[7] = wcpu.x[8] = 0;
-                            wm.stop_pc = code78_va + 0x200u + 4 * 4;
+                            wm.stop_pc = code78_va + 0x400u + 4 * 4;
                             hv_run(&wcpu);
                             checks++;
                             if (wcpu.x[7] != 0xeeee000000000001ull || wcpu.x[8] != 0xcccc000000000001ull ||

@@ -2611,7 +2611,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 uint32_t go = ~0u;
                 int kwin_paired = 0;
                 int w2s_g = (gwin == 1) ? hv_window_win2_shift() : 0;
-                int gwin2_hot = (gwin == 1 && w2s_g &&
+                int gwin2_hot = (gwin == 1 && w2s_g && (!grp->need_slot || grp->has_slot) &&
                                  (e->block_va >= (1ull << 36) || (hv_knob[HV_K_WIN2FIRST] && win_bits == 2)) &&
                                  !((e->sp_derived_mask >> op.rn) & 1u) && !gwin_const_in && ch != (int)HV_SCR1);
                 if (gwin2_hot) grp->win = 3;
@@ -2667,7 +2667,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                                  .at2 = tbz_at, .has_at2 = (uint8_t)(grp->store != 0 || use_sptlb),
                                  .addr = (uint8_t)ch, .retry = grp_retry,
                                  .flags = (uint32_t)(grp->store ? 1 : 0) | (uint32_t)g_el << 1 | (use_sptlb ? (1u << 11) : 0u)});
-                if (grp->need_slot) put(e, STR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_GADDEND + 8 * grp->slot));
+                if (grp->has_slot) put(e, STR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_GADDEND + 8 * grp->slot));
                 put(e, ADD_LSL(HV_SCR2, ch, HV_SCR1, 0)); /* x15 = host address of base_at_first + grp->lo */
             }
         } else if (e->pin_grp == gid) {
@@ -5441,12 +5441,12 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
             g->slot = 0;
             continue;
         }
-        /* Windowed EL0 groups that spill pin_grp (interleaved 2-object/stack stretches) take a free gaddend slot
-           when available so win2_base and SW-TLB addends stay reloadable; if all slots are busy they still stay
-           live and fall back to reloading cpu->win_base. */
+        /* Windowed EL0 groups that spill pin_grp take a free gaddend slot when available so win2_base and
+           SW-TLB addends stay reloadable; if all slots are busy, EL0 groups (guaranteed gwin==1) still stay live
+           and reload cpu->win_base, whereas EL1 groups may fall back to SW-TLB (out-of-kwin const VA, LDTR/STTR,
+           or SP_TLB) and therefore require a real gaddend slot to avoid clobbering slot 0. */
         int is_win_el0 = !e->in_cold && !e->flat && !hv_knob[HV_K_TEST3] &&
-                         ((!(e->flags & HV_BLOCK_EL1) && hv_window_enabled()) ||
-                          ((e->flags & HV_BLOCK_EL1) && hv_kwindow_shift()));
+                         !(e->flags & HV_BLOCK_EL1) && hv_window_enabled();
         if (!is_win_el0) g->live = 0;
         for (int s = 0; s < GROUP_SLOTS; s++)
             if (slot_free[s] <= g->first) {
