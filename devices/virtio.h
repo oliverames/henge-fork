@@ -12,6 +12,7 @@
 #define HV_VIRTQ_MAX_SIZE 1024
 #define HV_VIRTQ_MAX_SEGS 128
 
+#define HV_VIRTIO_RING_F_INDIRECT_DESC (1ull << 28)
 #define HV_VIRTIO_F_VERSION_1 (1ull << 32)
 
 typedef struct HvVirtq {

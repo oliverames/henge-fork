@@ -94,7 +94,14 @@ static void common_write(HvVirtio *v, uint64_t off, uint64_t val, unsigned size)
         break;
     case 0x14:
         if ((uint8_t)val == 0) reset(v);
-        else v->status = (uint8_t)val;
+        else {
+            uint8_t prev = v->status;
+            v->status = (uint8_t)val;
+            if ((v->status & 4) && !(prev & 4) && getenv("HV_VIRTIO_CFG_LOG"))
+                fprintf(stderr, "virtio %04x:%04x DRIVER_OK features=%llx driver=%llx\n",
+                        v->pci.config[0] | v->pci.config[1] << 8, v->pci.config[2] | v->pci.config[3] << 8,
+                        (unsigned long long)v->features, (unsigned long long)v->driver_features);
+        }
         break;
     case 0x16: v->qsel = (uint16_t)val; break;
     case 0x18:
@@ -156,7 +163,7 @@ void hv_virtio_init(HvVirtio *v, HvMachine *m, int device_id, uint32_t class_cod
     memset(v, 0, sizeof *v);
     v->m = m;
     v->nq = (uint16_t)nq;
-    v->features = features | HV_VIRTIO_F_VERSION_1;
+    v->features = features | HV_VIRTIO_F_VERSION_1 | (getenv("HV_VIRTIO_NO_INDIRECT") ? 0 : HV_VIRTIO_RING_F_INDIRECT_DESC);
     hv_pci_init(&v->pci, 0x1af4, (uint16_t)(0x1040 + device_id), class_code << 8 | 1, 0x1af4, (uint16_t)device_id);
     v->pci.opaque = v;
     v->pci.bar_read = bar_read;
@@ -230,7 +237,8 @@ int hv_virtq_pop(HvVirtio *v, int qi, HvVirtqElem *e) {
     uint64_t table = q->desc;
     uint32_t count = q->size;
     uint16_t i = head;
-    for (uint32_t steps = 0; steps < HV_VIRTQ_MAX_SEGS; steps++) {
+    int in_indirect = 0;
+    for (uint32_t steps = 0; steps <= HV_VIRTQ_MAX_SEGS; steps++) {
         if (i >= count) return -1;
         uint8_t *d = hv_phys_ptr(v->m, table + 16u * i, 16);
         if (!d) return -1;
@@ -241,9 +249,12 @@ int hv_virtq_pop(HvVirtio *v, int qi, HvVirtqElem *e) {
         memcpy(&len, d + 8, 4);
         memcpy(&flags, d + 12, 2);
         memcpy(&next, d + 14, 2);
-        if (flags & DESC_F_INDIRECT) { /* not offered, but harmless to follow */
+        if (flags & DESC_F_INDIRECT) {
+            if (in_indirect || !len || (len & 15u)) return -1; /* virtio spec: no nested indirect tables */
+            in_indirect = 1;
             table = addr;
-            count = len / 16;
+            count = len / 16u;
+            if (count > HV_VIRTQ_MAX_SEGS) count = HV_VIRTQ_MAX_SEGS;
             i = 0;
             continue;
         }
