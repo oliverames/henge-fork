@@ -2455,11 +2455,73 @@ static int fast_gic_hppi_local(HvGic *g, int c) {
     return best;
 }
 
+static inline int fast_gic_target_of(const HvGic *g, int i) {
+    uint64_t r = g->route[i];
+    if ((r >> 31) & 1u) return 0;
+    int nc = g->m->ncpus < HV_MAX_CPUS ? g->m->ncpus : HV_MAX_CPUS;
+    int c = (int)(r & 0xffu);
+    return c < nc ? c : 0;
+}
+
+static inline void fast_gic_sync_spi_count(HvGic *g, int i) {
+    int eligible = g->enabled[i] && !g->active[i] && (g->latch[i] || (!g->edge[i] && g->level[i]));
+    uint8_t want = eligible ? (uint8_t)(fast_gic_target_of(g, i) + 1) : 0;
+    uint8_t old = g->spi_counted[i];
+    if (want == old) return;
+    if (old) atomic_fetch_sub_explicit(&g->cpu[old - 1].spi_pending_cnt, 1, memory_order_release);
+    if (want) atomic_fetch_add_explicit(&g->cpu[want - 1].spi_pending_cnt, 1, memory_order_release);
+    g->spi_counted[i] = want;
+}
+
+/* Caller holds g->dist_lock and g->cpu[c].lock. */
+static int fast_gic_hppi_full(const HvGic *g, int c) {
+    const HvGicCpu *k = &g->cpu[c];
+    int best = 1023, best_prio = 0x100;
+    for (uint32_t bits = k->ppi_on; bits; bits &= bits - 1u) {
+        int i = __builtin_ctz(bits);
+        if (!k->enabled[i] || k->active[i] || !(k->latch[i] || (!k->edge[i] && k->level[i]))) continue;
+        int grp = k->group[i];
+        int en = grp ? ((g->ctlr & 2u) && (k->igrpen1 & 1u)) : ((g->ctlr & 1u) && (k->igrpen0 & 1u));
+        if (!en) continue;
+        if (k->priority[i] < best_prio) best = i, best_prio = k->priority[i];
+    }
+    for (int w = 0; w < (HV_GIC_NUM_IRQS + 63) / 64; w++) {
+        for (uint64_t bits = g->spi_on[w]; bits; bits &= bits - 1ull) {
+            int i = w * 64 + __builtin_ctzll(bits);
+            if (i < 32 || i >= HV_GIC_NUM_IRQS) continue;
+            if (!g->enabled[i] || g->active[i] || !(g->latch[i] || (!g->edge[i] && g->level[i]))) continue;
+            if (fast_gic_target_of(g, i) != c) continue;
+            int grp = g->group[i];
+            int en = grp ? ((g->ctlr & 2u) && (k->igrpen1 & 1u)) : ((g->ctlr & 1u) && (k->igrpen0 & 1u));
+            if (!en) continue;
+            if (g->priority[i] < best_prio) best = i, best_prio = g->priority[i];
+        }
+    }
+    if (best == 1023) return 1023;
+    int run_prio = k->depth ? k->stack[k->depth - 1].prio : 0x100;
+    if (best_prio >= (int)(k->pmr & 0xffu) || best_prio >= run_prio) return 1023;
+    return best;
+}
+
 static void fast_gic_update_local_self(HvGic *g, HvCpu *cpu, int c) {
     HvPerCpu *p = cpu->pc_state;
     HvGicCpu *k = &g->cpu[c];
     int i = fast_gic_hppi_local(g, c);
     int grp = i != 1023 ? k->group[i] : -1;
+    int irq = grp == 1, fiq = grp == 0;
+    p->irq_line = irq;
+    p->fiq_line = fiq;
+    if ((irq && !(cpu->daif & HV_PSTATE_I)) || (fiq && !(cpu->daif & HV_PSTATE_F))) {
+        __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_RELAXED);
+        if (cpu->m->stats_interval) cpu->m->stats.kick_src[4]++;
+    }
+}
+
+static void fast_gic_update_full_self(HvGic *g, HvCpu *cpu, int c) {
+    HvPerCpu *p = cpu->pc_state;
+    HvGicCpu *k = &g->cpu[c];
+    int i = fast_gic_hppi_full(g, c);
+    int grp = i == 1023 ? -1 : i < 32 ? k->group[i] : g->group[i];
     int irq = grp == 1, fiq = grp == 0;
     p->irq_line = irq;
     p->fiq_line = fiq;
@@ -2497,21 +2559,42 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
         HvGic *g = m->gic;
         int c = (int)cpu->index;
         HvGicCpu *k = &g->cpu[c];
-        hv_gic_cpu_lock(k);
-        if (atomic_load_explicit(&k->spi_pending_cnt, memory_order_acquire) != 0) {
-            hv_gic_cpu_unlock(k);
-            return 0;
-        }
-        int i = fast_gic_hppi_local(g, c);
         uint64_t v = 1023;
-        if (i != 1023 && k->group[i] == grp) {
-            k->active[i] = 1;
-            k->latch[i] = 0;
-            if (k->depth < 32) k->stack[k->depth++] = (HvGicActive){(uint16_t)i, k->priority[i], (uint8_t)grp};
-            fast_gic_update_local_self(g, cpu, c);
-            v = (uint64_t)i;
+        hv_gic_cpu_lock(k);
+        if (atomic_load_explicit(&k->spi_pending_cnt, memory_order_acquire) == 0) {
+            int i = fast_gic_hppi_local(g, c);
+            if (i != 1023 && k->group[i] == grp) {
+                k->active[i] = 1;
+                k->latch[i] = 0;
+                if (k->depth < 32) k->stack[k->depth++] = (HvGicActive){(uint16_t)i, k->priority[i], (uint8_t)grp};
+                fast_gic_update_local_self(g, cpu, c);
+                v = (uint64_t)i;
+            }
+            hv_gic_cpu_unlock(k);
+        } else {
+            hv_gic_cpu_unlock(k);
+            hv_gic_dist_lock(g);
+            hv_gic_cpu_lock(k);
+            int i = fast_gic_hppi_full(g, c);
+            if (i != 1023 && (i < 32 ? k->group[i] : g->group[i]) == grp) {
+                uint8_t prio;
+                if (i < 32) {
+                    k->active[i] = 1;
+                    k->latch[i] = 0;
+                    prio = k->priority[i];
+                } else {
+                    g->active[i] = 1;
+                    g->latch[i] = 0;
+                    prio = g->priority[i];
+                    fast_gic_sync_spi_count(g, i);
+                }
+                if (k->depth < 32) k->stack[k->depth++] = (HvGicActive){(uint16_t)i, prio, (uint8_t)grp};
+                fast_gic_update_full_self(g, cpu, c);
+                v = (uint64_t)i;
+            }
+            hv_gic_cpu_unlock(k);
+            hv_gic_dist_unlock(g);
         }
-        hv_gic_cpu_unlock(k);
         if (rt != 31u) cpu->x[rt] = v;
         if (m->stats_interval) m->stats.helper[HV_OP_MRS]++;
         return cpu->helper_ret;
@@ -2561,23 +2644,43 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             return 0;
         }
         if (cpu->el == 0) return 0;
-        /* ICC_EOIR1_EL1 (S3_0_C12_C12_1) / ICC_EOIR0_EL1 (S3_0_C12_C8_1) for local SGI/PPIs (< 32). */
+        /* ICC_EOIR1_EL1 (S3_0_C12_C12_1) / ICC_EOIR0_EL1 (S3_0_C12_C8_1) for local SGI/PPIs and self-routed SPIs. */
         if (reg == (3u << 14 | 0u << 11 | 12u << 7 | 12u << 3 | 1u) ||
             reg == (3u << 14 | 0u << 11 | 12u << 7 | 8u << 3 | 1u)) {
             HvGic *g = m->gic;
             uint32_t intid = (uint32_t)(xt & 0xffffffu);
-            if (!g || cpu->index >= HV_MAX_CPUS || intid >= 32u) return 0;
+            if (!g || cpu->index >= HV_MAX_CPUS || intid >= HV_GIC_NUM_IRQS) return 0;
             int c = (int)cpu->index;
             HvGicCpu *k = &g->cpu[c];
-            hv_gic_cpu_lock(k);
-            if (atomic_load_explicit(&k->spi_pending_cnt, memory_order_acquire) != 0) {
+            if (intid < 32u) {
+                hv_gic_cpu_lock(k);
+                if (atomic_load_explicit(&k->spi_pending_cnt, memory_order_acquire) == 0) {
+                    if (k->depth) k->depth--;
+                    if (!(k->icc_ctlr & 2u)) k->active[intid] = 0;
+                    fast_gic_update_local_self(g, cpu, c);
+                    hv_gic_cpu_unlock(k);
+                    if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
+                    return cpu->helper_ret;
+                }
                 hv_gic_cpu_unlock(k);
-                return 0;
             }
+            hv_gic_dist_lock(g);
+            if (intid >= 32u && fast_gic_target_of(g, (int)intid) != c) {
+                hv_gic_dist_unlock(g);
+                return 0; /* SPI routed to another CPU: let full helper wake target */
+            }
+            hv_gic_cpu_lock(k);
             if (k->depth) k->depth--;
-            if (!(k->icc_ctlr & 2u)) k->active[intid] = 0;
-            fast_gic_update_local_self(g, cpu, c);
+            if (!(k->icc_ctlr & 2u)) {
+                if (intid < 32u) k->active[intid] = 0;
+                else {
+                    g->active[intid] = 0;
+                    fast_gic_sync_spi_count(g, (int)intid);
+                }
+            }
+            fast_gic_update_full_self(g, cpu, c);
             hv_gic_cpu_unlock(k);
+            hv_gic_dist_unlock(g);
             if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
             return cpu->helper_ret;
         }

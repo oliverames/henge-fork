@@ -33,7 +33,7 @@ typedef struct HvGicCpu {
 
 typedef struct HvGic {
     HvMachine *m;
-    pthread_mutex_t mu;            /* distributor SPI lock (canonical order: g->mu -> cpu[c].lock) */
+    _Alignas(128) _Atomic uint32_t dist_lock; /* distributor SPI spinlock (canonical order: dist_lock -> cpu[c].lock) */
     uint8_t spi_counted[HV_GIC_NUM_IRQS]; /* 0 = not counted; c + 1 = counted in cpu[c].spi_pending_cnt */
     uint32_t ctlr;                 /* GICD_CTLR */
     /* SPIs (INTIDs 32 and up; entries below 32 are unused: see HvGicCpu) */
@@ -49,6 +49,20 @@ typedef struct HvGic {
     uint64_t spi_on[(HV_GIC_NUM_IRQS + 63) / 64]; /* SPIs that may be enabled (a superset: hppi checks each) */
     HvGicCpu cpu[HV_MAX_CPUS];
 } HvGic;
+
+static inline void hv_gic_dist_lock(HvGic *g) {
+    while (atomic_exchange_explicit(&g->dist_lock, 1u, memory_order_acquire)) {
+        while (atomic_load_explicit(&g->dist_lock, memory_order_relaxed)) {
+#if defined(__aarch64__)
+            __asm__ volatile("yield");
+#endif
+        }
+    }
+}
+
+static inline void hv_gic_dist_unlock(HvGic *g) {
+    atomic_store_explicit(&g->dist_lock, 0u, memory_order_release);
+}
 
 static inline void hv_gic_cpu_lock(HvGicCpu *k) {
     while (atomic_exchange_explicit(&k->lock, 1u, memory_order_acquire)) {

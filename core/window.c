@@ -32,9 +32,9 @@
 #include "mmu.h"
 
 #define WPAGE (1ull << HV_TLB_PAGE_BITS)
-/* One never-mapped page past the window: an access that starts in its last page (or a grouped stretch up to
-   GROUP_SPAN bytes) and runs past the end faults there and takes the TLB path instead of reaching host memory. */
-#define WGUARD WPAGE
+/* Two never-mapped pages (32 KB) past the window: guards accesses starting near the end of the window
+   and windowed EL0 groups spanning up to 16 KB so they fault to the TLB path instead of reaching host memory. */
+#define WGUARD (2ull * WPAGE)
 #define SLOTS 65536u       /* hash slots: twice MAXPAGES */
 #define MAXPAGES (SLOTS / 2) /* 32768 pages = 512 MB mapped per window */
 #define EVICT_BATCH 1024u  /* partial clock eviction batch when full */
@@ -323,9 +323,12 @@ int hv_window_reserve(HvMachine *m, int ncpus) {
     pool->va_lo = va_lo;
     pool->size = size;
     int want = pool_target_count(size, ncpus);
+    int min_win = ncpus > 1 ? ncpus : 1;
+    if (min_win > HV_WINDOW_POOL_MAX) min_win = HV_WINDOW_POOL_MAX;
+retry_mode:;
     /* Hold a temporary VA headroom guard while reserving windows so Metal/iOS allocators never starve.
        Guest RAM is already mapped before hv_window_reserve, so 4 GB headroom lets iPhone Duo's
-       extended-VA map fit 3 x 16 GB or 6 x 8 GB windows safely alongside Metal. */
+       extended-VA map fit 3 x 16 GB or 5-6 x 8 GB windows safely alongside Metal. */
     uint64_t headroom = size >= (32ull << 30) ? (8ull << 30) : size >= (8ull << 30) ? (4ull << 30) : (2ull << 30);
     void *guard = mmap(NULL, headroom, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (guard == MAP_FAILED && headroom > (2ull << 30)) {
@@ -347,9 +350,29 @@ int hv_window_reserve(HvMachine *m, int ncpus) {
         pool->win[pool->nwin++] = w;
     }
     if (guard != MAP_FAILED) munmap(guard, headroom);
-    if (pool->nwin == 0) {
-        fprintf(stderr, "henge: no room for user-memory windows of %llu GB; running without them\n",
-                (unsigned long long)(size >> 30));
+    /* Never run with fewer windows than vCPUs: an unattached vCPU on HV_WINDOW_DUMMY_BASE takes a
+       SIGBUS fallback on every EL0 load/store. Step down from 16 GB to 8 GB, or disable windows. */
+    if (pool->nwin < min_win) {
+        int got = pool->nwin;
+        for (int i = 0; i < pool->nwin; i++) {
+            munmap(pool->win[i]->base, pool->win[i]->size + WGUARD);
+            free(pool->win[i]);
+            pool->win[i] = NULL;
+        }
+        pool->nwin = 0;
+        if (mode == 16) {
+            fprintf(stderr, "henge: only %d x 16 GB window fit for %d CPUs; stepping down to 8 GB [4 GB, 12 GB)\n",
+                    got, min_win);
+            mode = 8;
+            hv_knob[HV_K_EL0WINDOW] = 8;
+            window_layout(mode, &va_lo, &size);
+            pool->va_lo = va_lo;
+            pool->size = size;
+            want = pool_target_count(size, ncpus);
+            goto retry_mode;
+        }
+        fprintf(stderr, "henge: only %d x %llu GB window fit for %d CPUs; running without windows\n",
+                got, (unsigned long long)(size >> 30), min_win);
         free(pool);
         hv_knob[HV_K_EL0WINDOW] = 0;
         return -1;

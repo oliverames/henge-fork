@@ -75,10 +75,11 @@ typedef struct {
    own. If that check fails, the block runs a plain translation of the
    instructions from the first through `end` instead (copy_at) and comes back
    after them. See plan_groups. */
-#define MAX_GROUPS 8
+#define MAX_GROUPS 16
 #define GROUP_SLOTS 4
-#define GROUP_SPAN 4096   /* bytes one group may cover */
-#define GROUP_INSNS 48    /* and instructions */
+#define GROUP_SPAN 4096      /* bytes one software-TLB group may cover (same 16 KB page) */
+#define WIN_GROUP_SPAN 16384 /* bytes one windowed EL0 group may cover (guarded by 32 KB WGUARD) */
+#define GROUP_INSNS 48       /* and instructions */
 typedef struct {
     int32_t lo, hi;       /* bytes touched, relative to the base at the first access */
     uint8_t store, base, slot, live, need_slot, win;
@@ -3724,6 +3725,8 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
     static int win_nogroup = -1;
     if (win_nogroup < 0) win_nogroup = getenv("HV_WINDOW_NOGROUP") != NULL;
     if (win_nogroup && hv_window_enabled() && !(e->flags & HV_BLOCK_EL1)) return;
+    int win_el0 = hv_window_enabled() && !e->in_cold && !e->flat && !(e->flags & HV_BLOCK_EL1) && !hv_knob[HV_K_TEST3];
+    int64_t max_span = win_el0 ? WIN_GROUP_SPAN : GROUP_SPAN;
     int cur[32];
     int64_t delta[32];
     for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
@@ -3814,7 +3817,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                     int64_t imm = (int64_t)((insn >> 10) & 0xfff) << (((insn >> 22) & 1) ? 12 : 0);
                     if ((insn >> 30) & 1) imm = -imm;
                     int64_t next_d = delta[rn] + imm;
-                    if (next_d >= -GROUP_SPAN && next_d <= GROUP_SPAN) {
+                    if (next_d >= -max_span && next_d <= max_span) {
                         cur[rd] = cur[rn];
                         delta[rd] = next_d;
                         continue;
@@ -3865,7 +3868,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
             Group *g = cur[b] >= 0 ? &e->grp[cur[b]] : NULL;
             if (g) {
                 int64_t lo = off < g->lo ? off : g->lo, hi = off + op.bytes > g->hi ? off + op.bytes : g->hi;
-                if (hi - lo > GROUP_SPAN || i - g->first > GROUP_INSNS) g = NULL;
+                if (hi - lo > max_span || i - g->first > GROUP_INSNS) g = NULL;
                 else {
                     g->lo = (int32_t)lo, g->hi = (int32_t)hi, g->last = (uint16_t)i, g->store |= op.store;
                     e->gid[i] = (int8_t)cur[b], e->grole[i] = 2, e->goff[i] = (int32_t)off;

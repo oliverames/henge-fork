@@ -234,7 +234,7 @@ static void end_of_interrupt(HvGic *g, int c, int intid) {
         }
         hv_gic_cpu_unlock(k);
     }
-    pthread_mutex_lock(&g->mu);
+    hv_gic_dist_lock(g);
     hv_gic_cpu_lock(k);
     if (k->depth) k->depth--;
     int deact = !(k->icc_ctlr & 2);
@@ -256,7 +256,7 @@ static void end_of_interrupt(HvGic *g, int c, int intid) {
             hv_gic_cpu_unlock(&g->cpu[t]);
         }
     }
-    pthread_mutex_unlock(&g->mu);
+    hv_gic_dist_unlock(g);
 }
 
 static uint64_t icc_read(HvMachine *m, HvCpu *cpu, uint32_t reg) {
@@ -274,11 +274,11 @@ static uint64_t icc_read(HvMachine *m, HvCpu *cpu, uint32_t reg) {
             return v;
         }
         hv_gic_cpu_unlock(k);
-        pthread_mutex_lock(&g->mu);
+        hv_gic_dist_lock(g);
         hv_gic_cpu_lock(k);
         uint64_t v = acknowledge_locked(g, c, grp);
         hv_gic_cpu_unlock(k);
-        pthread_mutex_unlock(&g->mu);
+        hv_gic_dist_unlock(g);
         return v;
     }
     case R(3, 0, 12, 12, 2): /* HPPIR1 */
@@ -292,12 +292,12 @@ static uint64_t icc_read(HvMachine *m, HvCpu *cpu, uint32_t reg) {
             return v;
         }
         hv_gic_cpu_unlock(k);
-        pthread_mutex_lock(&g->mu);
+        hv_gic_dist_lock(g);
         hv_gic_cpu_lock(k);
         int h = hppi(g, c, 0);
         uint64_t v = h != SPURIOUS && F(g, c, group, h) == grp ? (uint64_t)h : SPURIOUS;
         hv_gic_cpu_unlock(k);
-        pthread_mutex_unlock(&g->mu);
+        hv_gic_dist_unlock(g);
         return v;
     }
     case R(3, 0, 12, 12, 5): return 7; /* SRE: system registers only */
@@ -357,14 +357,14 @@ static void icc_write(HvMachine *m, HvCpu *cpu, uint32_t reg, uint64_t v) {
                 return;
             }
             hv_gic_cpu_unlock(k);
-            pthread_mutex_lock(&g->mu);
+            hv_gic_dist_lock(g);
             hv_gic_cpu_lock(k);
             k->active[intid] = 0;
             if (c < ncpus(g)) update_cpu_locked(g, c);
             hv_gic_cpu_unlock(k);
-            pthread_mutex_unlock(&g->mu);
+            hv_gic_dist_unlock(g);
         } else {
-            pthread_mutex_lock(&g->mu);
+            hv_gic_dist_lock(g);
             g->active[intid] = 0;
             sync_spi_count(g, intid);
             int t = target_of(g, intid);
@@ -373,7 +373,7 @@ static void icc_write(HvMachine *m, HvCpu *cpu, uint32_t reg, uint64_t v) {
                 update_cpu_locked(g, t);
                 hv_gic_cpu_unlock(&g->cpu[t]);
             }
-            pthread_mutex_unlock(&g->mu);
+            hv_gic_dist_unlock(g);
         }
         return;
     }
@@ -395,12 +395,12 @@ static void icc_write(HvMachine *m, HvCpu *cpu, uint32_t reg, uint64_t v) {
                 hv_gic_cpu_unlock(tk);
             } else {
                 hv_gic_cpu_unlock(tk);
-                pthread_mutex_lock(&g->mu);
+                hv_gic_dist_lock(g);
                 hv_gic_cpu_lock(tk);
                 tk->latch[intid] = 1;
                 update_cpu_locked(g, t);
                 hv_gic_cpu_unlock(tk);
-                pthread_mutex_unlock(&g->mu);
+                hv_gic_dist_unlock(g);
             }
         }
         return;
@@ -415,11 +415,11 @@ static void icc_write(HvMachine *m, HvCpu *cpu, uint32_t reg, uint64_t v) {
         return;
     }
     hv_gic_cpu_unlock(k);
-    pthread_mutex_lock(&g->mu);
+    hv_gic_dist_lock(g);
     hv_gic_cpu_lock(k);
     if (apply_icc_reg(k, reg, v)) update_cpu_locked(g, c);
     hv_gic_cpu_unlock(k);
-    pthread_mutex_unlock(&g->mu);
+    hv_gic_dist_unlock(g);
 }
 
 /* ---- MMIO: bitmap, byte and route registers shared by GICD and GICR ---- */
@@ -622,26 +622,26 @@ static void redist_write(void *opaque, uint64_t off, uint64_t v, unsigned size) 
         return;
     }
     hv_gic_cpu_unlock(k);
-    pthread_mutex_lock(&g->mu);
+    hv_gic_dist_lock(g);
     hv_gic_cpu_lock(k);
     if (a >= 0x80 && a < 0x1000 && bank0(a)) bank_write(g, c, a, word, mask, 0, 32, 1);
     update_cpu_locked(g, c);
     hv_gic_cpu_unlock(k);
-    pthread_mutex_unlock(&g->mu);
+    hv_gic_dist_unlock(g);
 }
 
 /* Shared distributor operations take g->mu (canonical order: g->mu -> cpu[c].lock).
    Per-CPU ICC/PPI/redistributor fast paths take only cpu[c].lock when spi_pending_cnt == 0. */
 void hv_gicv3_update(HvGic *g) {
-    pthread_mutex_lock(&g->mu);
+    hv_gic_dist_lock(g);
     hv_gicv3_update_body(g);
-    pthread_mutex_unlock(&g->mu);
+    hv_gic_dist_unlock(g);
 }
 
 void hv_gicv3_set_irq(HvGic *g, int intid, int level) {
-    pthread_mutex_lock(&g->mu);
+    hv_gic_dist_lock(g);
     hv_gicv3_set_irq_body(g, intid, level);
-    pthread_mutex_unlock(&g->mu);
+    hv_gic_dist_unlock(g);
 }
 
 void hv_gicv3_set_ppi(HvGic *g, int c, int intid, int level) {
@@ -662,7 +662,7 @@ void hv_gicv3_set_ppi(HvGic *g, int c, int intid, int level) {
         return;
     }
     hv_gic_cpu_unlock(k);
-    pthread_mutex_lock(&g->mu);
+    hv_gic_dist_lock(g);
     hv_gic_cpu_lock(k);
     if (k->level[intid] != level) {
         if (k->edge[intid] && level) k->latch[intid] = 1;
@@ -670,37 +670,33 @@ void hv_gicv3_set_ppi(HvGic *g, int c, int intid, int level) {
         if (c < ncpus(g)) update_cpu_locked(g, c);
     }
     hv_gic_cpu_unlock(k);
-    pthread_mutex_unlock(&g->mu);
+    hv_gic_dist_unlock(g);
 }
 
 void hv_gicv3_pend(HvGic *g, int intid) {
-    pthread_mutex_lock(&g->mu);
+    hv_gic_dist_lock(g);
     hv_gicv3_pend_body(g, intid);
-    pthread_mutex_unlock(&g->mu);
+    hv_gic_dist_unlock(g);
 }
 
 static uint64_t dist_read(void *opaque, uint64_t off, unsigned size) {
-    pthread_mutex_lock(&((HvGic *)opaque)->mu);
+    hv_gic_dist_lock((HvGic *)opaque);
     uint64_t v_ = dist_read_body(opaque, off, size);
-    pthread_mutex_unlock(&((HvGic *)opaque)->mu);
+    hv_gic_dist_unlock((HvGic *)opaque);
     return v_;
 }
 
 static void dist_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
-    pthread_mutex_lock(&((HvGic *)opaque)->mu);
+    hv_gic_dist_lock((HvGic *)opaque);
     dist_write_body(opaque, off, v, size);
-    pthread_mutex_unlock(&((HvGic *)opaque)->mu);
+    hv_gic_dist_unlock((HvGic *)opaque);
 }
 
 HvGic *hv_gicv3_create(HvMachine *m, uint64_t dist_pa, uint64_t redist_pa) {
     HvGic *g = NULL;
     if (posix_memalign((void **)&g, 128, sizeof *g) != 0 || !g) return NULL;
     memset(g, 0, sizeof *g);
-    pthread_mutexattr_t ra;
-    pthread_mutexattr_init(&ra);
-    pthread_mutexattr_settype(&ra, PTHREAD_MUTEX_RECURSIVE);
-    pthread_mutex_init(&g->mu, &ra);
-    pthread_mutexattr_destroy(&ra);
+    atomic_store_explicit(&g->dist_lock, 0u, memory_order_relaxed);
     g->m = m;
     for (int c = 0; c < HV_MAX_CPUS; c++) {
         atomic_store_explicit(&g->cpu[c].lock, 0u, memory_order_relaxed);
