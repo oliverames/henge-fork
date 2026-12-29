@@ -112,6 +112,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     BOOL plain_buffer; /* the object is that buffer */
     uint32_t generation; /* a new mapping since: what was made from it is out of date */
     uint64_t refreshed_exec; /* HvReplay->exec_seq when guest pages were last verified */
+    uint64_t verified_exec;  /* HvReplay->exec_seq when object-list entry was last verified */
     HvObject *follows; /* made from this one's buffer */
     uint32_t follows_generation;
     uint64_t length;
@@ -285,6 +286,14 @@ static HvFrame *new_frame(uint32_t w, uint32_t h) {
     return f->pixels ? f : nil;
 }
 
+typedef struct HvDeferItem {
+    struct HvDeferItem *next;
+    uint64_t wait_seq;
+    uint32_t kind; /* 0 = channel stamp completion, 1 = mapper done */
+    uint32_t ch;
+    uint64_t val;  /* stamp (kind 0) or mapper index (kind 1) */
+} HvDeferItem;
+
 @class HvContext;
 
 @interface HvReplay : NSObject {
@@ -293,6 +302,13 @@ static HvFrame *new_frame(uint32_t w, uint32_t h) {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLCommandQueue> present_queue;
+    id<MTLEvent> present_event;
+    uint64_t present_event_val; /* worker only: latest value signaled on r->queue */
+    uint64_t screen_event_val;  /* protected by screen_lock: value present_queue waits for */
+    os_unfair_lock defer_lock;
+    uint64_t commit_seq;    /* worker + defer_lock: monotonic real-CB commit counter */
+    uint64_t completed_seq; /* defer_lock: highest completed real-CB seq */
+    HvDeferItem *defer_head, *defer_tail;
     uint64_t max_bytes; /* the longest object: what Metal takes as one buffer here, and no more than 8 GB, the RAM of a large guest */
     dispatch_queue_t worker;
     NSMutableDictionary<NSNumber *, HvTaskTable *> *tasks;
@@ -874,13 +890,7 @@ static void refresh_pages(HvReplay *r, uint32_t task, HvObject *o) {
     if (!o->mapped) return;
     if (r->exec_seq && o->refreshed_exec == r->exec_seq) return;
     uint64_t n = (o->length + 0x3fff) >> 14;
-    uint32_t stack[256];
-    uint32_t *now = n <= 256 ? stack : malloc(n * 4);
-    if (!now) return;
-    hv_pvg_lite_task_pages(r->lite, task, o->vpage, n, now);
-    BOOL same = memcmp(now, o->pages, n * 4) == 0;
-    if (now != stack) free(now);
-    if (same) {
+    if (o->pages && hv_pvg_lite_task_pages_match(r->lite, task, o->vpage, n, o->pages)) {
         o->refreshed_exec = r->exec_seq;
         return;
     }
@@ -1402,7 +1412,9 @@ static unsigned long long archive_cap(void) {
         else if (tag == 0x33) objc_setAssociatedObject(state, &kind_key, @(KIND_TILE), OBJC_ASSOCIATION_RETAIN);
         else if ([(MTLRenderPipelineDescriptor *)descriptor vertexFunction].patchType != MTLPatchTypeNone)
             objc_setAssociatedObject(state, &kind_key, @(KIND_PATCHES), OBJC_ASSOCIATION_RETAIN);
-        if (tag == 0xe && getenv("HV_SHADER_DUMP") && atoi(getenv("HV_SHADER_DUMP"))) { /* m4 fork: blend state as this iOS read it */
+        static int shader_dump = -1;
+        if (shader_dump < 0) shader_dump = getenv("HV_SHADER_DUMP") && atoi(getenv("HV_SHADER_DUMP"));
+        if (tag == 0xe && shader_dump) { /* blend state debug dump */
             MTLRenderPipelineDescriptor *rp = descriptor;
             for (int i = 0; i < 4; i++) {
                 MTLRenderPipelineColorAttachmentDescriptor *c = rp.colorAttachments[i];
@@ -1414,7 +1426,7 @@ static unsigned long long archive_cap(void) {
                         (unsigned long)c.writeMask);
             }
         }
-        if (state && tag == 0xe && getenv("HV_PVG_TRACE_FILE")) {
+        if (state && tag == 0xe && hv_pvg_trace_on()) {
             MTLRenderPipelineDescriptor *rp = descriptor;
             objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"%@ / %@ -> fmt %lu blend %d", rp.vertexFunction.name, rp.fragmentFunction.name, (unsigned long)rp.colorAttachments[0].pixelFormat, (int)rp.colorAttachments[0].blendingEnabled], OBJC_ASSOCIATION_RETAIN);
         }
@@ -1426,7 +1438,7 @@ static unsigned long long archive_cap(void) {
         NSError *err = nil;
         id state = [self pipelineState:tag descriptor:descriptor error:&err];
         if (!state) [self complain:[NSString stringWithFormat:@"compute pipeline: %@", err.localizedDescription]];
-        else objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"compute %@", [[descriptor computeFunction] name]], OBJC_ASSOCIATION_RETAIN);
+        else if (hv_pvg_trace_on()) objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"compute %@", [[descriptor computeFunction] name]], OBJC_ASSOCIATION_RETAIN);
         return state;
     }
     if (tag == 3) { /* sampler: {tag, size, ref, bits, lod min, lod max, ...} */
@@ -2031,8 +2043,10 @@ static uint32_t surface_page_entry(HvPvgLite *lite, uint32_t list, uint64_t n, u
         if (copy_all || !surface->mapping_in_buffer || surface->fourcc == 0x34343466u || surface->fourcc == 0x66343434u)
             [self newIOSurface:surface mapping:mapping];
     }
-    fprintf(stderr, "hengevm: pvg-metal: surface %llu: %llux%llu, row %llu, %llu KB, fourcc %c%c%c%c planes %u\n", mapping, (unsigned long long)sw, (unsigned long long)sh, row, alloc >> 10, desc[7], desc[6], desc[5], desc[4], planes);
-        return surface;
+    static int surface_log = -1;
+    if (surface_log < 0) surface_log = getenv("HV_PVG_SURFACE_LOG") != NULL;
+    if (surface_log) fprintf(stderr, "hengevm: pvg-metal: surface %llu: %llux%llu, row %llu, %llu KB, fourcc %c%c%c%c planes %u\n", mapping, (unsigned long long)sw, (unsigned long long)sh, row, alloc >> 10, desc[7], desc[6], desc[5], desc[4], planes);
+    return surface;
 }
 
 /* The surface under a mapping id as the guest describes it now. macOS 14's driver reuses ids for new surfaces
@@ -2143,11 +2157,14 @@ static uint32_t surface_page_entry(HvPvgLite *lite, uint32_t list, uint64_t n, u
 
 - (HvObject *)object:(uint32_t)ref task:(uint32_t)task {
     if (!ref) return nil;
+    HvTaskTable *objs = replay_task_table(self, task, YES);
+    HvObject *o = task_table_get(objs, ref);
+    if (exec_seq && o && o->verified_exec == exec_seq && !o->making && o->object &&
+        (!o->follows || o->follows->generation == o->follows_generation))
+        return o;
     uint64_t list = hv_pvg_lite_task_objects(lite, task);
     uint32_t e[3];
     if (!list || hv_pvg_lite_task_read(lite, task, list + (uint64_t)ref * 12, e, 12)) return nil;
-    HvTaskTable *objs = replay_task_table(self, task, YES);
-    HvObject *o = task_table_get(objs, ref);
     if (o && !memcmp(o->entry, e, 12)) {
         if (o->making) { [self complain:@"an object made from itself"]; return nil; }
         /* macOS 14's driver names a surface before it writes the surface's description: try again a while.
@@ -2165,16 +2182,25 @@ static uint32_t surface_page_entry(HvPvgLite *lite, uint32_t list, uint64_t n, u
             [self make:again task:task];
             static int told;
             if (again->object && told++ < 30) fprintf(stderr, "hengevm: pvg-metal: task %u ref %u: texture made on try %u%s\n", task, ref, tries, replaced ? " (surface replaced)" : "");
+            if (exec_seq && again->object && !again->follows) again->verified_exec = exec_seq;
             return again;
         }
-        if (!o->follows) return o;
+        if (!o->follows) {
+            if (exec_seq && o->object) o->verified_exec = exec_seq;
+            return o;
+        }
         if (o->follows->mapped) refresh_pages(self, task, o->follows);
-        if (o->follows->generation == o->follows_generation) return o;
+        if (o->follows->generation == o->follows_generation) {
+            if (exec_seq && o->object) o->verified_exec = exec_seq;
+            return o;
+        }
     }
     o = [HvObject new];
     memcpy(o->entry, e, 12);
     task_table_set(objs, ref, o);
     [self make:o task:task];
+    if (exec_seq && o->object && (!o->follows || o->follows->generation == o->follows_generation))
+        o->verified_exec = exec_seq;
     return o;
 }
 
@@ -2543,12 +2569,12 @@ static BOOL place_ok(id<MTLTexture> t, NSUInteger level, NSUInteger slice, NSUIn
 /* One serialized call. Tags are the guest's. */
 - (void)useHeaps:(const uint32_t *)refs count:(uint32_t)n task:(uint32_t)task encoder:(id)e stages:(int)stages {
     id<MTLHeap> __unsafe_unretained list[64];
-    NSMutableArray *keep = [NSMutableArray new];
+    id strong[64];
     uint32_t have = 0;
     for (uint32_t i = 0; i < n && have < 64; i++) {
         id heap = [self get:refs[i] kind:KIND_HEAP task:task];
         if (!heap) continue;
-        [keep addObject:heap];
+        strong[have] = heap;
         list[have++] = heap;
     }
     if (!have) return;
@@ -2626,10 +2652,13 @@ static BOOL group_ok(const Gpu *gpu, MTLSize s) {
         if (r.size >= 4 + U32(0) * 4ull) [self useHeaps:(const uint32_t *)(r.p + 4) count:U32(0) task:task encoder:e stages:-1];
         break;
     case 116: { /* Metal crashes on a missing pipeline, and on drawing without one */
-        id state = [self get:U32(0) kind:ANY_RENDER task:task];
+        HvObject *po = [self object:U32(0) task:task];
+        uint32_t kind = po && po->object ? kind_of(po) : 0;
+        id state = (kind & ANY_RENDER) ? po->object : nil;
+        if (po && po->object && !state)
+            [self complain:[NSString stringWithFormat:@"an object of kind %x where the call takes %x", po->kind, ANY_RENDER]];
         if (state) [e setRenderPipelineState:state];
-        uint32_t kind = state ? kind_of_pipeline(state) : 0;
-        pipeline_set = kind == KIND_RENDER, patches_set = kind == KIND_PATCHES; /* a tile pipeline takes their place */
+        pipeline_set = state && kind == KIND_RENDER, patches_set = state && kind == KIND_PATCHES; /* a tile pipeline takes their place */
         if (!state) tile_set = NO;
         else if (kind == KIND_TILE) tile_set = YES;
         if (tracing) fprintf(stderr, "trace:  pipeline %u %s\n", U32(0), [objc_getAssociatedObject(state, "hvname") UTF8String]);
@@ -2793,12 +2822,12 @@ static BOOL group_ok(const Gpu *gpu, MTLSize s) {
         uint32_t count = U32(0);
         if (count > 256 || r.size < 8 + count * 4ull) break;
         __unsafe_unretained id<MTLResource> items[256];
-        NSMutableArray *keep = [NSMutableArray new];
+        id strong[256];
         uint32_t have = 0;
         for (uint32_t i = 0; i < count; i++) {
             id x = [self get:U32(8 + i * 4) kind:KIND_BUFFER | KIND_TEXTURE | KIND_HEAP task:task];
             if (!x || [x conformsToProtocol:@protocol(MTLHeap)]) continue;
-            [keep addObject:x];
+            strong[have] = x;
             items[have++] = x;
         }
         if (!have) break;
@@ -3323,6 +3352,13 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
     static int sync = -1; /* HV_PVG_SYNC: wait for the GPU after every batch */
     if (sync < 0) sync = getenv("HV_PVG_SYNC") != NULL;
     HvPvgLite *l = lite;
+    os_unfair_lock_lock(&defer_lock);
+    uint64_t my_seq = ++commit_seq;
+    os_unfair_lock_unlock(&defer_lock);
+    if (present_event && present_queue) {
+        uint64_t ev = ++present_event_val;
+        [cb encodeSignalEvent:present_event value:ev];
+    }
     atomic_fetch_add(&inflight, 1);
     dispatch_group_enter(completions);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
@@ -3331,6 +3367,29 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
             if (!(n & (n - 1))) fprintf(stderr, "hengevm: pvg-metal: command buffer: %s (%llu failed)\n", done.error.localizedDescription.UTF8String, n);
         }
         if (complete) hv_pvg_lite_complete(l, ch, stamp);
+        HvDeferItem *ready = NULL, *ready_tail = NULL;
+        os_unfair_lock_lock(&self->defer_lock);
+        if (my_seq > self->completed_seq) self->completed_seq = my_seq;
+        while (self->defer_head && self->defer_head->wait_seq <= self->completed_seq) {
+            HvDeferItem *it = self->defer_head;
+            self->defer_head = it->next;
+            if (!self->defer_head) self->defer_tail = NULL;
+            it->next = NULL;
+            if (ready_tail) ready_tail->next = it; else ready = it;
+            ready_tail = it;
+        }
+        os_unfair_lock_unlock(&self->defer_lock);
+        while (ready) {
+            HvDeferItem *it = ready;
+            ready = it->next;
+            if (it->kind == 0) {
+                hv_pvg_lite_complete(l, it->ch, (uint32_t)it->val);
+            } else {
+                hv_pvg_lite_mapper_done(l, it->val);
+                dispatch_group_leave(self->completions);
+            }
+            free(it);
+        }
         atomic_fetch_sub(&self->inflight, 1);
         dispatch_group_leave(self->completions);
     }];
@@ -3339,12 +3398,33 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
     if (sync) [cb waitUntilCompleted];
 }
 
-/* A command that used the GPU not at all, or waited for by others: its stamp after everything before it. */
+/* A command that used the GPU not at all, or waited for by others: its stamp after everything before it.
+   Piggybacks on the latest real GPU command buffer instead of allocating and committing an empty one. */
 - (void)finishChannel:(uint32_t)ch stamp:(uint32_t)stamp {
-    if (atomic_load(&inflight) == 0) {
+    os_unfair_lock_lock(&defer_lock);
+    if (completed_seq >= commit_seq) {
+        os_unfair_lock_unlock(&defer_lock);
         hv_pvg_lite_complete(lite, ch, stamp);
         return;
     }
+    if (defer_tail && defer_tail->wait_seq == commit_seq && defer_tail->kind == 0 && defer_tail->ch == ch) {
+        defer_tail->val = stamp; /* coalesce consecutive non-GPU stamps on the same channel */
+        os_unfair_lock_unlock(&defer_lock);
+        return;
+    }
+    HvDeferItem *it = malloc(sizeof *it);
+    if (it) {
+        it->next = NULL;
+        it->wait_seq = commit_seq;
+        it->kind = 0;
+        it->ch = ch;
+        it->val = stamp;
+        if (defer_tail) defer_tail->next = it; else defer_head = it;
+        defer_tail = it;
+        os_unfair_lock_unlock(&defer_lock);
+        return;
+    }
+    os_unfair_lock_unlock(&defer_lock);
     [self commit:[queue commandBuffer] channel:ch stamp:stamp complete:YES];
 }
 
@@ -3751,6 +3831,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
     }
     os_unfair_lock_lock(&screen_lock);
     screen_tex = surface->scanout, screen_half = half, screen_w = surface->surface_w, screen_h = surface->surface_h;
+    screen_event_val = present_event_val;
     screen_dirty = YES;
     [self kickPresenter:YES];
     os_unfair_lock_unlock(&screen_lock);
@@ -3834,6 +3915,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         os_unfair_lock_lock(&screen_lock);
         tex = screen_tex, half = screen_half, ctex = cursor_tex, shown = cursor_shown;
         cw0 = cursor_w, ch0 = cursor_h, hx = cursor_hot_x, hy = cursor_hot_y;
+        uint64_t wait_ev = screen_event_val;
         BOOL same_target = layer_generation == generation && layer == target;
         BOOL same_size = screen_w == W && screen_h == H;
         if (same_target && same_size) {
@@ -3848,6 +3930,8 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
             continue;
         }
         id<MTLCommandBuffer> cb = [(present_queue ?: queue) commandBuffer];
+        if (present_queue && present_event && wait_ev)
+            [cb encodeWaitForEvent:present_event value:wait_ev];
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = drawable.texture;
         pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -4027,7 +4111,9 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         r->max_bytes = MIN((uint64_t)dev.maxBufferLength, 8ull << 30);
         r->queue = [dev newCommandQueueWithMaxCommandBufferCount:64];
         r->present_queue = [dev newCommandQueue];
-        r->worker = dispatch_queue_create("hengevm.pvg", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        r->present_event = [dev newEvent];
+        r->defer_lock = OS_UNFAIR_LOCK_INIT;
+        r->worker = dispatch_queue_create("hengevm.pvg", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
         r->presenter = dispatch_queue_create("hengevm.present", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         r->archive_io = dispatch_queue_create("hengevm.archive", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
         r->screen_lock = OS_UNFAIR_LOCK_INIT;
@@ -4097,6 +4183,15 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
             r->planar = nil;
             r->screen_tex = nil;
             r->last_cb = nil;
+            r->present_event = nil;
+            os_unfair_lock_lock(&r->defer_lock);
+            while (r->defer_head) {
+                HvDeferItem *it = r->defer_head;
+                r->defer_head = it->next;
+                free(it);
+            }
+            r->defer_tail = NULL;
+            os_unfair_lock_unlock(&r->defer_lock);
             r->readback = r->test_readback = nil;
             free(r->base); r->base = NULL;
             free(r->cmd_buf); r->cmd_buf = NULL; r->cmd_buf_cap = 0;
@@ -4172,7 +4267,9 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                         os_unfair_lock_lock(&r->screen_lock);
                         r->cursor_shown = args[1] & 1;
                         os_unfair_lock_unlock(&r->screen_lock);
-                        if (getenv("HV_PVG_CURSOR_LOG")) fprintf(stderr, "pvgcursor show %u\n", args[1]);
+                        static int cursor_log = -1;
+                        if (cursor_log < 0) cursor_log = getenv("HV_PVG_CURSOR_LOG") != NULL;
+                        if (cursor_log) fprintf(stderr, "pvgcursor show %u\n", args[1]);
                         [r drawCursor];
                     }
                 }
@@ -4256,8 +4353,28 @@ void hv_pvg_metal_after_gpu(HvPvgMetal *m, HvPvgLite *lite, uint64_t index) {
     HvReplay *r = (__bridge HvReplay *)m;
     dispatch_group_enter(r->completions); /* so a quiesce waits for it too */
     dispatch_async(r->worker, ^{
-        /* Everything before this on the worker has been encoded and committed by now; the queue's command buffers
-           finish in order, so this empty one finishes after all of them. */
+        /* Everything before this on the worker has been encoded and committed by now; attach to the latest
+           real GPU command buffer instead of allocating and committing an empty one. */
+        os_unfair_lock_lock(&r->defer_lock);
+        if (r->completed_seq >= r->commit_seq) {
+            os_unfair_lock_unlock(&r->defer_lock);
+            hv_pvg_lite_mapper_done(lite, index);
+            dispatch_group_leave(r->completions);
+            return;
+        }
+        HvDeferItem *it = malloc(sizeof *it);
+        if (it) {
+            it->next = NULL;
+            it->wait_seq = r->commit_seq;
+            it->kind = 1;
+            it->ch = 0;
+            it->val = index;
+            if (r->defer_tail) r->defer_tail->next = it; else r->defer_head = it;
+            r->defer_tail = it;
+            os_unfair_lock_unlock(&r->defer_lock);
+            return;
+        }
+        os_unfair_lock_unlock(&r->defer_lock);
         @autoreleasepool {
             id<MTLCommandBuffer> cb = r->queue ? [r->queue commandBuffer] : nil;
             if (!cb) { /* no GPU work can be under way */

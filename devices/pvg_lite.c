@@ -373,7 +373,9 @@ static void display_swap(HvPvgLite *p, uint64_t mapping, const uint32_t *args) {
     if (!d) return;
     memcpy(d + 0xf80, args + 4, 16); /* gamma table offset, length */
     memcpy(d + 0xf90, args + 8, 8);  /* gamma entries, sum */
-    {   /* m4 fork: say what the gamma table is whenever it changes (colour is washed out without it) */
+    static int gamma_log = -1;
+    if (gamma_log < 0) gamma_log = getenv("HV_GAMMA_LOG") != NULL;
+    if (gamma_log) { /* optional gamma table trace */
         static uint32_t last[6];
         if (memcmp(last, args + 4, sizeof last)) {
             memcpy(last, args + 4, sizeof last);
@@ -500,6 +502,44 @@ void hv_pvg_lite_task_pages(HvPvgLite *p, uint32_t task, uint64_t first, uint64_
             for (uint64_t k = 0; k < run; k++) out[i + k] = leaf[in + k] & 0x7fffffff;
         i += run;
     }
+}
+
+/* Returns 1 if the guest's task page table entries for [first, first+n) match expect[0..n-1] (zero allocations). */
+int hv_pvg_lite_task_pages_match(HvPvgLite *p, uint32_t task, uint64_t first, uint64_t n, const uint32_t *expect) {
+    if (task >= 512 || !p->task_root[task]) {
+        for (uint64_t i = 0; i < n; i++) if (expect[i] != 0) return 0;
+        return 1;
+    }
+    uint32_t *root = hv_phys_ptr(p->m, (uint64_t)p->task_root[task] << 14, 0x4000);
+    if (!root) {
+        for (uint64_t i = 0; i < n; i++) if (expect[i] != 0) return 0;
+        return 1;
+    }
+    uint32_t top = root[0], depth = root[1];
+    if (depth < 1 || depth > 3) {
+        for (uint64_t i = 0; i < n; i++) if (expect[i] != 0) return 0;
+        return 1;
+    }
+    for (uint64_t i = 0; i < n;) {
+        uint64_t vpn = first + i;
+        uint32_t page = top;
+        for (int level = (int)depth - 1; level >= 1 && page; level--) {
+            uint32_t *t = hv_phys_ptr(p->m, (uint64_t)page << 14, 0x4000);
+            page = t ? t[(vpn >> (12 * level)) & 0xfff] & 0x7fffffff : 0;
+        }
+        uint32_t *leaf = page ? hv_phys_ptr(p->m, (uint64_t)page << 14, 0x4000) : NULL;
+        uint64_t in = vpn & 0xfff, run = 4096 - in;
+        if (run > n - i) run = n - i;
+        if (leaf) {
+            for (uint64_t k = 0; k < run; k++)
+                if ((leaf[in + k] & 0x7fffffff) != expect[i + k]) return 0;
+        } else {
+            for (uint64_t k = 0; k < run; k++)
+                if (expect[i + k] != 0) return 0;
+        }
+        i += run;
+    }
+    return 1;
 }
 
 uint8_t *hv_pvg_lite_page(HvPvgLite *p, uint32_t guest_page) {
