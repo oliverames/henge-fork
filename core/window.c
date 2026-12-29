@@ -137,6 +137,7 @@ typedef struct HvSharedWindow {
     uint64_t shared_attrs;
     uint64_t live_chunks[4];                 /* 256-bit mask of chunks with chunk_pages[c] > 0 */
     uint64_t confirmed[4];                   /* 256-bit mask of pure-RO L2 chunks verified across >=2 real TTBR0s */
+    uint64_t pending[4];                     /* 256-bit mask of chunks seeded by 1 TTBR0 awaiting 2nd-TTBR0 confirm */
     uint64_t rw_chunks[4];                   /* 256-bit blacklist of chunks containing any writable EL0 page */
     uint16_t chunk_pages[WIN_SHARED_CHUNKS]; /* live mapped page count per 32 MB L2 chunk */
     uint64_t seed_ttbr0[WIN_SHARED_CHUNKS];  /* first real TTBR0 base PA observed per chunk */
@@ -268,13 +269,77 @@ static inline void sync_cpu_swin(HvCpu *cpu, const HvSharedWindow *sw, int real)
     __atomic_store_n(&cpu->swin_base, val, __ATOMIC_SEQ_CST);
 }
 
+static void sw_blacklist_chunk_locked(HvSharedWindow *sw, HvMachine *m, uint32_t ch);
+
+static int sw_l3_has_rw(HvMachine *m, uint64_t l2_desc) {
+    if (!m || (l2_desc & 3ull) != 3ull) return 1;
+    uint64_t l3_pa = l2_desc & 0x0000ffffffffc000ull;
+    HvRam *r = m->main_ram;
+    if (!r || l3_pa < r->pa || l3_pa + WPAGE - r->pa > r->size) {
+        r = NULL;
+        for (int i = 0; i < m->nram; i++) {
+            if (l3_pa >= m->ram[i].pa && l3_pa + WPAGE - m->ram[i].pa <= m->ram[i].size) {
+                r = &m->ram[i];
+                break;
+            }
+        }
+    }
+    if (!r) return 1;
+    const uint64_t *l3_host = (const uint64_t *)(const void *)(r->host + (l3_pa - r->pa));
+    for (uint32_t i = 0; i < 2048u; i++) {
+        uint64_t d = __atomic_load_n(&l3_host[i], __ATOMIC_RELAXED);
+        if ((d & 3ull) != 3ull) continue;
+        if (((d >> 6) & 3u) == 1u) return 1; /* EL0 RW leaf */
+    }
+    return 0;
+}
+
+static void sw_try_confirm_pending(HvCpu *cpu, HvSharedWindow *sw, uint64_t new_ttbr0) {
+    uint64_t tbase = new_ttbr0 & 0x0000ffffffffffffull;
+    if (!tbase) return;
+    spin_lock(&sw->lock);
+    uint64_t pany = sw->pending[0] | sw->pending[1] | sw->pending[2] | sw->pending[3];
+    if (pany) {
+        uint64_t matched[4];
+        if (hv_mmu_match_shared_l2(cpu, new_ttbr0, WIN_SHARED_LO, sw->shared_attrs, sw->pending, sw->shared_l2, matched)) {
+            int changed = 0;
+            for (uint32_t w = 0; w < 4; w++) {
+                uint64_t u = matched[w];
+                while (u) {
+                    uint32_t b = (uint32_t)__builtin_ctzll(u);
+                    u &= u - 1;
+                    uint32_t ch = w * 64u + b;
+                    uint64_t bit = 1ull << b;
+                    if (sw->seed_ttbr0[ch] == tbase) continue;
+                    sw->pending[w] &= ~bit;
+                    if (sw->rw_chunks[w] & bit) continue;
+                    if (sw_l3_has_rw(cpu->m, sw->shared_l2[ch])) {
+                        sw_blacklist_chunk_locked(sw, cpu->m, ch);
+                    } else {
+                        sw->confirmed[w] |= bit;
+                        changed = 1;
+                    }
+                }
+            }
+            if (changed) __atomic_store_n(&sw->gen, sw->gen + 1, __ATOMIC_SEQ_CST);
+        }
+    }
+    spin_unlock(&sw->lock);
+}
+
 static int sw_ttbr0_matches_live_locked(HvCpu *cpu, const HvSharedWindow *sw, uint64_t ttbr0, uint64_t *out_gen) {
     *out_gen = sw->gen;
-    if (!(sw->live_chunks[0] | sw->live_chunks[1] | sw->live_chunks[2] | sw->live_chunks[3])) return 1;
+    uint64_t req[4];
+    uint64_t any = 0;
+    for (int k = 0; k < 4; k++) {
+        req[k] = (sw->live_chunks[k] | sw->confirmed[k]) & ~sw->rw_chunks[k];
+        any |= req[k];
+    }
+    if (!any) return 1;
     uint64_t matched[4];
-    (void)hv_mmu_match_shared_l2(cpu, ttbr0, WIN_SHARED_LO, sw->shared_attrs, sw->live_chunks, sw->shared_l2, matched);
-    return matched[0] == sw->live_chunks[0] && matched[1] == sw->live_chunks[1] &&
-           matched[2] == sw->live_chunks[2] && matched[3] == sw->live_chunks[3];
+    (void)hv_mmu_match_shared_l2(cpu, ttbr0, WIN_SHARED_LO, sw->shared_attrs, req, sw->shared_l2, matched);
+    return matched[0] == req[0] && matched[1] == req[1] &&
+           matched[2] == req[2] && matched[3] == req[3];
 }
 
 /* Attach cpu->swin_base only if new_ttbr0 shares every live L2 chunk currently mapped in m->swin.
@@ -285,6 +350,11 @@ static void swin_attach_for_ttbr0(HvCpu *cpu, HvWindow *w, uint64_t new_ttbr0) {
         __atomic_store_n(&cpu->swin_base, 0, __ATOMIC_RELEASE);
         return;
     }
+    if ((__atomic_load_n(&sw->pending[0], __ATOMIC_RELAXED) |
+         __atomic_load_n(&sw->pending[1], __ATOMIC_RELAXED) |
+         __atomic_load_n(&sw->pending[2], __ATOMIC_RELAXED) |
+         __atomic_load_n(&sw->pending[3], __ATOMIC_RELAXED)) != 0)
+        sw_try_confirm_pending(cpu, sw, new_ttbr0);
     for (int tries = 0; tries < 2; tries++) {
         uint64_t g = __atomic_load_n(&sw->gen, __ATOMIC_ACQUIRE);
         int ok;
@@ -393,7 +463,7 @@ static void sw_drop_all_locked(HvSharedWindow *sw, HvMachine *m) {
         sw->evict_cursor = 0;
     }
     sw->shared_attrs = 0;
-    for (int i = 0; i < 4; i++) sw->confirmed[i] = 0, sw->live_chunks[i] = 0, sw->rw_chunks[i] = 0;
+    for (int i = 0; i < 4; i++) sw->confirmed[i] = 0, sw->pending[i] = 0, sw->live_chunks[i] = 0, sw->rw_chunks[i] = 0;
     for (uint32_t c = 0; c < WIN_SHARED_CHUNKS; c++)
         sw->seed_ttbr0[c] = 0, sw->shared_l2[c] = 0, sw->chunk_pages[c] = 0;
     __atomic_store_n(&sw->gen, sw->gen + 1, __ATOMIC_SEQ_CST);
@@ -409,6 +479,7 @@ static void sw_blacklist_chunk_locked(HvSharedWindow *sw, HvMachine *m, uint32_t
     uint64_t bit = 1ull << (ch & 63u);
     sw->rw_chunks[ch >> 6] |= bit;
     sw->confirmed[ch >> 6] &= ~bit;
+    sw->pending[ch >> 6] &= ~bit;
     if (sw->chunk_pages[ch]) {
         uint64_t lo = sw->va_lo + ((uint64_t)ch << 25);
         uint64_t hi = lo + L2_REGION_BYTES;
@@ -483,29 +554,15 @@ HV_PRESERVE_MOST void hv_swin_note_refill(HvCpu *cpu, uint64_t va, int writable)
         if (la == sw->shared_attrs) {
             sw->seed_ttbr0[ch] = tbase;
             sw->shared_l2[ch] = ld;
+            sw->pending[ch >> 6] |= bit;
         }
     } else if (sw->seed_ttbr0[ch] != tbase && sw->shared_l2[ch] == ld && sw->shared_attrs == la) {
-        /* Scan the single 16 KB L3 table (2048 entries) once: reject mixed RO/RW chunks up front. */
-        int ap_table = 0, uxn_table = 0;
-        const uint64_t *l3_host = hv_mmu_el0_l3_table(cpu, va, &ap_table, &uxn_table);
-        int has_rw = 0;
-        if (!l3_host) {
-            has_rw = 1;
-        } else if (!(ap_table & 2)) {
-            for (uint32_t i = 0; i < 2048u; i++) {
-                uint64_t d = __atomic_load_n(&l3_host[i], __ATOMIC_RELAXED);
-                if ((d & 3ull) != 3ull) continue;
-                int ap = (int)((d >> 6) & 3u);
-                if (((ap & 1) && !(ap_table & 1)) && !(ap & 2)) {
-                    has_rw = 1;
-                    break;
-                }
-            }
-        }
-        if (has_rw) {
+        sw->pending[ch >> 6] &= ~bit;
+        if (sw_l3_has_rw(m, ld)) {
             sw_blacklist_chunk_locked(sw, m, ch);
         } else {
             sw->confirmed[ch >> 6] |= bit;
+            __atomic_store_n(&sw->gen, sw->gen + 1, __ATOMIC_SEQ_CST);
             __atomic_fetch_or(&cpu->swin_mask[ch >> 6], bit, __ATOMIC_RELEASE);
         }
     }
