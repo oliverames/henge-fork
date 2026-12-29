@@ -232,6 +232,9 @@ static const SlirpCb callbacks = {
 
 static void *net_thread(void *unused) {
     (void)unused;
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
     while (!atomic_load(&stopping)) {
         uint32_t timeout = 1000;
         int64_t now = now_ms();
@@ -266,32 +269,38 @@ static void *net_thread(void *unused) {
         }
         /* What the guest sent since (re-checked after clearing pipe_armed so no wake is missed). */
         if (atomic_load_explicit(&to_host.pending, memory_order_seq_cst)) {
+            enum { TX_BATCH = 32 };
             in_slirp_poll = 1;
             rx_need_wake = 0;
             for (;;) {
                 if (!atomic_load_explicit(&to_host.pending, memory_order_seq_cst)) break;
-                uint8_t stack_buf[INLINE_FRAME];
-                uint8_t *heap_buf = NULL;
-                const uint8_t *src = NULL;
-                uint32_t flen = 0;
+                uint8_t stack_bufs[TX_BATCH][INLINE_FRAME];
+                uint8_t *heap_bufs[TX_BATCH];
+                const uint8_t *srcs[TX_BATCH];
+                uint32_t flens[TX_BATCH];
+                int n = 0;
                 pthread_mutex_lock(&to_host.mu);
-                if (to_host.head != to_host.tail) {
+                while (to_host.head != to_host.tail && n < TX_BATCH) {
                     Frame *f = &to_host.f[to_host.head++ % QUEUE];
-                    flen = f->len;
+                    flens[n] = f->len;
                     if (f->data == f->inline_buf) {
-                        memcpy(stack_buf, f->inline_buf, flen);
-                        src = stack_buf;
+                        memcpy(stack_bufs[n], f->inline_buf, f->len);
+                        srcs[n] = stack_bufs[n];
+                        heap_bufs[n] = NULL;
                     } else {
-                        heap_buf = f->data;
-                        src = heap_buf;
+                        heap_bufs[n] = f->data;
+                        srcs[n] = heap_bufs[n];
                     }
                     f->data = NULL;
-                    atomic_store_explicit(&to_host.pending, to_host.tail - to_host.head, memory_order_seq_cst);
+                    n++;
                 }
+                atomic_store_explicit(&to_host.pending, to_host.tail - to_host.head, memory_order_seq_cst);
                 pthread_mutex_unlock(&to_host.mu);
-                if (!src) break;
-                slirp_input(slirp, src, (int)flen);
-                free(heap_buf);
+                if (!n) break;
+                for (int i = 0; i < n; i++) {
+                    slirp_input(slirp, srcs[i], (int)flens[i]);
+                    free(heap_bufs[i]);
+                }
             }
             in_slirp_poll = 0;
             if (rx_need_wake) {
@@ -362,6 +371,11 @@ void hv_net_poll(void) {
     }
 }
 
+static void rx_ready_cb(void *opaque) {
+    (void)opaque;
+    if (atomic_load_explicit(&to_guest.pending, memory_order_acquire)) hv_net_poll();
+}
+
 int hv_net_attach(HvMachine *m, HvVirtioNet *n) {
     if (machine) return -1;
     machine = m;
@@ -407,6 +421,7 @@ int hv_net_attach(HvMachine *m, HvVirtioNet *n) {
     }
     net = n;
     n->transmit = transmit;
+    n->rx_ready = rx_ready_cb;
     if (pthread_create(&network_thread, NULL, net_thread, NULL) != 0) { hv_net_detach(); return -1; }
     thread_started = 1;
     return 0;
@@ -421,7 +436,10 @@ void hv_net_detach(void) {
         pthread_join(network_thread, NULL);
         thread_started = 0;
     }
-    if (net) net->transmit = NULL;
+    if (net) {
+        net->transmit = NULL;
+        net->rx_ready = NULL;
+    }
     if (slirp) slirp_cleanup(slirp);
     slirp = NULL;
     if (queues_initialized) {

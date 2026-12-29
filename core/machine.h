@@ -215,8 +215,8 @@ typedef struct HvPerCpu {
     /* WFI sleeps on this; device threads, the GIC and other CPUs signal it. */
     pthread_mutex_t wake_mu;
     pthread_cond_t wake_cv;
-    int wake_pending;
-    int sleeping; /* 1 while inside wait_for_interrupt / wait_while_off under wake_mu (Dekker paired with wake_pending) */
+    uint32_t wake_pending;
+    int sleeping; /* 1 while inside wait_for_interrupt / wait_while_off (Dekker paired with wake_pending) */
     uint64_t blocks;
     uint64_t recent[16];
     uint32_t nrecent;
@@ -527,6 +527,8 @@ void hv_cpu_process_requests(HvCpu *cpu);
 void hv_cpu_ack_wake(HvCpu *cpu);
 void hv_kicker_wake(HvMachine *m);
 void hv_kicker_wait(HvMachine *m, uint32_t seq, uint32_t timeout_us);
+void hv_ulock_wait_u32(uint32_t *addr, uint32_t expected, uint32_t timeout_us);
+void hv_ulock_wake_u32(uint32_t *addr);
 void hv_big_lock(HvMachine *m);
 void hv_big_unlock(HvMachine *m);
 /* Let a waiting CPU run (the lock is held again on return). */

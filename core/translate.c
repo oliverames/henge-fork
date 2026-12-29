@@ -121,6 +121,7 @@ typedef struct {
     struct { uint32_t at; uint64_t cva; uint8_t el_idx, reg; } const_tlb[64];
     uint32_t nconst_tlb;
     uint8_t tpl_ok;
+    uint8_t next_is_ret;
     int site_direct;    /* the exit just written needs nothing done before its B: no check, no restores */
     uint32_t nsite;
     uint32_t place_seg;
@@ -538,9 +539,11 @@ static void put_pic_ijc_jump_reg(Emit *e, int check, int src, uint64_t pc) {
         to_exit = e->n;
         put(e, 0x35000000u | 6);                                         /* cbnz w6, exit */
     }
-    uint32_t to_miss1, to_miss2;
+    uint32_t to_miss1;
     if (src == 15) {
-        /* Keep exact VA in x15 across the check so a concurrent ret_salt bump can never corrupt the miss VA. */
+        /* Keep exact VA in x15 across the check so a concurrent ret_salt bump can never corrupt the miss VA.
+           Empty pic_tab tags are odd (1); valid guest PCs have bit 0 == 0 and ret_salt uses bits 63..48,
+           so VA ^ ret_salt can never equal an empty tag (eliminating a hot CBZ_X guard). */
         put(e, LDR_X(6, 28, HV_CPU_RET_SALT(bank)));
         put(e, LDR_X(7, 28, pic_off));                                   /* Way 0 direct x28-indexed PIC tag (0 ALU dep) */
         put(e, 0xca000000u | 6u << 16 | 15u << 5 | 6u);                  /* eor x6, x15, ret_salt = pic_tag */
@@ -548,8 +551,6 @@ static void put_pic_ijc_jump_reg(Emit *e, int check, int src, uint64_t pc) {
         to_miss1 = e->n;
         put(e, CBNZ_X(7));
         put(e, LDR_X(7, 28, pic_off + 8u));                              /* Way 0 target (x6 still = pic_tag) */
-        to_miss2 = e->n;
-        put(e, CBZ_X(7));                                                /* guard empty {0, 0} if VA == ret_salt */
         put(e, BR_X(7));
     } else {
         put(e, LDR_X(15, 28, HV_CPU_RET_SALT(bank)));
@@ -559,13 +560,10 @@ static void put_pic_ijc_jump_reg(Emit *e, int check, int src, uint64_t pc) {
         put(e, 0xca000000u | 15u << 16 | 7u << 5 | 7u);                  /* eor x7, x7, x15 */
         to_miss1 = e->n;
         put(e, CBNZ_X(7));
-        to_miss2 = e->n;
-        put(e, CBZ_X(6));                                                /* guard empty {0, 0} if src == ret_salt */
         put(e, BR_X(6));
     }
     if (!p0) cold_on(e);
     link_here(e, to_miss1, p0);
-    link_here(e, to_miss2, p0);
     /* Way 1 check (cold, same L1d cache line): catches bimorphic C++ vtables and JSC inline caches. */
     uint32_t tag_reg = src == 15 ? 6u : 15u;
     put(e, LDR_X(7, 28, pic_off + 16u));
@@ -573,11 +571,8 @@ static void put_pic_ijc_jump_reg(Emit *e, int check, int src, uint64_t pc) {
     uint32_t to_w1_miss1 = e->n;
     put(e, CBNZ_X(7));
     put(e, LDR_X(7, 28, pic_off + 24u));
-    uint32_t to_w1_miss2 = e->n;
-    put(e, CBZ_X(7));
     put(e, BR_X(7));
     patch_branch(&e->w[to_w1_miss1], (int64_t)e->n - to_w1_miss1);
-    patch_branch(&e->w[to_w1_miss2], (int64_t)e->n - to_w1_miss2);
     /* Save pic_tag BEFORE reading the 2-way IJC so any concurrent ret_salt bump invalidates the fill. */
     put(e, STR_X(tag_reg, 28, HV_CPU_SPILL(0)));
     if (compact(e)) {
@@ -666,20 +661,31 @@ static void put_pic_ijc_jump_reg(Emit *e, int check, int src, uint64_t pc) {
    one shared copy): a BR, so the CPU's own stack of return addresses gets nothing it
    would use on the guest's next return. check: test exit_req first. */
 static void put_xjump(Emit *e, uint64_t target, int check) {
-    e->tpl_ok = 0;
     if (e->no_ijc) {
+        e->tpl_ok = 0;
         put_va_lit(e, 15, target);
         put_ijc_jump(e, 1);
         return;
     }
-    if (!(e->n & 1)) put(e, 0xd503201f); /* nop: the data after the br starts 8-byte aligned */
-    put(e, 0x10000007u | 3u << 5);       /* adr x7, data */
+    uint32_t info = e->npool;
+    if (info + 2 <= MAX_LITS) {
+        e->pool[info] = (uint64_t)((e->flags & 0x7fffffffu) | (check ? 1u << 31 : 0));
+        e->pool[info + 1] = target;
+        e->pool_va_mask[(info + 1) >> 6] |= 1ull << ((info + 1) & 63);
+        e->pool_nodedup_mask[info >> 6] |= 1ull << (info & 63);
+        e->pool_nodedup_mask[(info + 1) >> 6] |= 1ull << ((info + 1) & 63);
+        e->npool += 2;
+    } else {
+        e->overflow = 1;
+        info = MAX_LITS - 2;
+    }
+    if (e->nfix < MAX_LITS)
+        e->fix[e->nfix++] = (LitFix){e->n, FIX_ADR, info, (uint8_t)(e->in_cold && !e->flat)};
+    else
+        e->overflow = 1;
+    put(e, 0x10000007u); /* adr x7, info */
     put(e, LDR_X(15, 28, HV_CPU_XJUMP_THUNK));
     put(e, BR_X(15));
-    put(e, (e->flags & 0x7fffffffu) | (check ? 1u << 31 : 0));
-    put(e, 0);
-    put(e, (uint32_t)target);
-    put(e, (uint32_t)(target >> 32));
 }
 
 /* Leave the block with pc = target. */
@@ -766,10 +772,11 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
        an eviction knows the slot is free again once that code is gone. */
     if ((same_page || xa) && e->nsite < MAX_OOL) slot_index = alloc_slot(e->m);
     if (slot_index == ~0u) {
-        e->tpl_ok = 0;
-        /* Another page may be remapped under us, so look it up by VA instead of chaining. */
+        /* Another page may be remapped under us, so look it up by VA instead of chaining.
+           Pool-backed put_xjump stays PA-template compatible (pool_va_mask relocates target). */
         if (!same_page && use_xjump()) put_xjump(e, target, check);
         else {
+            e->tpl_ok = 0;
             put_va_lit(e, 15, target);
             put_ijc_jump(e, check);
         }
@@ -1150,8 +1157,8 @@ static void translate_copy(Emit *e, uint32_t insn) {
     int rc = use_rc(e);
     if (rc) {
         int keep_pin = e->pin_grp >= 0 && n <= 2;
-        int keep_pin2 = e->pin_grp2 >= 0 && n <= 1;
-        uint8_t pin_avoid = (uint8_t)((keep_pin ? 4u : 0u) | (keep_pin2 ? 2u : 0u));
+        int keep_x7 = (e->pin_grp2 >= 0 || e->pin_win) && n <= (keep_pin ? 1 : 2);
+        uint8_t pin_avoid = (uint8_t)((keep_pin ? 4u : 0u) | (keep_x7 ? 2u : 0u));
         uint8_t locked = 0;
         for (int k = 0; k < n; k++) {
             int s = rc_find(e, guest_of[k]);
@@ -1258,7 +1265,7 @@ static void translate_pcrel(Emit *e, uint32_t insn, uint64_t pc) {
     }
     if (rd != 31 && use_rc(e) && is_stolen(rd)) {
         int existed = 0;
-        int s = rc_alloc(e, rd, (uint8_t)((e->pin_grp >= 0 ? 4u : 0u) | (e->pin_grp2 >= 0 ? 2u : 0u)), &existed);
+        int s = rc_alloc(e, rd, (uint8_t)((e->pin_grp >= 0 ? 4u : 0u) | ((e->pin_grp2 >= 0 || e->pin_win) ? 2u : 0u)), &existed);
         if (s >= 0) {
             put_va_lit(e, rc_host[s], value);
             e->rc_dirty |= (uint8_t)(1u << s);
@@ -1294,7 +1301,7 @@ static void put_strip(Emit *e, int r) {
         return;
     }
     rc_flush(e, 7u, 1);
-    uint32_t used = (1u << r) | (e->pin_grp >= 0 ? (1u << 15) : 0u);
+    uint32_t used = (1u << r) | (e->pin_grp >= 0 ? (1u << 15) : 0u) | ((e->pin_win || e->pin_grp2 >= 0) ? (1u << 7) : 0u);
     if (!is_stolen(r)) {
         uint8_t t = pick(&used);
         if (t == 7) {
@@ -1327,6 +1334,9 @@ static void translate_pac(Emit *e, uint32_t insn) {
     int rd = insn & 0x1f;
     if (eff == 0) return;
     if (eff == 1) {
+        /* AUTIASP/AUTIBSP immediately followed by RET: signing is a no-op and RETAA/RETAB already
+           skip x30 stripping, so elide the 2-cycle serial SBFX+BFI on the arm64e return critical path. */
+        if (e->next_is_ret && (insn == 0xd50323bfu || insn == 0xd50323ffu)) return;
         e->val_kind[30] = 0;
         put_strip(e, 30);
         return;
@@ -1400,8 +1410,8 @@ static void put_call(Emit *e, uint64_t ret, int x15_live) {
     put_branch_exit(e, ret, 1);
     patch_branch(&e->w[to_l], (int64_t)e->n - to_l);
     uint32_t hi = off >> 12, lo = off & 0xfffu;
-    int use_stp = !x15_live && (lo <= 496 || lo >= 3584);
-    uint8_t plus1 = (uint8_t)(use_stp && lo >= 3584);
+    int direct_stp = !x15_live && (lo <= 496 || lo >= 3584);
+    uint8_t plus1 = (uint8_t)(direct_stp && lo >= 3584);
     if (e->ncall_hi < 64) {
         e->call_hi[e->ncall_hi].at = e->n;
         e->call_hi[e->ncall_hi].ret = ret;
@@ -1411,9 +1421,13 @@ static void put_call(Emit *e, uint64_t ret, int x15_live) {
     } else {
         e->tpl_ok = 0;
     }
-    if (use_stp) {
-        int32_t soff = lo <= 496 ? (int32_t)lo : (int32_t)lo - 4096;
+    if (!x15_live) {
+        /* Always write {tag, H} with a single 16-byte STP to match put_return's 16-byte LDP (avoiding
+           the ~10-15 cycle Apple Silicon STLF stall from two 8-byte STRs). `lo` is invariant across
+           16 KB ASLR slides so PA-template relocation only patches the `hi` ADD. */
+        int32_t soff = direct_stp ? (lo <= 496 ? (int32_t)lo : (int32_t)lo - 4096) : 0;
         put(e, 0x91400000u | (hi + plus1) << 10 | 28 << 5 | 7);           /* add x7, x28, #hi, lsl #12 */
+        if (!direct_stp && lo) put(e, 0x91000000u | lo << 10 | 7 << 5 | 7); /* add x7, x7, #lo */
         put(e, MOV_X(15, 30));                                            /* x15 = H */
         put_va_lit(e, 30, ret);
         put(e, LDR_X(6, 28, HV_CPU_RET_SALT(e->flags & HV_BLOCK_EL1)));
@@ -1661,6 +1675,31 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         rc_reset(e);
         e->pin_grp = -1;
         e->pin_grp2 = -1;
+        /* Unconditional backward B to a clean instruction already emitted in this block (while(1)/for(;;) loop):
+           emit hoisted exit_req check + direct hot B with zero chain slot, zero cold trampoline, and zero first-iter exit. */
+        if (!(insn >> 31) && hoist_check(e, target, pc) && !e->in_cold && !e->no_ijc && e->m->chain &&
+            target >= e->block_va && target <= pc && target != e->m->stop_pc && target != e->m->stop_pc2 &&
+            !((target - e->block_va) & 3)) {
+            uint32_t ti = (uint32_t)((target - e->block_va) >> 2);
+            uint32_t bw = B_OP;
+            if (ti <= e->cur_i && e->insn_clean[ti] &&
+                hv_branch_retarget(&bw, (int64_t)e->insn_off[ti] - (int64_t)(e->n + 2))) {
+                put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 15); /* ldr w15, [x28, #exit_req] */
+                uint32_t to_req = e->n;
+                put(e, 0x35000000u | 15);                                         /* cbnz w15, cold_exit */
+                put(e, bw);                                                       /* b loop_hdr */
+                cold_on(e);
+                link_here(e, to_req, 0);
+                put_exit_to(e, target);
+                cold_off(e);
+                if (e->cur_i < 64 && ((e->dead_after_mask >> e->cur_i) & 1ull)) {
+                    e->pin_win = 0;
+                    memset(e->val_kind, 0, sizeof e->val_kind);
+                    return 0;
+                }
+                return 1;
+            }
+        }
         if (insn >> 31) {
             if (use_ras(e)) put_call(e, pc + 4, 0);
             else put_va_const_to(e, 30, pc + 4);
@@ -2365,14 +2404,15 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     int host = A;
     if (win && (op.kind == HV_MEM_PAIR || op.kind == HV_MEM_ORDERED || op.kind == HV_MEM_CAS || op.kind == HV_MEM_ATOMIC) && addr == A) {
         if ((!op.vec && is_stolen(op.rt)) || (rmw && is_stolen(op.rs))) win = 0;
-        else if (!rmw && !(pair && !op.vec && is_stolen(op.rt2))) host = U;
+        else if (!(pair && !op.vec && is_stolen(op.rt2))) host = U;
         else host = T;
     }
     int reg_offset = op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_LITERAL || op.kind == HV_MEM_LDRA;
     uint32_t win_cbnz = ~0u, win_access = 0, win_adr = 0;
     int rm_uses_T = op.mode == HV_ADDR_REG && is_stolen(op.rm);
     int win_reused = win && had_win && T == 7 && !rm_uses_T;
-    int win_keep = win && !rmw && T == 7 && host != 7 && !rm_uses_T && !(!reg_offset && !op.vec && is_stolen(op.rt)) &&
+    int win_keep = win && (!rmw || (!is_stolen(op.rt) && !is_stolen(op.rs))) && T == 7 && host != 7 && !rm_uses_T &&
+                   !(!reg_offset && !op.vec && is_stolen(op.rt)) &&
                    !((op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST) && base_stolen && !sp_base);
     if (win) {
         int win_const_in = 0;
@@ -3790,7 +3830,7 @@ static void emit_ool(Emit *e) {
         }
         if (o->kind == OOL_GROUP) {
             Group *g = &e->grp[o->pc];
-            if (g->win && !g->need_slot && !g->win_reloaded && compact(e) && !e->flat && !hv_knob[HV_K_TEST3] && !o->cold) {
+            if (g->win && !g->win_reloaded && compact(e) && !e->flat && !hv_knob[HV_K_TEST3] && !o->cold) {
                 int w2s = hv_window_win2_shift();
                 if (w2s && o->addr != 7 && o->addr != 15) {
                     /* Dynamic secondary EL0 heap window (HV_WIN2): pin x15 = win2_base + ch and jump back
@@ -3938,18 +3978,23 @@ static void pre_scan_merges(Emit *e, const uint32_t *code, uint32_t max, uint64_
     e->dead_after_mask = 0;
     memset(e->is_merge, 0, clear_n);
     memset(e->is_loop_hdr, 0, clear_n);
-    /* Backward conditional branch targets (try_inline_back_branch runs even when HV_SUPERBLOCKS=0)
-       are loop headers: clear val_kind there so ADRP/ADD base registers before a loop never hardcode
-       iteration-0's TLB slot across a page boundary. */
+    /* Backward branch targets (conditional and unconditional B) are loop headers: clear val_kind
+       and pinned state there so ADRP/ADD base registers before a loop never hardcode iteration-0's
+       TLB slot across a page boundary. */
     for (uint32_t i = 0; i < clear_n; i++) {
         if ((HvInsnKind)e->kind[i] != HV_INSN_BRANCH) continue;
         uint32_t insn = code[i];
-        int cond = (insn & 0x7c000000) != 0x14000000 &&
-                   ((insn & 0xff000000) != 0x54000000 || (insn & 0xf) < 14);
-        if (!cond) continue;
-        int64_t boff = (insn & 0xff000000u) == 0x54000000u ? (sext((insn >> 5) & 0x7ffff, 19) << 2)
-                     : (insn & 0x7e000000u) == 0x36000000u ? (sext((insn >> 5) & 0x3fff, 14) << 2)
-                                                           : (sext((insn >> 5) & 0x7ffff, 19) << 2);
+        int64_t boff;
+        if ((insn & 0xfc000000u) == 0x14000000u) {
+            boff = sext(insn & 0x3ffffff, 26) << 2;
+        } else {
+            int cond = (insn & 0x7c000000) != 0x14000000 &&
+                       ((insn & 0xff000000) != 0x54000000 || (insn & 0xf) < 14);
+            if (!cond) continue;
+            boff = (insn & 0xff000000u) == 0x54000000u ? (sext((insn >> 5) & 0x7ffff, 19) << 2)
+                 : (insn & 0x7e000000u) == 0x36000000u ? (sext((insn >> 5) & 0x3fff, 14) << 2)
+                                                       : (sext((insn >> 5) & 0x7ffff, 19) << 2);
+        }
         if (boff <= 0) {
             int64_t ti = (int64_t)i + (boff >> 2);
             if (ti >= 0 && ti <= (int64_t)i) e->is_loop_hdr[(uint32_t)ti] = 1;
@@ -4576,7 +4621,10 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         e->insn_clean[i] = (uint8_t)(!e->in_cold && !in_grp && !e->pin_win && !any_val && e->pin_grp < 0 && e->pin_grp2 < 0 &&
                                      e->rc_guest[0] < 0 && e->rc_guest[1] < 0 && e->rc_guest[2] < 0);
         uint32_t n0 = e->n;
+        e->next_is_ret = (uint8_t)(i + 1 < max && code[i + 1] == 0xd65f03c0u &&
+                                   pc + 4 != m->stop_pc && pc + 4 != m->stop_pc2);
         ended = translate_one(e, code[i], pc);
+        e->next_is_ret = 0;
         if (m->stats_interval) {
             HvInsnKind k = (HvInsnKind)e->kind[i];
             m->stats.kind_insns[k & 15]++;
@@ -4921,7 +4969,7 @@ void hv_tpl_init(HvMachine *m, size_t jit_bytes) {
     HvTplCache *c = calloc(1, sizeof *c);
     if (!c) return;
     int large = jit_bytes >= (32u << 20);
-    c->slab_cap = large ? (4u << 20) : (256u << 10);
+    c->slab_cap = large ? (16u << 20) : (256u << 10);
     c->nsets = large ? 16384u : 1024u;
     c->slab[0] = malloc(c->slab_cap);
     c->slab[1] = malloc(c->slab_cap);
@@ -5263,12 +5311,9 @@ static int tpl_try_clone_inner(HvMachine *m, HvBlock *b, uint32_t max_hot, uint3
             continue;
         }
         uint64_t new_target = e->site[k].target + delta;
-        uint64_t xa = cross_addend_cold(e, new_target, e->site[k].cold);
-        if (!xa) {
-            e->nsite = 0;
-            return 0;
-        }
-        xas[k] = xa;
+        /* Cold cross-page edges whose target is not yet in iTLB keep xa == 0 instead of aborting the
+           clone: xcheck_at + 3 is rewritten to `movz x7, #1` so taking that edge goes via hv_xjump_refill. */
+        xas[k] = cross_addend_cold(e, new_target, e->site[k].cold);
     }
 
     uint32_t slots[64];
@@ -5340,12 +5385,17 @@ static int tpl_try_clone_inner(HvMachine *m, HvBlock *b, uint32_t max_hot, uint3
         if (e->site[k].is_cross) {
             patch_small2(&sw[e->site[k].xslot_at], 7, s);
             uint32_t *xw = e->site[k].cold ? e->cold : e->hot;
-            uint32_t code = hv_tlb_code((uint32_t)(new_target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 3);
-            uint32_t down = (((code + 1u) * 16u) + 4095u) & ~4095u;
-            uint32_t pos = down - (code + 1u) * 16u;
-            xw[e->site[k].xcheck_at] = 0xd1400000u | (down >> 12) << 10 | (28u << 5) | 7u;
-            xw[e->site[k].xcheck_at + 1] = LDR_X(7, 7, pos);
-            e->pool[e->site[k].xkey_idx] = hv_exec_key((new_target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | el, (int64_t)xa);
+            if (xa) {
+                uint32_t code = hv_tlb_code((uint32_t)(new_target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 3);
+                uint32_t down = (((code + 1u) * 16u) + 4095u) & ~4095u;
+                uint32_t pos = down - (code + 1u) * 16u;
+                xw[e->site[k].xcheck_at] = 0xd1400000u | (down >> 12) << 10 | (28u << 5) | 7u;
+                xw[e->site[k].xcheck_at + 1] = LDR_X(7, 7, pos);
+                e->pool[e->site[k].xkey_idx] = hv_exec_key((new_target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | el, (int64_t)xa);
+            } else {
+                /* Target not in iTLB during clone: force cbnz x7 at xcheck_at+4 to take xslot_at (hv_xjump_refill). */
+                xw[e->site[k].xcheck_at + 3] = 0xd2800027u; /* movz x7, #1 */
+            }
         }
         e->site[k].slot = s;
         e->site[k].target = new_target;

@@ -970,15 +970,14 @@ static int wait_for_interrupt(HvCpu *cpu) {
         }
         __asm__ volatile("clrex" ::: "memory");
     }
-    pthread_mutex_lock(&p->wake_mu);
     __atomic_store_n(&p->sleeping, 1, __ATOMIC_SEQ_CST);
     if (!__atomic_load_n(&p->wake_pending, __ATOMIC_SEQ_CST)) {
-        struct timespec ts = {(time_t)(wait_ticks / 24000000), (long)(wait_ticks % 24000000) * 1000 / 24};
-        pthread_cond_timedwait_relative_np(&p->wake_cv, &p->wake_mu, &ts);
+        uint64_t us64 = wait_ticks / 24ull;
+        uint32_t us = us64 == 0 ? 1u : us64 > 10000000u ? 10000000u : (uint32_t)us64;
+        hv_ulock_wait_u32(&p->wake_pending, 0u, us);
     }
     __atomic_store_n(&p->sleeping, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&p->wake_pending, 0, __ATOMIC_RELAXED);
-    pthread_mutex_unlock(&p->wake_mu);
+    __atomic_store_n(&p->wake_pending, 0u, __ATOMIC_RELAXED);
     unpark(cpu);
     hv_big_lock(m);
     m->stats.wfi++;
@@ -1580,11 +1579,16 @@ static int run_loop(HvCpu *cpu, int one) {
             uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
             uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
             uint64_t *ent = t + (size_t)hv_ijc_index(tag) * 2;
+            uint64_t bcode = (uint64_t)(uintptr_t)b->code;
             int cached = (ent[0] == tag || ent[2] == tag);
+            int cached_exact = (ent[0] == tag && ent[1] == bcode) || (ent[2] == tag && ent[3] == bcode);
             if (!cached && !kernel && cpu->ijc_shared_salt) {
                 uint64_t stag = b->va ^ cpu->ijc_shared_salt;
                 uint64_t *sent = t + (size_t)hv_ijc_index(stag) * 2;
-                if (sent[0] == stag || sent[2] == stag) cached = 1;
+                if (sent[0] == stag || sent[2] == stag) {
+                    cached = 1;
+                    cached_exact = (sent[0] == stag && sent[1] == bcode) || (sent[2] == stag && sent[3] == bcode);
+                }
             }
             if (why == 5 && cached) {
                 why = 4; /* it was cached: not a miss */
@@ -1631,7 +1635,7 @@ static int run_loop(HvCpu *cpu, int one) {
                 }
                 m->stats.fill_kind[kind]++;
             }
-            if (hv_ijc_fill_checked(cpu, b) && m->stats_interval) m->stats.ijc_fills++;
+            if (!cached_exact && hv_ijc_fill_checked(cpu, b) && m->stats_interval) m->stats.ijc_fills++;
         }
         /* The block before left through a chainable direct branch to this one: link them. */
         /* Only if nothing in between (an abort, an interrupt) sent the CPU elsewhere. */

@@ -52,7 +52,7 @@ static void knobs_init(void) {
     if (!getenv("HV_RANGE_DROP")) hv_knob[HV_K_RANGEDROP] = 4096;
     if (!getenv("HV_PA_TPL")) hv_knob[HV_K_PATPL] = 1;
     if (!getenv("HV_SHARED_IJC")) hv_knob[HV_K_SHAREDIJC] = 1;
-    if (!getenv("HV_WIN2")) hv_knob[HV_K_WIN2] = 32;
+    if (!getenv("HV_WIN2")) hv_knob[HV_K_WIN2] = 31;
 }
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {
@@ -125,7 +125,7 @@ static int init_rest(HvMachine *m) {
     /* Keep dyld shared-region [6 GB, 14 GB) TLB entries live across process switches (deduped by shared_fill_seen). */
     hv_knob[HV_K_SHAREDKEEP] = getenv("HV_SHARED_KEEP") ? atoi(getenv("HV_SHARED_KEEP")) : 1;
     if (getenv("HV_EL0_WINDOW")) hv_knob[HV_K_EL0WINDOW] = atoi(getenv("HV_EL0_WINDOW"));
-    hv_knob[HV_K_WIN2] = getenv("HV_WIN2") ? atoi(getenv("HV_WIN2")) : 32;
+    hv_knob[HV_K_WIN2] = getenv("HV_WIN2") ? atoi(getenv("HV_WIN2")) : 31;
     if (getenv("HV_SP_TLB")) hv_knob[HV_K_SPTLB] = atoi(getenv("HV_SP_TLB"));
     /* Sleep on TLBI ack waits via __ulock_wait instead of spinning: on a thermal-throttled iPhone,
        iOS deschedules vCPUs and spinning burned 18-27% of a CPU waiting for an off-core vCPU.
@@ -287,6 +287,14 @@ void hv_kicker_wait(HvMachine *m, uint32_t seq, uint32_t timeout_us) {
     __ulock_wait(HV_UL_COMPARE_AND_WAIT | HV_ULF_NO_ERRNO, &m->kicker_wake_seq, seq, timeout_us);
 }
 
+void hv_ulock_wait_u32(uint32_t *addr, uint32_t expected, uint32_t timeout_us) {
+    __ulock_wait(HV_UL_COMPARE_AND_WAIT | HV_ULF_NO_ERRNO, addr, expected, timeout_us);
+}
+
+void hv_ulock_wake_u32(uint32_t *addr) {
+    __ulock_wake(HV_UL_COMPARE_AND_WAIT | HV_ULF_WAKE_ALL | HV_ULF_NO_ERRNO, addr, 0);
+}
+
 void hv_cpu_process_requests(HvCpu *cpu) {
     HvPerCpu *p = cpu->pc_state;
     uint64_t seq = __atomic_load_n(&p->req_seq, __ATOMIC_ACQUIRE);
@@ -417,7 +425,13 @@ void hv_cpu_kick(HvCpu *cpu) {
 /* Return tables: nothing to return to. A guest return address equal to the salt has tag 0 and looks in entry 0, so that
    one's empty tag is 4, which looks in entry 1. */
 void hv_ret_clear(HvCpu *cpu) {
-    memset(cpu->pic_tab, 0, sizeof cpu->pic_tab);
+    /* Odd empty tag (1) can never match VA ^ ret_salt (bit 0 == 0), removing hot CBZ_X in PIC lookups. */
+    for (size_t s = 0; s < HV_PIC_TOTAL_SETS; s++) {
+        cpu->pic_tab[s][0][0] = 1;
+        cpu->pic_tab[s][0][1] = 0;
+        cpu->pic_tab[s][1][0] = 1;
+        cpu->pic_tab[s][1][1] = 0;
+    }
     memset(cpu->ret_tab, 0, sizeof cpu->ret_tab);
     memset(cpu->asid_ret_cid, 0, sizeof cpu->asid_ret_cid);
     for (int t = 0; t < HV_IJC_TABLES; t++) memcpy(cpu->ret_tab[t], &(uint64_t){4}, 8);
@@ -430,13 +444,16 @@ void hv_cpu_wake(HvCpu *cpu) {
     __asm__ volatile("sev" ::: "memory");
     if (cpu->m->stats_interval) cpu->m->stats.kick_src[1]++;
     HvPerCpu *p = cpu->pc_state;
-    /* Dekker-paired with p->sleeping set under p->wake_mu in wait_for_interrupt / wait_while_off:
-       skip the mutex and cond_signal syscall on the fast path when the target vCPU is actively running. */
-    __atomic_store_n(&p->wake_pending, 1, __ATOMIC_SEQ_CST);
+    /* Dekker-paired with p->sleeping in wait_for_interrupt (lock-free ulock) and wait_while_off (wake_cv). */
+    __atomic_store_n(&p->wake_pending, 1u, __ATOMIC_SEQ_CST);
     if (__builtin_expect(__atomic_load_n(&p->sleeping, __ATOMIC_SEQ_CST), 0)) {
-        pthread_mutex_lock(&p->wake_mu);
-        pthread_cond_signal(&p->wake_cv);
-        pthread_mutex_unlock(&p->wake_mu);
+        hv_ulock_wake_u32(&p->wake_pending);
+        if (__builtin_expect(__atomic_load_n(&cpu->off, __ATOMIC_ACQUIRE) ||
+                             atomic_load_explicit(&cpu->halted, memory_order_relaxed) != HV_HALT_NONE, 0)) {
+            pthread_mutex_lock(&p->wake_mu);
+            pthread_cond_signal(&p->wake_cv);
+            pthread_mutex_unlock(&p->wake_mu);
+        }
     }
 }
 

@@ -1192,11 +1192,11 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                 if (map_run_locked(m, w, va, host0, run, rw) == 0) {
                     done = 1;
                     mapped_pages = run;
-                    /* Non-contiguous 256 KB cluster prefaulting via direct L3 loads (2 host cache lines,
-                       0 extra page-table walks): amortizes Darwin SIGBUS traps across up to 16 neighbor
-                       pages in the same 32 MiB L2 table while coalescing contiguous sub-runs. */
-                    if (run < 6 && w->n + 16 < MAXPAGES) {
-                        uint64_t cl_bytes = l3_host ? (256ull * 1024) : (128ull * 1024);
+                    /* Non-contiguous 64 KB cluster prefaulting (at most 3 extra neighbor pages):
+                       avoids speculative vm_remap + mprotect storms (which took 42% of busy CPU at 256 KB)
+                       while keeping contiguous BATCH_MAX=32 (512 KB, 1 vm_remap) intact. */
+                    if (run < 4 && w->n + 8 < MAXPAGES) {
+                        uint64_t cl_bytes = 64ull * 1024;
                         uint64_t cl_base = va & ~(cl_bytes - 1);
                         uint64_t cl_lo = cl_base < r_lo ? r_lo : cl_base;
                         uint64_t cl_hi = cl_base + cl_bytes;

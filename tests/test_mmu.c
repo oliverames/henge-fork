@@ -1266,7 +1266,10 @@ int main(void) {
                     failures++;
                 }
 
-                struct sigaction sa = {.sa_sigaction = win2_sig_handler, .sa_flags = SA_SIGINFO};
+                static uint8_t alt_stk[65536];
+                stack_t ss = {.ss_sp = alt_stk, .ss_size = sizeof alt_stk, .ss_flags = 0}, old_ss;
+                sigaltstack(&ss, &old_ss);
+                struct sigaction sa = {.sa_sigaction = win2_sig_handler, .sa_flags = SA_SIGINFO | SA_ONSTACK};
                 struct sigaction old_bus, old_segv;
                 win2_sig_m = &wm;
                 sigaction(SIGBUS, &sa, &old_bus);
@@ -1426,6 +1429,30 @@ int main(void) {
                         printf("  FAIL win2 DC ZVA did not zero target line (%llx)\n", (unsigned long long)zchk);
                         failures++;
                     }
+
+                    /* Wave 66: unconditional backward B loop (inlined with hoisted exit_req check). */
+                    uint32_t bcode[8] = {
+                        0xb4000080u, /* cbz x0, +16 (exit at insn 4) */
+                        0xd1000400u, /* sub x0, x0, #1 */
+                        0x91000c21u, /* add x1, x1, #3 */
+                        0x17fffffdu, /* b -12 (back to insn 0) */
+                        0xd503201fu, /* nop (stop_pc) */
+                    };
+                    uint64_t bcode_pa = PT_PA + (1u << 20) + 0x64000ull;
+                    uint64_t bcode_va = 0x100044000ull;
+                    map(r0, 14, 48, bcode_va, 3, bcode_pa | PAGE | AF | AP(1), 0);
+                    memcpy(wmem + (bcode_pa - PT_PA), bcode, sizeof bcode);
+                    wcpu.pc = bcode_va;
+                    wcpu.x[0] = 100;
+                    wcpu.x[1] = 0;
+                    wm.stop_pc = bcode_va + 4 * 4;
+                    hv_run(&wcpu);
+                    checks++;
+                    if (wcpu.x[0] != 0 || wcpu.x[1] != 300) {
+                        printf("  FAIL unconditional backward B loop got x0=%llu x1=%llu want 0, 300\n",
+                               (unsigned long long)wcpu.x[0], (unsigned long long)wcpu.x[1]);
+                        failures++;
+                    }
                 }
 
                 /* Zero-NEON-save SIMD hv_fast_slow_mem: page-crossing STP/LDP Q and code-page non-code-chunk STR/LDR Q
@@ -1487,6 +1514,7 @@ int main(void) {
 
                 sigaction(SIGBUS, &old_bus, NULL);
                 sigaction(SIGSEGV, &old_segv, NULL);
+                sigaltstack(&old_ss, NULL);
                 win2_sig_m = NULL;
                 hv_window_pool_free(&wm);
                 free(wmem);

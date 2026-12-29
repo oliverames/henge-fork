@@ -525,7 +525,7 @@ void hv_ijc_drop_code_range(HvCpu *cpu, const void *lo, const void *hi) {
         for (int w = 0; w < 2; w++) {
             uintptr_t code = (uintptr_t)cpu->pic_tab[s][w][1];
             if (code >= lo_a && code < hi_a) {
-                cpu->pic_tab[s][w][0] = 0;
+                cpu->pic_tab[s][w][0] = 1;
                 cpu->pic_tab[s][w][1] = 0;
             }
         }
@@ -2605,6 +2605,8 @@ static void fast_gic_update_full_self(HvGic *g, HvCpu *cpu, int c) {
      >=4 : resume directly into target block or cpu->helper_ret (bit 0 = caller must run ISB) */
 static void tlb_switch_user_impl(HvCpu *cpu, uint64_t old, uint64_t now, int win_done);
 
+extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
+
 HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, uint64_t xt) {
     const HvHelperInfo *info = (const HvHelperInfo *)info_ptr;
     HvMachine *m = cpu->m;
@@ -2612,14 +2614,34 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
     if (!m || !p || !m->chain || m->trace || m->log >= 2 || cpu->halted || cpu->off) return 0;
     uint32_t op = info->op & 0xffu;
     if (op == HV_OP_MRS) {
-        if (cpu->el == 0 || !m->gic || cpu->index >= HV_MAX_CPUS) return 0;
         uint32_t insn = info->insn;
         uint32_t reg = (insn >> 5) & 0xffffu;
+        uint32_t rt = insn & 31u;
+        /* CNTV_TVAL_EL0 (S3_3_C14_C3_0) / CNTV_CTL_EL0 (S3_3_C14_C3_1): zero-NEON virtual timer reads. */
+        if (reg == (3u << 14 | 3u << 11 | 14u << 7 | 3u << 3 | 0u) ||
+            reg == (3u << 14 | 3u << 11 | 14u << 7 | 3u << 3 | 1u)) {
+            if (cpu->el == 0 && !((cpu->cntkctl_el1 >> 8) & 1u)) return 0;
+            uint64_t now = fast_host_now();
+            if (now == ~0ull) return 0;
+            uint64_t cnt = now - cpu->cntvoff;
+            uint64_t v = reg == (3u << 14 | 3u << 11 | 14u << 7 | 3u << 3 | 0u)
+                       ? (uint64_t)(uint32_t)(cpu->cntv_cval - cnt)
+                       : (cpu->cntv_ctl | ((cpu->cntv_ctl & 1u) && cnt >= cpu->cntv_cval ? 4ull : 0ull));
+            if (rt != 31u) cpu->x[rt] = v;
+            if (m->stats_interval) m->stats.helper[HV_OP_MRS]++;
+            return cpu->helper_ret;
+        }
+        if (cpu->el == 0 || !m->gic || cpu->index >= HV_MAX_CPUS) return 0;
+        /* ICC_PMR_EL1 (S3_0_C4_C6_0): zero-NEON GIC priority mask read. */
+        if (reg == (3u << 14 | 0u << 11 | 4u << 7 | 6u << 3 | 0u)) {
+            if (rt != 31u) cpu->x[rt] = ((HvGic *)m->gic)->cpu[cpu->index].pmr;
+            if (m->stats_interval) m->stats.helper[HV_OP_MRS]++;
+            return cpu->helper_ret;
+        }
         int grp;
         if (reg == (3u << 14 | 0u << 11 | 12u << 7 | 12u << 3 | 0u)) grp = 1;      /* ICC_IAR1_EL1 */
         else if (reg == (3u << 14 | 0u << 11 | 12u << 7 | 8u << 3 | 0u)) grp = 0;  /* ICC_IAR0_EL1 */
         else return 0;
-        uint32_t rt = insn & 31u;
         HvGic *g = m->gic;
         int c = (int)cpu->index;
         HvGicCpu *k = &g->cpu[c];
@@ -2788,7 +2810,25 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
             return cpu->helper_ret;
         }
-        /* ICC_SGI1R_EL1 / ICC_ASGI1R_EL1 / ICC_SGI0R_EL1: zero-NEON fast path for single awake target with no pending SPI. */
+        /* ICC_PMR_EL1 (S3_0_C4_C6_0): zero-NEON GIC priority mask write when no SPI pending. */
+        if (reg == (3u << 14 | 0u << 11 | 4u << 7 | 6u << 3 | 0u)) {
+            HvGic *g = m->gic;
+            if (!g || cpu->index >= HV_MAX_CPUS) return 0;
+            int c = (int)cpu->index;
+            HvGicCpu *k = &g->cpu[c];
+            hv_gic_cpu_lock(k);
+            if (atomic_load_explicit(&k->spi_pending_cnt, memory_order_acquire) == 0) {
+                k->pmr = xt & 0xffu;
+                fast_gic_update_local_self(g, cpu, c);
+                hv_gic_cpu_unlock(k);
+                if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
+                return cpu->helper_ret;
+            }
+            hv_gic_cpu_unlock(k);
+            return 0;
+        }
+        /* ICC_SGI1R_EL1 / ICC_ASGI1R_EL1 / ICC_SGI0R_EL1: zero-NEON fast path for single or multi-target SGIs
+           including lock-free ulock wakeup of sleeping WFI targets (when no target has a pending SPI). */
         if (reg == (3u << 14 | 0u << 11 | 12u << 7 | 11u << 3 | 5u) ||
             reg == (3u << 14 | 0u << 11 | 12u << 7 | 11u << 3 | 6u) ||
             reg == (3u << 14 | 0u << 11 | 12u << 7 | 11u << 3 | 7u)) {
@@ -2810,33 +2850,39 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
                 if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
                 return cpu->helper_ret;
             }
-            if ((hit_mask & (hit_mask - 1u)) != 0) return 0; /* multi-target: let full helper run */
-            int t = __builtin_ctz(hit_mask);
-            HvCpu *target = m->cpus[t];
-            if (!target || !target->pc_state || target->off) return 0;
-            HvPerCpu *tp = target->pc_state;
-            HvGicCpu *tk = &g->cpu[t];
-            hv_gic_cpu_lock(tk);
-            if (atomic_load_explicit(&tk->spi_pending_cnt, memory_order_acquire) != 0) {
-                hv_gic_cpu_unlock(tk);
-                return 0;
+            for (uint32_t bm = hit_mask; bm; bm &= bm - 1u) {
+                int t = __builtin_ctz(bm);
+                HvCpu *target = m->cpus[t];
+                if (!target || !target->pc_state || __atomic_load_n(&target->off, __ATOMIC_ACQUIRE) ||
+                    atomic_load_explicit(&g->cpu[t].spi_pending_cnt, memory_order_acquire) != 0)
+                    return 0;
             }
-            tk->latch[intid] = 1;
-            int hi = fast_gic_hppi_local(g, t);
-            int grp = hi != 1023 ? tk->group[hi] : -1;
-            int irq = grp == 1, fiq = grp == 0;
-            __atomic_store_n(&tp->irq_line, irq, __ATOMIC_RELAXED);
-            __atomic_store_n(&tp->fiq_line, fiq, __ATOMIC_RELAXED);
-            if (irq || fiq) {
-                __atomic_store_n(&target->exit_req, 1, __ATOMIC_RELEASE);
-                __atomic_store_n(&tp->wake_pending, 1, __ATOMIC_SEQ_CST);
-                if (__atomic_load_n(&tp->sleeping, __ATOMIC_SEQ_CST)) {
+            for (uint32_t bm = hit_mask; bm; bm &= bm - 1u) {
+                int t = __builtin_ctz(bm);
+                HvCpu *target = m->cpus[t];
+                HvPerCpu *tp = target->pc_state;
+                HvGicCpu *tk = &g->cpu[t];
+                hv_gic_cpu_lock(tk);
+                if (atomic_load_explicit(&tk->spi_pending_cnt, memory_order_acquire) != 0) {
                     hv_gic_cpu_unlock(tk);
-                    return 0; /* target entered WFI: full helper signals wake_cv (re-latching SGI is idempotent) */
+                    return 0; /* re-latching SGI in full helper is idempotent */
                 }
-                if (m->stats_interval) m->stats.kick_src[1]++;
+                tk->latch[intid] = 1;
+                int hi = fast_gic_hppi_local(g, t);
+                int grp = hi != 1023 ? tk->group[hi] : -1;
+                int irq = grp == 1, fiq = grp == 0;
+                __atomic_store_n(&tp->irq_line, irq, __ATOMIC_RELAXED);
+                __atomic_store_n(&tp->fiq_line, fiq, __ATOMIC_RELAXED);
+                if (irq || fiq) {
+                    __atomic_store_n(&target->exit_req, 1, __ATOMIC_SEQ_CST);
+                    __asm__ volatile("sev" ::: "memory");
+                    __atomic_store_n(&tp->wake_pending, 1u, __ATOMIC_SEQ_CST);
+                    if (__builtin_expect(__atomic_load_n(&tp->sleeping, __ATOMIC_SEQ_CST), 0))
+                        __ulock_wake(1u | 0x100u | 0x01000000u, &tp->wake_pending, 0);
+                    if (m->stats_interval) m->stats.kick_src[1]++;
+                }
+                hv_gic_cpu_unlock(tk);
             }
-            hv_gic_cpu_unlock(tk);
             if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
             return cpu->helper_ret;
         }

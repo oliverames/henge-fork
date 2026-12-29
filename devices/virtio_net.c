@@ -12,8 +12,12 @@
 
 static void notify(HvVirtio *v, int q) {
     HvVirtioNet *n = v->dev;
-    if (q != TXQ) return; /* new receive buffers: nothing waiting to deliver */
-    static HvVirtqElem e;
+    if (q == RXQ) {
+        if (n->rx_ready) n->rx_ready(n->opaque);
+        return;
+    }
+    if (q != TXQ) return;
+    HvVirtqElem e;
     static uint8_t frame[MAX_FRAME];
     int any = 0;
     for (uint32_t left = v->q[q].size; left && hv_virtq_pop(v, q, &e) > 0; left--) {
@@ -28,7 +32,7 @@ static void notify(HvVirtio *v, int q) {
 
 static int push_rx(HvVirtioNet *n, const uint8_t *frame, uint32_t len, int *notify) {
     HvVirtio *v = &n->vio;
-    static HvVirtqElem e;
+    HvVirtqElem e;
     if (!(v->status & 4) || !v->q[RXQ].enabled || hv_virtq_pop(v, RXQ, &e) <= 0) return 0;
     if (hv_virtq_writable(&e) < HDR_LEN + len) { /* too small for it: drop the frame, return the buffer */
         hv_virtq_push(v, RXQ, &e, 0);

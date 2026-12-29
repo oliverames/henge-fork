@@ -114,6 +114,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     uint32_t generation; /* a new mapping since: what was made from it is out of date */
     uint64_t refreshed_exec; /* HvReplay->exec_seq when guest pages were last verified */
     uint64_t verified_exec;  /* HvReplay->exec_seq when object-list entry was last verified */
+    uint64_t synced_exec;    /* HvReplay->exec_seq when IOSurface planes were last hash-synced */
     HvObject *follows; /* made from this one's buffer */
     uint32_t follows_generation;
     uint64_t length;
@@ -3432,7 +3433,11 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
             uint64_t n = ++self->failed; /* one that fails can have every later one refused: the 1st, 2nd, 4th... are told */
             if (!(n & (n - 1))) fprintf(stderr, "hengevm: pvg-metal: command buffer: %s (%llu failed)\n", done.error.localizedDescription.UTF8String, n);
         }
-        if (complete) hv_pvg_lite_complete(l, ch, stamp);
+        int need_gfx_irq = 0;
+        if (complete) {
+            hv_pvg_lite_complete_stamp(l, ch, stamp);
+            need_gfx_irq = 1;
+        }
         HvDeferItem *ready = NULL, *ready_tail = NULL;
         os_unfair_lock_lock(&self->defer_lock);
         if (my_seq > self->completed_seq) self->completed_seq = my_seq;
@@ -3449,13 +3454,15 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
             HvDeferItem *it = ready;
             ready = it->next;
             if (it->kind == 0) {
-                hv_pvg_lite_complete(l, it->ch, (uint32_t)it->val);
+                hv_pvg_lite_complete_stamp(l, it->ch, (uint32_t)it->val);
+                need_gfx_irq = 1;
             } else {
                 hv_pvg_lite_mapper_done(l, it->val);
                 dispatch_group_leave(self->completions);
             }
             free(it);
         }
+        if (need_gfx_irq) hv_pvg_lite_complete_irq(l);
         atomic_fetch_sub(&self->inflight, 1);
         dispatch_group_leave(self->completions);
     }];
@@ -3516,7 +3523,10 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
         if (!o) continue;
         if (o->mapped) refresh_pages(self, task, o);
         uint32_t rflags = res[i * 2 + 1];
-        if (o->surface && !((rflags & 2) && !(rflags & 1))) sync_iosurface(o->surface);
+        if (o->surface && o->surface->synced_exec != exec_seq && !((rflags & 2) && !(rflags & 1))) {
+            o->surface->synced_exec = exec_seq;
+            sync_iosurface(o->surface);
+        }
         static int pvg_tally = -1;
         if (pvg_tally < 0) pvg_tally = getenv("HV_PVG_TALLY") != NULL;
         if (pvg_tally && (o->entry[0] & 0xff) == OBJ_MAPPED_TEXTURE) {

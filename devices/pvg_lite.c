@@ -577,17 +577,26 @@ uint64_t hv_pvg_lite_task_objects(HvPvgLite *p, uint32_t task) {
 
 int hv_pvg_lite_old_driver(HvPvgLite *p) { return p->old_driver; }
 
-/* A stamp Metal finished: the guest sees it and the next poll raises the interrupt. */
-void hv_pvg_lite_complete(HvPvgLite *p, uint32_t ch, uint32_t stamp) {
+/* Record a finished Metal stamp and channel status bit; caller raises IRQ via hv_pvg_lite_complete_irq. */
+void hv_pvg_lite_complete_stamp(HvPvgLite *p, uint32_t ch, uint32_t stamp) {
     uint64_t buf = (uint64_t)reg(p, 0x1030) << 14;
     uint32_t *s = buf ? guest32(p, buf + 4 * ch) : NULL;
     if (s) __atomic_store_n(s, stamp, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&p->status, 1u << ch, __ATOMIC_ACQ_REL);
+}
+
+void hv_pvg_lite_complete_irq(HvPvgLite *p) {
+    hv_gicv3_pend(p->gic, p->gfx_irq);
+    if (p->m->ncpus == 1) hv_machine_wake(p->m);
+}
+
+/* A stamp Metal finished: the guest sees it and the next poll raises the interrupt. */
+void hv_pvg_lite_complete(HvPvgLite *p, uint32_t ch, uint32_t stamp) {
+    hv_pvg_lite_complete_stamp(p, ch, stamp);
     /* The interrupt now, from this thread: the GIC wakes the CPU it goes to. Left for
        CPU 0's next poll this could wait for its timer, up to 10 ms if it is idle, and
        the guest waits for this between the many batches of work in a frame. */
-    __atomic_fetch_or(&p->status, 1u << ch, __ATOMIC_ACQ_REL);
-    hv_gicv3_pend(p->gic, p->gfx_irq);
-    if (p->m->ncpus == 1) hv_machine_wake(p->m);
+    hv_pvg_lite_complete_irq(p);
 }
 
 void hv_pvg_lite_set_layer(HvPvgLite *p, void *layer) {
@@ -1028,6 +1037,12 @@ static void vblank(HvPvgLite *p) {
 
 void hv_pvg_lite_poll(HvPvgLite *p) {
     if (!p) return;
+    /* Lockless fast path: avoid parking CPU 0 and acquiring pvg_mu on every CPU 0 tick when idle. */
+    if ((atomic_load_explicit(&display_gen, memory_order_acquire) == __atomic_load_n(&p->display_gen, __ATOMIC_RELAXED) ||
+         !__atomic_load_n(&p->display_pa, __ATOMIC_RELAXED)) &&
+        !__atomic_load_n(&p->iosfc_pending, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&p->chan_pending, __ATOMIC_ACQUIRE))
+        return;
     HvCpu *me = hv_self;
     int parked = hv_cpu_park_if_active(me);
     pthread_mutex_lock(&p->pvg_mu);
@@ -1036,7 +1051,7 @@ void hv_pvg_lite_poll(HvPvgLite *p) {
     if (p->iosfc_pending) do_mapper(p);
     uint32_t chans = p->chan_pending;
     if (chans) {
-        p->chan_pending = 0;
+        __atomic_store_n(&p->chan_pending, 0u, __ATOMIC_RELEASE);
         for (uint32_t ch = 1; ch < MAX_CHANNELS; ch++)
             if (chans & (1u << ch)) do_channel(p, ch);
         if (__atomic_load_n(&p->status, __ATOMIC_ACQUIRE)) hv_gicv3_pend(p->gic, p->gfx_irq);

@@ -64,6 +64,8 @@ void hv_pvg_lite_barrier_stats(HvPvgLite *p, uint64_t out[4]);
 uint8_t *hv_pvg_lite_display_page(HvPvgLite *p);
 void hv_pvg_lite_command(HvPvgLite *p, const uint32_t *command, uint32_t length);
 void hv_pvg_lite_complete(HvPvgLite *p, uint32_t channel, uint32_t stamp);
+void hv_pvg_lite_complete_stamp(HvPvgLite *p, uint32_t channel, uint32_t stamp);
+void hv_pvg_lite_complete_irq(HvPvgLite *p);
 
 /* Whether the file HV_PVG_TRACE_FILE names exists (tracing asked for while the guest runs): looked at no more than
    every 100 ms, as it was asked for every command (thousands a second, ~0.5% of busy time on the phone). */
