@@ -5752,6 +5752,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
             rc_flush(e, 7u, 1);
             e->pin_grp = -1;
             e->pin_grp2 = -1;
+            e->win_ok_mask = 0;
             if (e->pin_win && !(i < HV_MAX_BLOCK_INSNS && e->win_live_after[i]))
                 e->pin_win = 0;
         }

@@ -2558,6 +2558,39 @@ int main(void) {
                                 failures++;
                             }
 
+                            /* Group fallback copy spanning a WinProof: x1 group [0..2] crosses page boundary -> g->copy_at
+                               executes insn 1 (non-grouped CAS creating a WinProof on x0) via SW-TLB and rejoins hot at
+                               insn 3. Insn 3 must NOT assume x0 is in win1. */
+                            uint32_t prog78_grp[] = {
+                                0xf9400027u, /* ldr  x7, [x1, #0]   (group leader on x1) */
+                                0xc8e27c09u, /* casa x2, x9, [x0]   (non-group WinProof on x0 inside x1's group span) */
+                                0xf9400428u, /* ldr  x8, [x1, #8]   (group end on x1; 16-B span crosses below_va+0x3ff8 -> lo_va) */
+                                0xf9400804u, /* ldr  x4, [x0, #16]  (after g->end: must check win1, not reuse insn 1's proof) */
+                                0xd503201fu, /* nop (stop_pc) */
+                            };
+                            memcpy(wmem + (pa_c78 - PT_PA) + 0x200u, prog78_grp, sizeof prog78_grp);
+                            *(uint64_t *)(wmem + (pa_below - PT_PA) + 0x3ff8u) = 0xeeee000000000001ull;
+                            hv_knob[HV_K_GROUPS] = 1;
+                            hv_flush_blocks(&wm);
+                            hv_tlb_flush(&wcpu);
+                            wcpu.pc = code78_va + 0x200u;
+                            wcpu.x[0] = bkt_a;              /* out of win1 (64 GB) */
+                            wcpu.x[1] = below_va + 0x3ff8u; /* out of win1 AND crosses page boundary -> forces g->copy_at */
+                            wcpu.x[2] = 0;                  /* mismatch value so casa reads p_a0[0] without clobbering it */
+                            wcpu.x[9] = 0;
+                            wcpu.x[4] = wcpu.x[7] = wcpu.x[8] = 0;
+                            wm.stop_pc = code78_va + 0x200u + 4 * 4;
+                            hv_run(&wcpu);
+                            checks++;
+                            if (wcpu.x[7] != 0xeeee000000000001ull || wcpu.x[8] != 0xcccc000000000001ull ||
+                                wcpu.x[2] != p_a0[0] || wcpu.x[4] != p_a0[2]) {
+                                printf("  FAIL Wave 78B group-copy win_ok_mask escape: x7=%llx x8=%llx x2=%llx x4=%llx\n",
+                                       (unsigned long long)wcpu.x[7], (unsigned long long)wcpu.x[8],
+                                       (unsigned long long)wcpu.x[2], (unsigned long long)wcpu.x[4]);
+                                failures++;
+                            }
+                            hv_knob[HV_K_GROUPS] = 0;
+
                             /* (e) Wave 78D: win2 SIGBUS-storm circuit breaker unlatches & blacklists after 64 misses. */
                             uint64_t bkt_d   = 0x1180000000ull; /* 70 GB (2 GB bucket D) */
                             uint64_t pa_d0   = pa_base + 0x30000ull;
