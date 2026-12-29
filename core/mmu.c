@@ -291,6 +291,20 @@ static inline void write_bloom_set(HvPerCpu *p, uint64_t pg) {
     if (!(cur & mask)) __atomic_store_n(&p->write_bloom[b >> 6], cur | mask, __ATOMIC_RELAXED);
 }
 
+#define SHARED_LO 0x180000000ull
+#define SHARED_CHUNKS 256 /* 8 GB */
+
+static inline void note_user_fill(HvCpu *cpu, uint64_t page_va, uint16_t code) {
+    uint64_t c = ((page_va & 0x00ffffffffffffffull) - SHARED_LO) >> 25;
+    if (c < SHARED_CHUNKS) {
+        cpu->shared_chunks_used[c >> 6] |= 1ull << (c & 63);
+        if (cpu->nshared_fills < HV_SHARED_FILLS) cpu->shared_fills[cpu->nshared_fills] = code;
+        if (cpu->nshared_fills <= HV_SHARED_FILLS) cpu->nshared_fills++;
+        return;
+    }
+    if (cpu->nuser_fills < HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = code;
+    if (cpu->nuser_fills <= HV_USER_FILLS) cpu->nuser_fills++;
+}
 void hv_tlb_flush(HvCpu *cpu) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     hv_window_drop_all(cpu);
@@ -300,9 +314,10 @@ void hv_tlb_flush(HvCpu *cpu) {
     hv_ijc_reset(cpu, 0); /* mappings changed: branch targets cached by VA are no longer trusted */
     hv_ijc_reset(cpu, 1);
     /* Only the entries filled since the last flush can be valid (both logs, unless one ran over). */
-    uint32_t nu = cpu->nuser_fills, nk = cpu->nkernel_fills;
-    if (nu <= HV_USER_FILLS && nk <= HV_KERNEL_FILLS) {
+    uint32_t nu = cpu->nuser_fills, ns = cpu->nshared_fills, nk = cpu->nkernel_fills;
+    if (nu <= HV_USER_FILLS && ns <= HV_SHARED_FILLS && nk <= HV_KERNEL_FILLS) {
         for (uint32_t k = 0; k < nu; k++) tlb_empty(cpu, hv_tlb_at(cpu, cpu->user_fills[k]));
+        for (uint32_t k = 0; k < ns; k++) tlb_empty(cpu, hv_tlb_at(cpu, cpu->shared_fills[k]));
         for (uint32_t k = 0; k < nk; k++) tlb_empty(cpu, hv_tlb_at(cpu, cpu->kernel_fills[k]));
     } else {
         memset(cpu->tlb, 0x80, sizeof cpu->tlb);
@@ -310,6 +325,8 @@ void hv_tlb_flush(HvCpu *cpu) {
             for (int t = 0; t < 4; t++) tlb_empty(cpu, hv_tlb_ent(cpu, (0x200u & (HV_TLB_SIZE - 1)) + i, t));
     }
     cpu->nuser_fills = 0;
+    cpu->nshared_fills = 0;
+    for (int w = 0; w < 4; w++) cpu->shared_chunks_used[w] = 0;
     cpu->nkernel_fills = 0;
     hv_tlb_stash_drop(cpu, -1);
     if (cpu->pc_state) {
@@ -536,13 +553,20 @@ static void tlb_flush_user_slots(HvCpu *cpu) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     wc_clear_half(cpu->pc_state, 0);
     if (cpu->pc_state) cpu->pc_state->shared_ttbr0 = 0;
-    uint32_t n = cpu->nuser_fills;
+    uint32_t n = cpu->nuser_fills, ns = cpu->nshared_fills;
     cpu->nuser_fills = 0;
-    if (n <= HV_USER_FILLS) {
+    cpu->nshared_fills = 0;
+    for (int w = 0; w < 4; w++) cpu->shared_chunks_used[w] = 0;
+    if (n <= HV_USER_FILLS && ns <= HV_SHARED_FILLS) {
         for (uint32_t k = 0; k < n; k++) {
             uint16_t code = cpu->user_fills[k];
             HvTlbEntry *e = hv_tlb_at(cpu, code);
             if (!hv_tlb_is_none(e->tag) && !((entry_va(e, hv_tlb_table_of(code)) >> 55) & 1)) tlb_empty(cpu, e); /* the slot may hold a kernel page by now */
+        }
+        for (uint32_t k = 0; k < ns; k++) {
+            uint16_t code = cpu->shared_fills[k];
+            HvTlbEntry *e = hv_tlb_at(cpu, code);
+            if (!hv_tlb_is_none(e->tag) && !((entry_va(e, hv_tlb_table_of(code)) >> 55) & 1)) tlb_empty(cpu, e);
         }
         return;
     }
@@ -570,8 +594,8 @@ void hv_tlb_flush_user_range_asid(HvCpu *cpu, uint64_t va, uint64_t len, int asi
     hv_window_drop_range_asid(cpu, va, len, asid);
     wc_clear_half(cpu->pc_state, 0);
     if (cpu->pc_state) cpu->pc_state->shared_ttbr0 = 0;
-    uint32_t n = cpu->nuser_fills;
-    if (n > HV_USER_FILLS) {
+    uint32_t n = cpu->nuser_fills, ns = cpu->nshared_fills;
+    if (n > HV_USER_FILLS || ns > HV_SHARED_FILLS) {
         tlb_flush_user_slots(cpu);
         return;
     }
@@ -586,6 +610,17 @@ void hv_tlb_flush_user_range_asid(HvCpu *cpu, uint64_t va, uint64_t len, int asi
         /* Any overlap (a 4 KB-granule range may start inside the page); tagged addresses: by the low 56 bits. */
         uint64_t pg = tag_va & 0x00ffffffffffffffull & ~(uint64_t)PAGE_MASK;
         if (pg < lo + len && pg + PAGE_MASK + 1 > lo) tlb_empty(cpu, e);
+    }
+    if (ns && lo < SHARED_LO + ((uint64_t)SHARED_CHUNKS << 25) && lo + len > SHARED_LO) {
+        for (uint32_t k = 0; k < ns; k++) {
+            uint16_t code = cpu->shared_fills[k];
+            HvTlbEntry *e = hv_tlb_at(cpu, code);
+            if (hv_tlb_is_none(e->tag)) continue;
+            uint64_t tag_va = entry_va(e, hv_tlb_table_of(code));
+            if ((tag_va >> 55) & 1) continue;
+            uint64_t pg = tag_va & 0x00ffffffffffffffull & ~(uint64_t)PAGE_MASK;
+            if (pg < lo + len && pg + PAGE_MASK + 1 > lo) tlb_empty(cpu, e);
+        }
     }
 }
 
@@ -912,8 +947,7 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
         return;
     }
     if (!((page_va >> 55) & 1)) {
-        if (cpu->nuser_fills < HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = (uint16_t)hv_tlb_code(slot, table);
-        if (cpu->nuser_fills <= HV_USER_FILLS) cpu->nuser_fills++;
+        note_user_fill(cpu, page_va, (uint16_t)hv_tlb_code(slot, table));
     } else {
         if (cpu->nkernel_fills < HV_KERNEL_FILLS) cpu->kernel_fills[cpu->nkernel_fills] = (uint16_t)hv_tlb_code(slot, table);
         if (cpu->nkernel_fills <= HV_KERNEL_FILLS) cpu->nkernel_fills++;
@@ -947,8 +981,7 @@ static void itlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
     uint32_t slot = (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     HvTlbEntry *e = hv_tlb_ent(cpu, slot, 3);
     if (!((page_va >> 55) & 1)) {
-        if (cpu->nuser_fills < HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = (uint16_t)hv_tlb_code(slot, 3);
-        if (cpu->nuser_fills <= HV_USER_FILLS) cpu->nuser_fills++;
+        note_user_fill(cpu, page_va, (uint16_t)hv_tlb_code(slot, 3));
     } else {
         if (cpu->nkernel_fills < HV_KERNEL_FILLS) cpu->kernel_fills[cpu->nkernel_fills] = (uint16_t)hv_tlb_code(slot, 3);
         if (cpu->nkernel_fills <= HV_KERNEL_FILLS) cpu->nkernel_fills++;
@@ -964,7 +997,7 @@ static void prefill_l3_itlb_neighbors(HvCpu *cpu, uint64_t va, int el, const HvL
     if (cpu->m->watch_va || cpu->m->watch_pa) return;
     int is_kern = ((va >> 55) & 1) != 0;
     if (!is_kern) {
-        if (cpu->nuser_fills + 4 >= HV_USER_FILLS) return;
+        if (cpu->nuser_fills + 4 >= HV_USER_FILLS || cpu->nshared_fills + 4 >= HV_SHARED_FILLS) return;
     } else {
         if (cpu->nkernel_fills + 4 >= HV_KERNEL_FILLS) return;
     }
@@ -993,7 +1026,7 @@ static void prefill_l3_itlb_neighbors(HvCpu *cpu, uint64_t va, int el, const HvL
         HvRam *rk = ram_of(cpu->m, pa_k);
         if (!rk || pa_k < rk->pa || pa_k + PAGE_MASK + 1 - rk->pa > rk->size) continue;
         if (is_kern) kva_note(va_k);
-        if (!is_kern) cpu->user_fills[cpu->nuser_fills++] = (uint16_t)hv_tlb_code(slot_k, 3);
+        if (!is_kern) note_user_fill(cpu, va_k, (uint16_t)hv_tlb_code(slot_k, 3));
         else cpu->kernel_fills[cpu->nkernel_fills++] = (uint16_t)hv_tlb_code(slot_k, 3);
         int64_t addend_k = (int64_t)((uint64_t)(uintptr_t)(rk->host + (pa_k - rk->pa)) - va_k);
         __atomic_store_n(&ek->addend, addend_k, __ATOMIC_RELAXED);
@@ -1307,7 +1340,7 @@ static void prefill_l3_neighbors(HvCpu *cpu, uint64_t va, int el, const HvL3Ctx 
     if (cpu->m->watch_va || cpu->m->watch_pa) return;
     int is_kern = ((va >> 55) & 1) != 0;
     if (!is_kern) {
-        if (cpu->nuser_fills + 4 >= HV_USER_FILLS) return;
+        if (cpu->nuser_fills + 4 >= HV_USER_FILLS || cpu->nshared_fills + 4 >= HV_SHARED_FILLS) return;
     } else {
         if (cpu->nkernel_fills + 4 >= HV_KERNEL_FILLS) return;
     }
@@ -1344,7 +1377,7 @@ static void prefill_l3_neighbors(HvCpu *cpu, uint64_t va, int el, const HvL3Ctx 
         uint64_t pg_k = (pa_k - rk->pa) >> HV_TLB_PAGE_BITS;
         int rw_k = w_k && !rk->readonly && !__atomic_load_n(&rk->code_pages[pg_k], __ATOMIC_RELAXED);
         if (!is_kern) {
-            cpu->user_fills[cpu->nuser_fills++] = (uint16_t)hv_tlb_code(slot_k, table);
+            note_user_fill(cpu, va_k, (uint16_t)hv_tlb_code(slot_k, table));
         } else {
             cpu->kernel_fills[cpu->nkernel_fills++] = (uint16_t)hv_tlb_code(slot_k, table);
         }
@@ -2136,9 +2169,6 @@ int hv_tlb_check_kernel(HvCpu *cpu) {
    entry. 16 KB granule with more than a 36-bit user VA only (macOS's); anything else keeps nothing.
    HV_SHARED_KEEP=2 (checking): also walks every live and stashed entry again after one kept switch in 64
    (hv_tlb_check_all), counted as bad in the stats if any no longer matches. */
-#define SHARED_LO 0x180000000ull
-#define SHARED_CHUNKS 256 /* 8 GB */
-
 static int shared_keep_on(void) {
     return hv_knob[HV_K_SHAREDKEEP];
 }
@@ -2158,8 +2188,9 @@ static uint64_t user_l2_table(HvCpu *cpu, uint64_t ttbr0, uint64_t *attrs) {
     return t;
 }
 
-/* Valid chunks (bit c: SHARED_LO + c * 32 MB) in ttbr0's level 2 table (for holding across XNU's empty dummy TTBR0). */
-static int shared_chunks_valid(HvCpu *cpu, uint64_t ttbr0, uint64_t keep[SHARED_CHUNKS / 64]) {
+/* Valid chunks (bit c: SHARED_LO + c * 32 MB) in ttbr0's level 2 table (for holding across XNU's empty dummy TTBR0).
+   When used != NULL, only inspects the chunks currently populated in shared_fills (O(active_chunks) instead of 256). */
+static int shared_chunks_valid_used(HvCpu *cpu, uint64_t ttbr0, uint64_t keep[SHARED_CHUNKS / 64], const uint64_t *used) {
     for (uint32_t w = 0; w < SHARED_CHUNKS / 64; w++) keep[w] = 0;
     uint64_t a = 0, t = user_l2_table(cpu, ttbr0, &a);
     if (!t) return 0;
@@ -2171,8 +2202,17 @@ static int shared_chunks_valid(HvCpu *cpu, uint64_t ttbr0, uint64_t keep[SHARED_
     for (uint32_t w = 0; w < SHARED_CHUNKS / 64; w++) {
         uint64_t bits = 0;
         const uint64_t *pw = p + w * 64;
-        for (uint32_t b = 0; b < 64; b++)
-            if (__atomic_load_n(&pw[b], __ATOMIC_RELAXED) & 1) bits |= 1ull << b;
+        if (used) {
+            uint64_t u = used[w];
+            while (u) {
+                uint32_t b = (uint32_t)__builtin_ctzll(u);
+                u &= u - 1;
+                if (__atomic_load_n(&pw[b], __ATOMIC_RELAXED) & 1) bits |= 1ull << b;
+            }
+        } else {
+            for (uint32_t b = 0; b < 64; b++)
+                if (__atomic_load_n(&pw[b], __ATOMIC_RELAXED) & 1) bits |= 1ull << b;
+        }
         keep[w] = bits;
         any |= bits;
     }
@@ -2180,11 +2220,11 @@ static int shared_chunks_valid(HvCpu *cpu, uint64_t ttbr0, uint64_t keep[SHARED_
 }
 
 /* Chunks (bit c: SHARED_LO + c * 32 MB) that old and now reach through the same level 2 entry. */
-static int shared_chunks(HvCpu *cpu, uint64_t old, uint64_t now, uint64_t keep[SHARED_CHUNKS / 64]) {
+static int shared_chunks_used(HvCpu *cpu, uint64_t old, uint64_t now, uint64_t keep[SHARED_CHUNKS / 64], const uint64_t *used) {
     for (uint32_t w = 0; w < SHARED_CHUNKS / 64; w++) keep[w] = 0;
     uint64_t ao = 0, an = 0, to = user_l2_table(cpu, old, &ao), tn = user_l2_table(cpu, now, &an);
     if (!to || !tn || ao != an) return 0;
-    if (to == tn) return shared_chunks_valid(cpu, now, keep); /* same L2 table (e.g. ProcA -> dummy -> ProcA) */
+    if (to == tn) return shared_chunks_valid_used(cpu, now, keep, used); /* same L2 table (e.g. ProcA -> dummy -> ProcA) */
     uint64_t base_off = (SHARED_LO >> 25) * 8ull, span = (uint64_t)SHARED_CHUNKS * 8ull;
     HvRam *ro = ram_of(cpu->m, to + base_off), *rn = ram_of(cpu->m, tn + base_off);
     if (!ro || !rn || (to + base_off - ro->pa) + span > ro->size || (tn + base_off - rn->pa) + span > rn->size) return 0;
@@ -2194,10 +2234,21 @@ static int shared_chunks(HvCpu *cpu, uint64_t old, uint64_t now, uint64_t keep[S
     for (uint32_t w = 0; w < SHARED_CHUNKS / 64; w++) {
         uint64_t bits = 0;
         const uint64_t *ao_w = po + w * 64, *an_w = pn + w * 64;
-        for (uint32_t b = 0; b < 64; b++) {
-            uint64_t a = __atomic_load_n(&ao_w[b], __ATOMIC_RELAXED);
-            uint64_t bv = __atomic_load_n(&an_w[b], __ATOMIC_RELAXED);
-            if (a == bv && (a & 1)) bits |= 1ull << b;
+        if (used) {
+            uint64_t u = used[w];
+            while (u) {
+                uint32_t b = (uint32_t)__builtin_ctzll(u);
+                u &= u - 1;
+                uint64_t a = __atomic_load_n(&ao_w[b], __ATOMIC_RELAXED);
+                uint64_t bv = __atomic_load_n(&an_w[b], __ATOMIC_RELAXED);
+                if (a == bv && (a & 1)) bits |= 1ull << b;
+            }
+        } else {
+            for (uint32_t b = 0; b < 64; b++) {
+                uint64_t a = __atomic_load_n(&ao_w[b], __ATOMIC_RELAXED);
+                uint64_t bv = __atomic_load_n(&an_w[b], __ATOMIC_RELAXED);
+                if (a == bv && (a & 1)) bits |= 1ull << b;
+            }
         }
         keep[w] = bits;
         any |= bits;
@@ -2228,7 +2279,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     walk_begin(cpu, HV_WALK_ANY);
     __atomic_store_n(&cpu->ttbr0_el1, now, __ATOMIC_SEQ_CST);
     m->stats.tlb_flushes++;
-    uint32_t n = cpu->nuser_fills;
+    uint32_t n = cpu->nuser_fills, ns = cpu->nshared_fills;
     cpu->nuser_fills = 0;
     uint64_t ao_chk = 0, an_chk = 0;
     uint64_t to_l2 = user_l2_table(cpu, old, &ao_chk);
@@ -2254,20 +2305,21 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     int keeping = 0;
     int verify_now = 0;
     uint64_t keep_src_ttbr0 = 0;
+    const uint64_t *used_filter = hv_window_enabled() ? NULL : cpu->shared_chunks_used;
     /* XNU switches TTBR0 through its empty kernel dummy table (to_l2/tn_l2 == 0) on every context switch:
        ProcA -> dummy -> ProcB. Hold ProcA's shared-region entries across the dummy transition (remembering
        shared_ttbr0 = ProcA), then compare shared_ttbr0 against ProcB when leaving dummy. */
-    if (shared_keep_on() && n <= HV_USER_FILLS) {
+    if (shared_keep_on() && n <= HV_USER_FILLS && ns <= HV_SHARED_FILLS) {
         if (to_l2 && tn_l2) {
-            keeping = shared_chunks(cpu, old, now, keep);
+            keeping = shared_chunks_used(cpu, old, now, keep, used_filter);
             keep_src_ttbr0 = keeping ? old : 0;
             p->shared_ttbr0 = 0;
             verify_now = keeping;
         } else if (to_l2 && !tn_l2) {
-            keeping = shared_chunks_valid(cpu, old, keep);
+            keeping = shared_chunks_valid_used(cpu, old, keep, used_filter);
             p->shared_ttbr0 = keeping ? old : 0;
         } else if (!to_l2 && tn_l2 && p->shared_ttbr0) {
-            keeping = shared_chunks(cpu, p->shared_ttbr0, now, keep);
+            keeping = shared_chunks_used(cpu, p->shared_ttbr0, now, keep, used_filter);
             keep_src_ttbr0 = keeping ? p->shared_ttbr0 : 0;
             p->shared_ttbr0 = 0;
             verify_now = keeping;
@@ -2278,29 +2330,57 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
         p->shared_ttbr0 = 0;
     }
     uint32_t nkept = 0;
-    if (n <= HV_USER_FILLS) {
+    if (n <= HV_USER_FILLS && ns <= HV_SHARED_FILLS) {
+        /* Private per-process user fills (~150 entries): always stash and empty. */
         for (uint32_t i = 0; i < n; i++) {
             uint16_t code = cpu->user_fills[i];
             int table = hv_tlb_table_of(code);
             HvTlbEntry *e = hv_tlb_at(cpu, code);
-            if (!user_entry(e, table)) continue; /* the slot may hold a kernel page by now */
-            if (keeping && entry_kept(e, table, keep)) {
-                cpu->user_fills[nkept++] = code; /* nkept <= i: the list is rewritten in place behind the read */
-                continue;
-            }
-            if (s) {
+            if (!user_entry(e, table)) continue;
+            if (s && k < HV_STASH_CAP) {
                 s->slot[k] = code;
                 s->ent[k++] = *e;
             }
             tlb_empty(cpu, e);
         }
+        /* Shared-region fills (~2,000 dyld entries): O(1) skip when every active shared chunk matches! */
+        int all_shared_kept = keeping &&
+            ((keep[0] & cpu->shared_chunks_used[0]) == cpu->shared_chunks_used[0]) &&
+            ((keep[1] & cpu->shared_chunks_used[1]) == cpu->shared_chunks_used[1]) &&
+            ((keep[2] & cpu->shared_chunks_used[2]) == cpu->shared_chunks_used[2]) &&
+            ((keep[3] & cpu->shared_chunks_used[3]) == cpu->shared_chunks_used[3]);
+        if (all_shared_kept) {
+            nkept = ns;
+        } else if (ns) {
+            uint64_t new_used[4] = {0, 0, 0, 0};
+            for (uint32_t i = 0; i < ns; i++) {
+                uint16_t code = cpu->shared_fills[i];
+                int table = hv_tlb_table_of(code);
+                HvTlbEntry *e = hv_tlb_at(cpu, code);
+                if (!user_entry(e, table)) continue;
+                if (keeping && entry_kept(e, table, keep)) {
+                    uint64_t c = ((entry_va(e, table) & 0x00ffffffffffffffull) - SHARED_LO) >> 25;
+                    if (c < SHARED_CHUNKS) new_used[c >> 6] |= 1ull << (c & 63);
+                    cpu->shared_fills[nkept++] = code;
+                    continue;
+                }
+                if (s && k < HV_STASH_CAP) {
+                    s->slot[k] = code;
+                    s->ent[k++] = *e;
+                }
+                tlb_empty(cpu, e);
+            }
+            cpu->nshared_fills = nkept;
+            for (int w = 0; w < 4; w++) cpu->shared_chunks_used[w] = new_used[w];
+        }
     } else {
+        cpu->nshared_fills = 0;
+        for (int w = 0; w < 4; w++) cpu->shared_chunks_used[w] = 0;
         for (uint32_t i = 0; i < HV_TLB_SIZE; i++)
             for (int t = 0; t < 4; t++)
                 if (user_entry(hv_tlb_ent(cpu, i, t), t)) tlb_empty(cpu, hv_tlb_ent(cpu, i, t));
     }
     if (s) s->n = k;
-    cpu->nuser_fills = nkept;
     int new_is_real = granule_bits((cpu->tcr_el1 >> 14) & 3, 0) == 14 ? (tn_l2 != 0) : (now != 0);
     if (hv_window_enabled())
         hv_window_switch(cpu, old, now, new_is_real, keep_src_ttbr0, SHARED_LO, keeping ? keep : NULL, SHARED_CHUNKS);
@@ -2339,8 +2419,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
             HvTlbEntry *e = hv_tlb_at(cpu, scode);
             __atomic_store_n(&e->addend, ent.addend, __ATOMIC_RELAXED);
             __atomic_store_n(&e->tag, ent.tag, __ATOMIC_RELEASE);
-            if (cpu->nuser_fills < HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = scode;
-            cpu->nuser_fills++; /* past HV_USER_FILLS: the next flush scans the whole TLB */
+            note_user_fill(cpu, entry_va(&ent, table), scode);
         }
         if (m->stats_interval) m->stats.stash_hits++;
         if (m->stats_interval) m->stats.stash_entries += r->n;

@@ -1,4 +1,5 @@
 #include "harness.h"
+#include "mmu.h"
 #include "translate.h"
 
 #include <mach/mach_time.h>
