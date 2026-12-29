@@ -334,7 +334,7 @@ _hv_helper_thunk:
     ubfx w15, w15, #8, #11
     cbz w15, 3f
     str x30, [x14, #CPU_REFILL_RET]
-    str x6, [x14, #0x130]         // spill[3]: free in a slow path, its registers are back
+    stp x7, x6, [x14, #0x128]      // spill[2]=va, spill[3]=info: free in a slow path, its registers are back
     BEFORE_C_NO_X30
     mov x1, x7
     ldr w2, [x6, #12]
@@ -361,10 +361,27 @@ Lht_refill_fail:
     str x1, [x14, #CPU_HELPER_RET]
     cmp x0, #2
     b.eq Lht_fast_mem
+    tbnz x0, #8, Lht_fast_dabt
+Lht_dabt_fallback:
     SAVE_REST_AFTER_BEFORE_C
     sub x0, x14, #CPU_BASE_PAGES, lsl #12
     ldr x1, [x14, #0x130]
     b Lcall_hv_helper
+Lht_fast_dabt:
+    mov w3, w0
+    sub x0, x14, #CPU_BASE_PAGES, lsl #12
+    ldp x2, x1, [x14, #0x128]
+    bl _hv_fast_dabt
+#if !(defined(__clang__) && defined(__aarch64__) && defined(__APPLE__))
+    ldr x14, [sp, #160]
+#endif
+    cbz x0, Lht_dabt_fallback
+    AFTER_C
+    tbz x6, #0, Lht_dabt_go
+    bic x6, x6, #1
+    isb
+Lht_dabt_go:
+    ret x6
 Lht_op_mem:
     str x30, [x14, #CPU_HELPER_RET]
     str x6, [x14, #0x130]
@@ -640,12 +657,30 @@ Lslow_refill_fail:
 #if !(defined(__clang__) && defined(__aarch64__) && defined(__APPLE__))
     ldr x14, [sp, #160]
 #endif
+    tbnz x0, #8, Lslow_fast_dabt
+Lslow_dabt_fallback:
     // Refill failed: BEFORE_C already saved x0..x5, x8, x16, x17, x30, NZCV, SP and switched to host SP.
     SAVE_REST_AFTER_BEFORE_C
     sub x0, x14, #CPU_BASE_PAGES, lsl #12
     add x1, x14, #CPU_INFO
     bl Lslow_call_helper
     b Lslow_after_helper
+Lslow_fast_dabt:
+    mov w3, w0
+    sub x0, x14, #CPU_BASE_PAGES, lsl #12
+    add x1, x14, #CPU_INFO
+    ldr x2, [x14, #0x118]
+    bl _hv_fast_dabt
+#if !(defined(__clang__) && defined(__aarch64__) && defined(__APPLE__))
+    ldr x14, [sp, #160]
+#endif
+    cbz x0, Lslow_dabt_fallback
+    AFTER_C
+    tbz x6, #0, Lslow_dabt_go
+    bic x6, x6, #1
+    isb
+Lslow_dabt_go:
+    br x6
 Lslow_call_helper:
     str x30, [x14, #CPU_HELPER_RET]
     b Lcall_hv_helper

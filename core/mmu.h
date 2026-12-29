@@ -94,6 +94,8 @@ HV_PRESERVE_MOST void *hv_ijc_resolve_asm(HvCpu *cpu, uint64_t va, uint32_t flag
 HV_PRESERVE_MOST void *hv_xjump_refill(HvCpu *cpu, uint32_t slot_idx);              /* refill iTLB on cross-page exec_tag miss */
 /* Zero-NEON fast MSR/SYS/SVC/ERET handler (see mmu.c): 0 = fall back to hv_helper, 2 = exit to dispatcher, >=4 = resume code (bit 0 = ISB). */
 HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info, uint64_t xt);
+/* Zero-NEON fast guest Data Abort directly from hv_tlb_refill (see mmu.c): 0 = fall back to hv_helper, >=4 = resume vector (bit 0 = ISB). */
+HV_PRESERVE_MOST uint64_t hv_fast_dabt(HvCpu *cpu, const void *info, uint64_t va, uint32_t fault_code);
 /* Another CPU's TLBI of one page: drop target's entries for it from here. 1 if
    that is enough (no page walk of target's raced it), 0 if target must do it
    itself and be waited for. Its branch cache is still target's own business. */

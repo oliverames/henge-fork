@@ -18,6 +18,10 @@ DECLARE_PROGRAM(p_psci);
 DECLARE_PROGRAM(p_smc);
 DECLARE_PROGRAM(p_smc_nomaint);
 extern const char exc_programs_begin[], exc_programs_finish[];
+extern const char w77_vec_begin[], w77_vec_end[];
+extern const char w77_el1_dabt_begin[], w77_el1_dabt_end[];
+extern const char w77_el0_dabt_begin[], w77_el0_dabt_end[];
+extern const char w77_eret_irq_begin[], w77_eret_irq_end[];
 
 #define ACK_PA 0x20000000ull
 
@@ -26,8 +30,8 @@ static uint8_t *stack;
 static int failures, checks;
 
 static void ack_write(void *opaque, uint64_t off, uint64_t val, unsigned size) {
-    (void)off, (void)val, (void)size;
-    ((HvMachine *)opaque)->percpu[0].irq_line = 0;
+    (void)size;
+    ((HvMachine *)opaque)->percpu[0].irq_line = off ? (int)(val & 1) : 0;
 }
 
 static void check(const char *prog, const char *what, uint64_t got, uint64_t want) {
@@ -984,6 +988,205 @@ int main(void) {
 
         m.stats_interval = 0;
         hv_knob[HV_K_PATPL] = prev_tpl;
+    }
+
+    /* Wave 77B: Zero-NEON fast guest DABT from hv_tlb_refill (EL1 + EL0, read translation + write permission)
+       and inline zero-NEON IRQ delivery on ERET (EL1 0x280 + EL0 0x480), both with TTBR1 VBAR_EL1. */
+    {
+        uint8_t *wmem = aligned_alloc(16384, 16384 * 11);
+        memset(wmem, 0, 16384 * 11);
+        uint64_t wpa = ADDR(wmem);
+        hv_machine_add_ram(&m, wpa, 16384 * 11, wmem, 0);
+        uint64_t kl1_pa = wpa + 16384 * 0;
+        uint64_t kl2_pa = wpa + 16384 * 1;
+        uint64_t kl3_pa = wpa + 16384 * 2;
+        uint64_t ul1_pa = wpa + 16384 * 3;
+        uint64_t ul2_pa = wpa + 16384 * 4;
+        uint64_t ul3_pa = wpa + 16384 * 5;
+        uint64_t kvec_pa = wpa + 16384 * 6;
+        uint64_t kcode_pa = wpa + 16384 * 7;
+        uint64_t kdat_pa = wpa + 16384 * 8;
+        uint64_t ucode_pa = wpa + 16384 * 9;
+        uint64_t udat_pa = wpa + 16384 * 10;
+
+        uint64_t *kl1 = (uint64_t *)(void *)(wmem + 16384 * 0);
+        uint64_t *kl2 = (uint64_t *)(void *)(wmem + 16384 * 1);
+        uint64_t *kl3 = (uint64_t *)(void *)(wmem + 16384 * 2);
+        uint64_t *ul1 = (uint64_t *)(void *)(wmem + 16384 * 3);
+        uint64_t *ul2 = (uint64_t *)(void *)(wmem + 16384 * 4);
+        uint64_t *ul3 = (uint64_t *)(void *)(wmem + 16384 * 5);
+        kl1[0] = kl2_pa | 3ull;
+        kl2[0] = kl3_pa | 3ull;
+        ul1[0] = ul2_pa | 3ull;
+        ul2[0] = ul3_pa | 3ull;
+
+        const uint64_t pg_el1_rwx = 3ull | (1ull << 10);              /* AP=00 (EL1 RW), PXN=0 */
+        const uint64_t pg_el1_ro  = 3ull | (1ull << 10) | (2ull << 6); /* AP=10 (EL1 RO) */
+        const uint64_t pg_el0_rw  = 3ull | (1ull << 10) | (1ull << 6); /* AP=01 (EL0/EL1 RW) */
+        const uint64_t pg_el0_rx  = 3ull | (1ull << 10) | (3ull << 6); /* AP=11 (EL0/EL1 RO), UXN=0 */
+
+        const uint64_t va_kvec   = 0xffffff8000000000ull;
+        const uint64_t va_kcode  = 0xffffff8000004000ull;
+        const uint64_t va_kdat   = 0xffffff8000008000ull;
+        const uint64_t va_kro    = 0xffffff800000c000ull;
+        const uint64_t va_kack   = 0xffffff8000010000ull;
+        const uint64_t va_kunmap = 0xffffff8000080000ull;
+        const uint64_t va_ucode  = 0x0000000000004000ull;
+        const uint64_t va_udat   = 0x0000000000008000ull;
+        const uint64_t va_uro    = 0x000000000000c000ull;
+        const uint64_t va_uunmap = 0x0000000000080000ull;
+
+        kl3[0] = kvec_pa | pg_el1_rwx;
+        kl3[1] = kcode_pa | pg_el1_rwx;
+        kl3[2] = kdat_pa | pg_el1_rwx;
+        kl3[3] = kdat_pa | pg_el1_ro;
+        kl3[4] = ACK_PA | pg_el1_rwx;
+        ul3[1] = ucode_pa | pg_el0_rx;
+        ul3[2] = udat_pa | pg_el0_rw;
+        ul3[3] = udat_pa | pg_el0_rx;
+
+        memcpy(wmem + 16384 * 6, w77_vec_begin, (size_t)(w77_vec_end - w77_vec_begin));
+        memcpy(wmem + 16384 * 7, w77_el1_dabt_begin, (size_t)(w77_el1_dabt_end - w77_el1_dabt_begin));
+        memcpy(wmem + 16384 * 7 + 0x100, w77_eret_irq_begin, (size_t)(w77_eret_irq_end - w77_eret_irq_begin));
+        /* Target stub at va_kcode + 0x200 and va_ucode + 0x100: svc #0x99 */
+        uint32_t svc99 = 0xd4001321u; /* svc #0x99 */
+        memcpy(wmem + 16384 * 7 + 0x200, &svc99, 4);
+        memcpy(wmem + 16384 * 9, w77_el0_dabt_begin, (size_t)(w77_el0_dabt_end - w77_el0_dabt_begin));
+        memcpy(wmem + 16384 * 9 + 0x100, &svc99, 4);
+
+        /* 16 KB granule, 39-bit TTBR0 (T0SZ=25, TG0=2) and 39-bit TTBR1 (T1SZ=25, TG1=1). */
+        const uint64_t tcr_w77 = 25ull | (2ull << 14) | (25ull << 16) | (1ull << 30) | (5ull << 32);
+        const uint64_t sp1_val = va_kdat + 0x3000;
+        const uint64_t sp0_val = va_udat + 0x2000;
+        uint64_t *logbuf = (uint64_t *)(void *)(wmem + 16384 * 8);
+
+        m.stop_pc = ~0ull;
+        m.stop_pc2 = ~0ull;
+        m.stats_interval = 1000000;
+        hv_flush_blocks(&m);
+
+        /* Pass 0 warms up vectors 0x200 and 0x400 in m->hash; Pass 1 verifies zero-NEON hv_fast_dabt! */
+        for (int pass = 0; pass < 2; pass++) {
+            memset(logbuf, 0, 512);
+            hv_cpu_reset(&c, &m);
+            seed_cpu(&c, 11 + (uint64_t)pass, sp1_val);
+            HvCpu vref = c;
+            c.ttbr0_el1 = ul1_pa;
+            c.ttbr1_el1 = kl1_pa;
+            c.tcr_el1 = tcr_w77;
+            c.mair_el1 = 0xff;
+            c.vbar_el1 = va_kvec;
+            c.sctlr_el1 = (c.sctlr_el1 | 1ull) & ~(1ull << 23); /* MMU on, SPAN=0 -> exception sets PAN */
+            c.cpacr_el1 = 3ull << 20;
+            c.sp = sp1_val;
+            c.sp_el1 = sp1_val;
+            c.x[0] = va_kunmap;
+            c.x[1] = va_kro;
+            c.x[2] = va_ucode;
+            c.x[3] = sp0_val;
+            c.x[4] = va_uunmap;
+            c.x[5] = va_uro;
+            c.x[19] = va_kack;
+            c.x[24] = 0;
+            c.x[28] = va_kdat;
+            c.pc = va_kcode;
+            uint64_t slow0 = m.stat_slow_mem;
+            uint64_t fr0 = m.stats.fast_resumes;
+            hv_run(&c);
+            if (pass == 1) {
+                check("fast_dabt", "4 DABT exceptions logged", c.x[24], 4);
+                check("fast_dabt", "zero hv_mem_emulate calls on warm vectors", m.stat_slow_mem - slow0, 0);
+                check("fast_dabt", "fast_resumes >= 4", (m.stats.fast_resumes - fr0) >= 4, 1);
+                /* Record 0: EL1 read translation fault */
+                check("fast_dabt_el1_rd", "vector 0x200", logbuf[0], 0x200);
+                check("fast_dabt_el1_rd", "ESR DFSC=0x07 WnR=0", logbuf[1], 0x96000007ull);
+                check("fast_dabt_el1_rd", "FAR", logbuf[2], va_kunmap);
+                check("fast_dabt_el1_rd", "ELR", logbuf[3], va_kcode + 12);
+                check("fast_dabt_el1_rd", "SPSR (NZCV=0x9, DAIF=0x3c0, EL1h, PAN=0)", logbuf[4], 0x900003c5ull);
+                check("fast_dabt_el1_rd", "SP_EL1", logbuf[5], sp1_val);
+                check("fast_dabt_el1_rd", "PAN set on entry", logbuf[7], HV_PSTATE_PAN);
+                /* Record 1: EL1 write permission fault */
+                check("fast_dabt_el1_wr", "vector 0x200", logbuf[8], 0x200);
+                check("fast_dabt_el1_wr", "ESR DFSC=0x0f WnR=1", logbuf[9], 0x9600004full);
+                check("fast_dabt_el1_wr", "FAR", logbuf[10], va_kro);
+                check("fast_dabt_el1_wr", "ELR", logbuf[11], va_kcode + 20);
+                check("fast_dabt_el1_wr", "PAN set on entry", logbuf[15], HV_PSTATE_PAN);
+                /* Record 2: EL0 read translation fault */
+                check("fast_dabt_el0_rd", "vector 0x400", logbuf[16], 0x400);
+                check("fast_dabt_el0_rd", "ESR DABT_LOWER DFSC=0x07", logbuf[17], 0x92000007ull);
+                check("fast_dabt_el0_rd", "FAR", logbuf[18], va_uunmap);
+                check("fast_dabt_el0_rd", "ELR", logbuf[19], va_ucode + 0);
+                check("fast_dabt_el0_rd", "SPSR (NZCV=0xa, DAIF=0, EL0t)", logbuf[20], 0xa0000000ull);
+                check("fast_dabt_el0_rd", "SP banked to SP_EL1", logbuf[21], sp1_val);
+                check("fast_dabt_el0_rd", "SP_EL0 preserved", logbuf[22], sp0_val);
+                check("fast_dabt_el0_rd", "PAN set on entry", logbuf[23], HV_PSTATE_PAN);
+                /* Record 3: EL0 write permission fault */
+                check("fast_dabt_el0_wr", "vector 0x400", logbuf[24], 0x400);
+                check("fast_dabt_el0_wr", "ESR DABT_LOWER DFSC=0x0f WnR=1", logbuf[25], 0x9200004full);
+                check("fast_dabt_el0_wr", "FAR", logbuf[26], va_uro);
+                check("fast_dabt_el0_wr", "ELR", logbuf[27], va_ucode + 4);
+                check("fast_dabt_el0_wr", "SP banked to SP_EL1", logbuf[29], sp1_val);
+                check("fast_dabt_el0_wr", "SP_EL0 preserved", logbuf[30], sp0_val);
+                check("fast_dabt_el0_wr", "PAN set on entry", logbuf[31], HV_PSTATE_PAN);
+                int v_ok = 1;
+                for (int vi = 0; vi < 32; vi++)
+                    if (c.v[vi] != vref.v[vi]) v_ok = 0;
+                check("fast_dabt", "SIMD v0..v31 preserved bit-for-bit", v_ok, 1);
+            }
+        }
+
+        /* Inline zero-NEON IRQ delivery on ERET: EL1h (0x280) and EL0t (0x480). */
+        for (int is_el0 = 0; is_el0 <= 1; is_el0++) {
+            const char *tag = is_el0 ? "eret_irq_el0" : "eret_irq_el1";
+            uint64_t target_pc = is_el0 ? (va_ucode + 0x100) : (va_kcode + 0x200);
+            uint64_t target_spsr = is_el0 ? 0x60000000ull : 0x60000005ull; /* NZCV=0x6, DAIF=0, EL0t / EL1h */
+            for (int pass = 0; pass < 2; pass++) {
+                memset(logbuf, 0, 256);
+                m.percpu[0].irq_line = 0;
+                hv_cpu_reset(&c, &m);
+                seed_cpu(&c, 21 + (uint64_t)(is_el0 * 2 + pass), sp1_val);
+                HvCpu vref = c;
+                c.ttbr0_el1 = ul1_pa;
+                c.ttbr1_el1 = kl1_pa;
+                c.tcr_el1 = tcr_w77;
+                c.mair_el1 = 0xff;
+                c.vbar_el1 = va_kvec;
+                c.sctlr_el1 = (c.sctlr_el1 | 1ull) & ~(1ull << 23); /* SPAN=0 */
+                c.cpacr_el1 = 3ull << 20;
+                c.sp = sp1_val;
+                c.sp_el1 = sp1_val;
+                c.x[3] = sp0_val;
+                c.x[19] = va_kack;
+                c.x[21] = target_pc;
+                c.x[22] = target_spsr;
+                c.x[24] = 0;
+                c.x[28] = va_kdat;
+                c.pc = va_kcode + 0x100;
+                uint64_t fr2_0 = m.stats.fr_fail[2];
+                uint64_t fr0 = m.stats.fast_resumes;
+                uint64_t irq0 = m.stats.interrupts;
+                hv_run(&c);
+                if (pass == 1) {
+                    check(tag, "1 IRQ delivered", c.x[24], 1);
+                    check(tag, "interrupts counter +1", m.stats.interrupts - irq0, 1);
+                    check(tag, "zero fr_fail[2] (delivered inline)", m.stats.fr_fail[2] - fr2_0, 0);
+                    check(tag, "fast_resumes >= 2", (m.stats.fast_resumes - fr0) >= 2, 1);
+                    check(tag, "vector offset", logbuf[0], is_el0 ? 0x480 : 0x280);
+                    check(tag, "ELR == ERET target", logbuf[3], target_pc);
+                    check(tag, "SPSR matches restored PSTATE", logbuf[4], target_spsr);
+                    check(tag, "SP banked to SP_EL1", logbuf[5], sp1_val);
+                    check(tag, "SP_EL0 preserved", logbuf[6], sp0_val);
+                    check(tag, "PAN set on IRQ entry", logbuf[7], HV_PSTATE_PAN);
+                    check(tag, "IRQ line cleared", m.percpu[0].irq_line, 0);
+                    int v_ok = 1;
+                    for (int vi = 0; vi < 32; vi++)
+                        if (c.v[vi] != vref.v[vi]) v_ok = 0;
+                    check(tag, "SIMD v0..v31 preserved bit-for-bit", v_ok, 1);
+                }
+            }
+        }
+        m.percpu[0].irq_line = 0;
+        m.stats_interval = 0;
     }
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;

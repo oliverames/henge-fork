@@ -334,5 +334,136 @@ PROGRAM p_smc_nomaint
 5:
 END p_smc_nomaint
 
+    .p2align 11
+    .globl _w77_vec_begin
+    .globl _w77_vec_end
+_w77_vec_begin:
+.macro W77_VEC off
+    .p2align 7
+    mov x25, #\off
+    b w77_exc_common
+.endm
+    W77_VEC 0x000
+    W77_VEC 0x080
+    W77_VEC 0x100
+    W77_VEC 0x180
+    W77_VEC 0x200
+    W77_VEC 0x280
+    W77_VEC 0x300
+    W77_VEC 0x380
+    W77_VEC 0x400
+    W77_VEC 0x480
+    W77_VEC 0x500
+    W77_VEC 0x580
+    W77_VEC 0x600
+    W77_VEC 0x680
+    W77_VEC 0x700
+    W77_VEC 0x780
+
+w77_exc_common:
+    // IRQ vectors (0x280 / 0x480): log state, ack IRQ, return to ELR unchanged.
+    cmp x25, #0x280
+    b.eq w77_log_irq
+    cmp x25, #0x480
+    b.eq w77_log_irq
+    // Sync: check SVC control codes (0x99 = halt test, 0x77 = raise IRQ & ERET to x21/x22).
+    mrs x20, esr_el1
+    lsr x26, x20, #26
+    cmp x26, #0x15
+    b.ne w77_log_dabt
+    and x26, x20, #0xffff
+    cmp x26, #0x99
+    b.eq w77_halt
+    cmp x26, #0x77
+    b.ne w77_ret
+    msr elr_el1, x21
+    msr spsr_el1, x22
+    mov w26, #1
+    str w26, [x19, #8]         // assert irq_line while DAIF.I=1 (exit_req stays 0)
+    eret
+w77_halt:
+    wfi
+w77_ret:
+    eret
+w77_log_dabt:
+    mrs x21, far_el1
+    mrs x22, elr_el1
+    mrs x23, spsr_el1
+    str x25, [x28, #0]
+    str x20, [x28, #8]
+    str x21, [x28, #16]
+    str x22, [x28, #24]
+    str x23, [x28, #32]
+    mov x26, sp
+    str x26, [x28, #40]
+    mrs x26, sp_el0
+    str x26, [x28, #48]
+    mrs x26, S3_0_C4_C2_3      // PAN
+    str x26, [x28, #56]
+    add x28, x28, #64
+    add x24, x24, #1
+    add x26, x22, #4
+    msr elr_el1, x26
+    eret
+w77_log_irq:
+    mrs x20, esr_el1
+    mrs x21, far_el1
+    mrs x22, elr_el1
+    mrs x23, spsr_el1
+    str x25, [x28, #0]
+    str x20, [x28, #8]
+    str x21, [x28, #16]
+    str x22, [x28, #24]
+    str x23, [x28, #32]
+    mov x26, sp
+    str x26, [x28, #40]
+    mrs x26, sp_el0
+    str x26, [x28, #48]
+    mrs x26, S3_0_C4_C2_3      // PAN
+    str x26, [x28, #56]
+    add x28, x28, #64
+    add x24, x24, #1
+    str wzr, [x19]             // ack IRQ
+    eret
+_w77_vec_end:
+
+    .p2align 4
+    .globl _w77_el1_dabt_begin
+    .globl _w77_el1_dabt_end
+_w77_el1_dabt_begin:
+    // Clear PAN, set NZCV = 0x90000000, trigger EL1 read translation fault + write permission fault.
+    .inst 0xd500409f           // msr pan, #0
+    movz x11, #0x9000, lsl #16
+    msr nzcv, x11
+    ldr x10, [x0]              // offset +12: EL1 read translation fault (DFSC=0x07)
+    .inst 0xd500409f           // msr pan, #0
+    str x10, [x1]              // offset +20: EL1 write permission fault (DFSC=0x0f, WnR=1)
+    // Drop to EL0t at x2 (sp_el0 = x3, NZCV = 0xa0000000, DAIF = 0).
+    msr sp_el0, x3
+    msr elr_el1, x2
+    movz x11, #0xa000, lsl #16
+    msr spsr_el1, x11
+    eret
+_w77_el1_dabt_end:
+
+    .p2align 4
+    .globl _w77_el0_dabt_begin
+    .globl _w77_el0_dabt_end
+_w77_el0_dabt_begin:
+    ldr x10, [x4]              // offset +0: EL0 read translation fault (DFSC=0x07)
+    str x10, [x5]              // offset +4: EL0 write permission fault (DFSC=0x0f, WnR=1)
+    svc #0x99
+_w77_el0_dabt_end:
+
+    .p2align 4
+    .globl _w77_eret_irq_begin
+    .globl _w77_eret_irq_end
+_w77_eret_irq_begin:
+    // x21 = target ELR, x22 = target SPSR (unmasked IRQ), x3 = sp_el0.
+    msr sp_el0, x3
+    svc #0x77
+    svc #0x99
+_w77_eret_irq_end:
+
     .p2align 14
 _exc_programs_finish:
