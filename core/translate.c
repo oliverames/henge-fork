@@ -117,6 +117,8 @@ typedef struct {
     } site[MAX_OOL]; /* chainable exits: their slot, the B chaining patches, its stub, where to; the hot part's conditional branch to it if chaining may patch that too */
     struct { uint32_t at; uint64_t ret; uint8_t cold, plus1; } call_hi[64];
     uint32_t ncall_hi;
+    struct { uint32_t at; uint64_t cva; uint8_t el_idx, reg; } const_tlb[64];
+    uint32_t nconst_tlb;
     uint8_t tpl_ok;
     int site_direct;    /* the exit just written needs nothing done before its B: no check, no restores */
     uint32_t nsite;
@@ -2178,12 +2180,49 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     } else if (!role) {
     int can_refill = op.bytes <= 64 && !e->slow_mem;
     int use_sptlb = hv_knob[HV_K_SPTLB] && sp_base && can_refill && !e->in_cold && !e->flat && !hv_knob[HV_K_TEST3];
+    int has_cva = 0;
+    uint64_t cva = 0;
+    if (!use_sptlb && hv_tlb_tmajor && !e->in_cold && !e->flat && !hv_knob[HV_K_TEST3] && e->nconst_tlb < 64) {
+        if (literal) {
+            has_cva = 1;
+            cva = pc + (uint64_t)op.imm;
+        } else if (op.rn < 31 && e->val_kind[op.rn] == 1 &&
+                   (op.mode == HV_ADDR_OFFSET || op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST)) {
+            has_cva = 1;
+            cva = e->val_addr[op.rn] + (uint64_t)(op.mode == HV_ADDR_POST ? 0 : op.imm);
+        }
+    }
     uint32_t tbz_at = 0;
     if (use_sptlb) {
         put(e, 0x91000000u | (uint32_t)(HV_CPU_SP_TLB + el_idx * 16) << 10 | 28u << 5 | (uint32_t)T);
         put(e, LDP_X_S(U, T, T, 0)); /* U = tag (+0), T = addend (+8); 0-dep on addr, L1d-hot */
         tbz_at = e->n;
         put(e, TBZ_X(U, 0)); /* bit 0 == 0 (empty {0,0}, RO, or code-protected) -> slow */
+    } else if (has_cva) {
+        /* Constant-VA direct TLB lookup (HV_MEM_LITERAL and ADRP + [ADD] + LDR/STR):
+           breaks the serial data dependency from addr -> ubfx -> sub -> ldp so the
+           L2-cache TLB load issues in parallel with computing addr. */
+        uint32_t code = hv_tlb_code((uint32_t)(cva >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), el_idx);
+        uint32_t down = (((code + 1u) * 16u) + 4095u) & ~4095u;
+        uint32_t pos = down - (code + 1u) * 16u;
+        uint32_t ct_at = e->n;
+        put(e, 0xd1400000u | (down >> 12) << 10 | 28u << 5 | (uint32_t)T); /* sub T, x28, #down */
+        if (pos || e->tpl_ok)
+            put(e, 0x91000000u | pos << 10 | (uint32_t)T << 5 | (uint32_t)T); /* add T, T, #pos */
+        if (e->tpl_ok) {
+            e->const_tlb[e->nconst_tlb].at = ct_at;
+            e->const_tlb[e->nconst_tlb].cva = cva;
+            e->const_tlb[e->nconst_tlb].el_idx = (uint8_t)el_idx;
+            e->const_tlb[e->nconst_tlb].reg = (uint8_t)T;
+            e->nconst_tlb++;
+        }
+        put(e, LDP_X_S(U, T, T, 0));
+        if (op.store) {
+            tbz_at = e->n;
+            put(e, TBZ_X(U, 0));
+        } else if (op.align && op.bytes > 1) {
+            put(e, ORR_X_IMM1(U, U));
+        }
     } else {
         int32_t tlb = put_tlb_slot(e, T, addr, el_idx);
         put(e, LDP_X_S(U, T, T, tlb)); /* U = tag (+0), T = addend (+8) */
@@ -2212,10 +2251,11 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     /* hv_tlb_refill's flags: bit 10 align, bit 9 set (refill enabled), bit 0 write, bits 2..1 table, 8..3 bytes - 1 */
     uint32_t rflags = can_refill ? (1u << 9) | align_bit | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
     uint32_t recheck_max = op.store ? HV_TLB_ADJ : HV_TLB_ADJ + 1;
+    int cva_safe = has_cva && ((cva & ((1ull << HV_TLB_PAGE_BITS) - 1)) < (1ull << HV_TLB_PAGE_BITS) - (HV_TLB_ADJ + 1));
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
                      .at2 = tbz_at, .has_at2 = (uint8_t)(op.store != 0 || use_sptlb),
                      /* Loads up to 16 bytes need exact recheck for RO pages (tag = page_va - 16 misses off = 0x3ff0); stores up to 15 bytes. */
-                     .recheck = !use_sptlb && hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= recheck_max, .addr = (uint8_t)addr,
+                     .recheck = !use_sptlb && !cva_safe && hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= recheck_max, .addr = (uint8_t)addr,
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
                      .retry = retry, .rflags = rflags,
                      .flags = (can_refill ? (1u << 9) | align_bit : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3,
@@ -3963,7 +4003,7 @@ int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *guest, uint32_t 
 
 static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t max, int nogroup) {
     Emit *e = &E;
-    e->n = e->other_n = e->npool = e->nfix = e->nool = e->nsite = e->nrel = e->nisl = e->nback = e->ncall_hi = 0;
+    e->n = e->other_n = e->npool = e->nfix = e->nool = e->nsite = e->nrel = e->nisl = e->nback = e->ncall_hi = e->nconst_tlb = 0;
     e->w = e->hot;
     e->in_cold = 0;
     e->flat = hv_knob[HV_K_TEST2];
@@ -4319,13 +4359,14 @@ typedef struct {
     uint8_t cold, stub_cold, has_cond, is_cross;
 } HvTplSite;
 typedef struct { uint32_t at; uint64_t ret; uint8_t cold, plus1; } HvTplCallHi;
+typedef struct { uint32_t at; uint64_t cva; uint8_t el_idx, reg; } HvTplConstTlb;
 
 typedef struct {
     uint64_t va;
     uint32_t ninsns;
     uint32_t nhot, pool_at, ncold;
     uint16_t npool, nrel, nisl, nback, nsite, ncall_hi;
-    uint16_t pad;
+    uint16_t nconst_tlb;
 } HvTplHdr;
 
 typedef struct {
@@ -4419,7 +4460,7 @@ void hv_tpl_record(HvMachine *m, const HvBlock *b) {
     HvTplCache *c = m->tpl;
     if (!c || !e->tpl_ok || e->flat || e->overflow) return;
     if (e->nhot > 2048 || e->pool_at > 2048 || e->npool > 256 || e->nrel > 512 ||
-        e->nisl > 256 || e->nback > 128 || e->nsite > 64 || e->ncall_hi > 64)
+        e->nisl > 256 || e->nback > 128 || e->nsite > 64 || e->ncall_hi > 64 || e->nconst_tlb > 64)
         return;
     uint32_t vm_words = (e->npool + 63u) >> 6;
     size_t sz = sizeof(HvTplHdr);
@@ -4430,6 +4471,7 @@ void hv_tpl_record(HvMachine *m, const HvBlock *b) {
     sz += (size_t)vm_words * 8u;
     sz += (size_t)e->nsite * sizeof(HvTplSite);
     sz += (size_t)e->ncall_hi * sizeof(HvTplCallHi);
+    sz += (size_t)e->nconst_tlb * sizeof(HvTplConstTlb);
     sz += (size_t)e->nrel * sizeof(HvTplRel);
     sz += (size_t)e->nisl * sizeof(HvTplIsl);
     sz += (size_t)e->nback * sizeof(HvTplBack);
@@ -4470,6 +4512,7 @@ void hv_tpl_record(HvMachine *m, const HvBlock *b) {
         .nback = (uint16_t)e->nback,
         .nsite = (uint16_t)e->nsite,
         .ncall_hi = (uint16_t)e->ncall_hi,
+        .nconst_tlb = (uint16_t)e->nconst_tlb,
     };
     memcpy(p, &hdr, sizeof hdr);
     p += sizeof hdr;
@@ -4511,6 +4554,11 @@ void hv_tpl_record(HvMachine *m, const HvBlock *b) {
         HvTplCallHi tc = {e->call_hi[k].at, e->call_hi[k].ret, e->call_hi[k].cold, e->call_hi[k].plus1};
         memcpy(p, &tc, sizeof tc);
         p += sizeof tc;
+    }
+    for (uint32_t k = 0; k < e->nconst_tlb; k++) {
+        HvTplConstTlb ct = {e->const_tlb[k].at, e->const_tlb[k].cva, e->const_tlb[k].el_idx, e->const_tlb[k].reg};
+        memcpy(p, &ct, sizeof ct);
+        p += sizeof ct;
     }
     for (uint32_t k = 0; k < e->nrel; k++) {
         HvTplRel tr = {e->rel[k].at, e->rel[k].target, e->rel[k].from_cold};
@@ -4625,6 +4673,15 @@ static int tpl_try_clone_inner(HvMachine *m, HvBlock *b, uint32_t max_hot, uint3
         e->call_hi[k].cold = tc.cold;
         e->call_hi[k].plus1 = tc.plus1;
     }
+    for (uint32_t k = 0; k < hdr.nconst_tlb; k++) {
+        HvTplConstTlb ct;
+        memcpy(&ct, p, sizeof ct);
+        p += sizeof ct;
+        e->const_tlb[k].at = ct.at;
+        e->const_tlb[k].cva = ct.cva;
+        e->const_tlb[k].el_idx = ct.el_idx;
+        e->const_tlb[k].reg = ct.reg;
+    }
     for (uint32_t k = 0; k < hdr.nrel; k++) {
         HvTplRel tr;
         memcpy(&tr, p, sizeof tr);
@@ -4671,6 +4728,7 @@ static int tpl_try_clone_inner(HvMachine *m, HvBlock *b, uint32_t max_hot, uint3
     e->nback = hdr.nback;
     e->nsite = hdr.nsite;
     e->ncall_hi = hdr.ncall_hi;
+    e->nconst_tlb = hdr.nconst_tlb;
 
     uint64_t delta = b->va - hdr.va;
     uint64_t xas[64];
@@ -4723,6 +4781,15 @@ static int tpl_try_clone_inner(HvMachine *m, HvBlock *b, uint32_t max_hot, uint3
             uint32_t new_hi = (new_off >> 12) + e->call_hi[k].plus1;
             uint32_t *warr = e->call_hi[k].cold ? e->cold : e->hot;
             warr[e->call_hi[k].at] = 0x91400000u | (new_hi << 10) | (28u << 5) | 7u;
+        }
+        for (uint32_t k = 0; k < e->nconst_tlb; k++) {
+            uint64_t ncva = e->const_tlb[k].cva + delta;
+            uint32_t code = hv_tlb_code((uint32_t)(ncva >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), e->const_tlb[k].el_idx);
+            uint32_t down = (((code + 1u) * 16u) + 4095u) & ~4095u;
+            uint32_t pos = down - (code + 1u) * 16u;
+            uint32_t r = e->const_tlb[k].reg;
+            e->hot[e->const_tlb[k].at] = 0xd1400000u | (down >> 12) << 10 | 28u << 5 | r;
+            e->hot[e->const_tlb[k].at + 1] = 0x91000000u | pos << 10 | r << 5 | r;
         }
     }
 

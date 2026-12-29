@@ -668,24 +668,26 @@ int main(void) {
         p2[0] = 0x91001c00u; /* add x0, x0, #7 */
         p2[1] = 0xd65f03c0u; /* ret */
 
-        /* Caller on pg1_pa (blocks separated by BL, SVC, fault, and exit via BRK/stop):
+        /* Caller on pg1_pa (blocks separated by BL, SVC, fault, and exit via WFI):
            0x00: adrp x3, #0             -> va
            0x04: adr  x4, #0x100         -> va + 0x104
-           0x08: ldr  x5, [pc, #0xf8]    -> *(va + 0x100) == 0x1122334455667788
-           0x0c: bl   +0x4000            -> cross-page call to pg2_pa (x0 += 7), ret at va+0x10
-           0x10: ldr  x11, [x12]         -> unmapped VA 0x100080000 -> data abort, x20 = va+0x10
-           0x14: svc  #0                 -> x21 = va+0x18 (SVC ELR is next PC)
-           0x18: add  x0, x0, #100
-           0x1c: wfi                     -> exits hv_run (m.tick == NULL) */
+           0x08: ldr  x5, [pc, #0xf8]    -> *(va + 0x100) == 0x1122334455667788 (HV_MEM_LITERAL const_tlb)
+           0x0c: ldr  x13, [x3, #0x100]  -> *(va + 0x100) == 0x1122334455667788 (ADRP+LDR const_tlb)
+           0x10: bl   +0x3ff0            -> cross-page call to pg2_pa (x0 += 7), ret at va+0x14
+           0x14: ldr  x11, [x12]         -> unmapped VA 0x100080000 -> data abort, x20 = va+0x14
+           0x18: svc  #0                 -> x21 = va+0x1c (SVC ELR is next PC)
+           0x1c: add  x0, x0, #100
+           0x20: wfi                     -> exits hv_run (m.tick == NULL) */
         uint32_t *p1 = (uint32_t *)(tmem + 16384 * 5);
         p1[0] = 0x90000003u; /* adrp x3, #0 */
         p1[1] = 0x10000804u; /* adr  x4, #0x100 */
         p1[2] = 0x580007c5u; /* ldr  x5, #0xf8 (pc=va+8 -> va+0x100) */
-        p1[3] = 0x94000ffdu; /* bl   +0x3ff4 (pc=va+0x0c -> va+0x4000) */
-        p1[4] = 0xf940018bu; /* ldr  x11, [x12] */
-        p1[5] = 0xd4000001u; /* svc  #0 */
-        p1[6] = 0x91019000u; /* add  x0, x0, #100 */
-        p1[7] = 0xd503207fu; /* wfi */
+        p1[3] = 0xf940806du; /* ldr  x13, [x3, #0x100] (imm12=0x20 -> 0x100) */
+        p1[4] = 0x94000ffcu; /* bl   +0x3ff0 (pc=va+0x10 -> va+0x4000) */
+        p1[5] = 0xf940018bu; /* ldr  x11, [x12] */
+        p1[6] = 0xd4000001u; /* svc  #0 */
+        p1[7] = 0x91019000u; /* add  x0, x0, #100 */
+        p1[8] = 0xd503207fu; /* wfi */
         uint64_t lit64 = 0x1122334455667788ull;
         memcpy(tmem + 16384 * 5 + 0x100, &lit64, 8);
 
@@ -714,9 +716,10 @@ int main(void) {
         check("pa_tpl_va1", "ADRP x3 == va1", c.x[3], va1);
         check("pa_tpl_va1", "ADR x4 == va1+0x104", c.x[4], va1 + 0x104);
         check("pa_tpl_va1", "LDR lit x5", c.x[5], lit64);
-        check("pa_tpl_va1", "fault ELR x20 == va1+0x10", c.x[20], va1 + 0x10);
-        check("pa_tpl_va1", "SVC ELR x21 == va1+0x18", c.x[21], va1 + 0x18);
-        check("pa_tpl_va1", "LR x30 == va1+0x10", c.x[30], va1 + 0x10);
+        check("pa_tpl_va1", "ADRP+LDR x13", c.x[13], lit64);
+        check("pa_tpl_va1", "fault ELR x20 == va1+0x14", c.x[20], va1 + 0x14);
+        check("pa_tpl_va1", "SVC ELR x21 == va1+0x1c", c.x[21], va1 + 0x1c);
+        check("pa_tpl_va1", "LR x30 == va1+0x14", c.x[30], va1 + 0x14);
         check("pa_tpl_va1", "cold run had 0 template hits", m.stats.tpl_hits - hits0, 0);
 
         /* Run 2 at va2 (bit 14 flipped): MUST hit PA templates and relocate every VA! */
@@ -736,14 +739,15 @@ int main(void) {
         check("pa_tpl_va2", "ADRP x3 == va2", c.x[3], va2);
         check("pa_tpl_va2", "ADR x4 == va2+0x104", c.x[4], va2 + 0x104);
         check("pa_tpl_va2", "LDR lit x5", c.x[5], lit64);
-        check("pa_tpl_va2", "fault ELR x20 == va2+0x10", c.x[20], va2 + 0x10);
-        check("pa_tpl_va2", "SVC ELR x21 == va2+0x18", c.x[21], va2 + 0x18);
-        check("pa_tpl_va2", "LR x30 == va2+0x10", c.x[30], va2 + 0x10);
+        check("pa_tpl_va2", "ADRP+LDR x13", c.x[13], lit64);
+        check("pa_tpl_va2", "fault ELR x20 == va2+0x14", c.x[20], va2 + 0x14);
+        check("pa_tpl_va2", "SVC ELR x21 == va2+0x1c", c.x[21], va2 + 0x1c);
+        check("pa_tpl_va2", "LR x30 == va2+0x14", c.x[30], va2 + 0x14);
         check("pa_tpl_va2", "relocated run hit PA templates", (m.stats.tpl_hits - hits1) >= 2, 1);
         check("pa_tpl_va2", "same-page batch cloned follower block", m.stats.tpl_batch >= 1, 1);
 
         /* Run 3 after SMC on pg1_pa: page_gen bump must invalidate stale template. */
-        p1[6] = 0x91032000u; /* add x0, x0, #200 (was #100) */
+        p1[7] = 0x91032000u; /* add x0, x0, #200 (was #100) */
         hv_invalidate_code(&m, pg1_pa);
         hv_cpu_reset(&c, &m);
         c.ttbr0_el1 = pt_l0;
