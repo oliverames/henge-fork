@@ -95,6 +95,7 @@ typedef struct HvStats {
     uint64_t win_maps, win_misses; /* HV_EL0_WINDOW faults: pages mapped, accesses sent to their TLB path */
     uint64_t win_pages, win_switches, win_pool_hits, win_pool_misses, win_evicts; /* HV_EL0_WINDOW pool & batch stats */
     uint64_t shared_keeps, shared_kept, shared_bad; /* HV_SHARED_KEEP: switches that kept shared-table entries live, entries kept, checks that found one stale */
+    uint64_t shared_ijc_fills; /* HV_SHARED_IJC: dyld shared-region EL0 IJC fills placed under shared_ijc_salt */
     uint64_t stash_stale;     /* process switches that found the stash dropped by a TLBI meanwhile */
     uint64_t slow_why[6];
     uint64_t small_pages;     /* of the TLB misses above: the guest maps the page with a granule under 16 KB (4 KB), which the TLB cannot hold */
@@ -244,6 +245,12 @@ typedef struct HvPerCpu {
     struct HvWindow *win;    /* HV_EL0_WINDOW (window.c): kept when the CPU is reset */
     uint64_t stash_clock;
     uint64_t shared_ttbr0;   /* HV_SHARED_KEEP: last user TTBR0 whose shared-region entries stayed live across dummy TTBR0 */
+    uint16_t shared_ijc_cid; /* HV_SHARED_IJC: shared dyld-region EL0 IJC cid (0 = none yet) */
+    uint64_t shared_ijc_attrs;      /* L0/L1 hierarchical table attrs for shared_ijc_l2 */
+    uint64_t shared_ijc_seed_ttbr0; /* last real user TTBR0 held across dummy TTBR0 before discovery */
+    uint64_t shared_ijc_avail[4];   /* 256-bit mask of 32 MB shared chunks verified across 2 distinct L2 tables */
+    uint64_t shared_ijc_cached[4];  /* subset of shared_ijc_avail with >=1 block cached under shared_ijc_cid */
+    uint64_t shared_ijc_l2[256];    /* expected L2 descriptors for shared_ijc_avail chunks */
     _Alignas(64) HvWalkCacheEntry wc_ent[HV_WALK_CACHE_SIZE];
     uint64_t wc_tcr;
     uint32_t wc_gen, wc_seen_gen;
@@ -477,7 +484,7 @@ int hv_ic_ivau_drops(void);
 /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
-enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_JITSEGS, HV_K_SHAREDKEEP, HV_K_EL0WINDOW, HV_K_WALKCACHE, HV_K_REGCACHE, HV_K_COMPACT, HV_K_NOSTASH, HV_K_NOPIC, HV_K_SPTLB, HV_K_PATPL, HV_K_COUNT };
+enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_JITSEGS, HV_K_SHAREDKEEP, HV_K_EL0WINDOW, HV_K_WALKCACHE, HV_K_REGCACHE, HV_K_COMPACT, HV_K_NOSTASH, HV_K_NOPIC, HV_K_SPTLB, HV_K_PATPL, HV_K_SHAREDIJC, HV_K_COUNT };
 extern int hv_knob[HV_K_COUNT];
 int hv_knob_set(HvMachine *m, const char *name, int value);
 /* Debugging (HV_WATCH): which pages keep losing their translations. */

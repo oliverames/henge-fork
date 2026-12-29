@@ -152,7 +152,8 @@ typedef struct HvCpu {
     uint64_t refill_thunk;     /* 0x5d8: hv_refill_thunk */
     uint64_t commpage_tb;      /* 0x5e0: Darwin commpage timebase offset pointer (0xfffffc088) */
     uint64_t pic_miss_thunk;   /* 0x5e8: hv_pic_miss_thunk (compact BR/BLR PIC miss -> 2-way IJC -> PIC fill) */
-    char exit_req_pad_pre[0x600 - 0x5f0];
+    uint64_t ijc_shared_salt;  /* 0x5f0: shared dyld-region EL0 IJC salt, or 0 when inactive */
+    char exit_req_pad_pre[0x600 - 0x5f8];
     uint32_t exit_req;         /* 0x600: set (by another thread too) to make chained blocks leave; isolated 128 B line */
     char exit_req_pad_post[0x680 - 0x604];
     uint64_t cntv_ctl;         /* 0x680: virtual timer control (ENABLE/IMASK), read inline by MRS CNTV_CTL_EL0 */
@@ -301,6 +302,7 @@ typedef struct HvCpu {
 #define HV_CPU_RET_MISS    0x5d0
 #define HV_CPU_REFILL_THUNK 0x5d8
 #define HV_CPU_PIC_MISS    0x5e8
+#define HV_CPU_IJC_SHARED_SALT 0x5f0
 
 /* Indirect-branch cache: one table per block-flags value, 64K entries of 16 bytes,
    indexed by ((va ^ va >> 16) >> 2) so code at the same offset in different pages spreads out. */
@@ -335,6 +337,7 @@ _Static_assert(offsetof(HvCpu, sp_tlb) - HV_CPU_BASE == HV_CPU_SP_TLB, "HvCpu la
 _Static_assert((HV_CPU_SP_TLB & 15) == 0, "sp_tlb 16-byte alignment");
 _Static_assert(offsetof(HvCpu, commpage_tb) - HV_CPU_BASE == HV_CPU_COMMPAGE_TB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, pic_miss_thunk) - HV_CPU_BASE == HV_CPU_PIC_MISS, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ijc_shared_salt) - HV_CPU_BASE == HV_CPU_IJC_SHARED_SALT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_info) - HV_CPU_BASE == 0x5a8 && offsetof(HvCpu, helper_join) - HV_CPU_BASE == 0x5b8 &&
                offsetof(HvCpu, slot_info) - HV_CPU_BASE == 0x5c0 && offsetof(HvCpu, slots) - HV_CPU_BASE == 0x5c8, "HvCpu layout"); /* host/enter.S */
 _Static_assert(offsetof(HvCpu, ret_salt[0].v) - HV_CPU_BASE == HV_CPU_RET_SALT0, "HvCpu layout");

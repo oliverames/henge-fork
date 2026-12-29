@@ -30,6 +30,7 @@
 #define CPU_LAST_STUB 0x3c8
 #define CPU_REFILL_RET 0x438
 #define CPU_IJC_SALT 0x3d8
+#define CPU_IJC_SHARED_SALT 0x5f0
 #define CPU_IJC_TAB 0x440
 #define CPU_MISS_SITE 0x3e8
 #ifndef HV_IJC_BITS
@@ -465,6 +466,30 @@ _hv_xjump_thunk:
     br x6
 6:  ldp x15, x6, [x6, #16]
     eor x15, x15, x7
+    cbnz x15, 7f
+    br x6
+7:  // EL0 shared-region IJC fallback before calling C
+    ldr x7, [x28, #CPU_REFILL_RET]
+    ldr w15, [x7]
+    tbnz w15, #0, 1f
+    ldr x6, [x28, #CPU_IJC_SHARED_SALT]
+    cbz x6, 1f
+    ldr x7, [x7, #8]
+    and x15, x15, #15
+    add x15, x28, x15, lsl #3
+    ldr x15, [x15, #CPU_IJC_TAB]
+    eor x7, x7, x6
+    eor x6, x7, x7, lsr #16
+    eor x6, x6, x7, lsr #46
+    ubfx x6, x6, #2, #(IJC_BITS - 1)
+    add x6, x15, x6, lsl #5
+    ldr x15, [x6]
+    eor x15, x15, x7
+    cbnz x15, 8f
+    ldr x6, [x6, #8]
+    br x6
+8:  ldp x15, x6, [x6, #16]
+    eor x15, x15, x7
     cbnz x15, 1f
     br x6
 1:  // a miss: as hv_ijc_thunk, then leave if the block is not made yet
@@ -630,14 +655,40 @@ _hv_xjump_slot_thunk:
     b _hv_exit_thunk
 
 // hv_ret_miss_thunk: to the guest VA in x15 through the branch cache of a block with flags x7.
+// Probes EL0 shared-region IJC first when active (95%+ of user targets), then per-ASID IJC.
 _hv_ret_miss_thunk:
     ldr w6, [x28, #CPU_EXIT_REQ]
     cbnz w6, _hv_exit_thunk
+    str x7, [x28, #0x128]         // spill[2]: flags
+    str x15, [x28, #0x130]        // spill[3]: target VA
+    tbnz x7, #0, Lret_priv
+    ldr x6, [x28, #CPU_IJC_SHARED_SALT]
+    cbz x6, Lret_priv
+    eor x15, x15, x6              // tag = VA ^ ijc_shared_salt
+    add x7, x28, x7, lsl #3
+    ldr x7, [x7, #CPU_IJC_TAB]
+    eor x6, x15, x15, lsr #16
+    eor x6, x6, x15, lsr #46
+    ubfx x6, x6, #2, #(IJC_BITS - 1)
+    add x6, x7, x6, lsl #5
+    ldr x7, [x6]
+    eor x7, x7, x15
+    cbnz x7, Lret_sw1
+    ldr x6, [x6, #8]
+    br x6
+Lret_sw1:
+    ldp x7, x6, [x6, #16]
+    eor x7, x7, x15
+    cbnz x7, Lret_priv_reload
+    br x6
+Lret_priv_reload:
+    ldr x7, [x28, #0x128]
+    ldr x15, [x28, #0x130]
+Lret_priv:
     and x6, x7, #1
     add x6, x28, x6, lsl #3
     ldr x6, [x6, #CPU_IJC_SALT]
     eor x15, x15, x6              // the tag
-    str x7, [x28, #0x128]         // spill[2]: free at a block's end
     add x7, x28, x7, lsl #3
     ldr x7, [x7, #CPU_IJC_TAB]
     eor x6, x15, x15, lsr #16
@@ -646,23 +697,51 @@ _hv_ret_miss_thunk:
     add x6, x7, x6, lsl #5        // the set: two entries
     ldr x7, [x6]
     eor x7, x7, x15
-    cbnz x7, 1f
+    cbnz x7, Lret_pw1
     ldr x6, [x6, #8]
     br x6
-1:  ldp x7, x6, [x6, #16]
+Lret_pw1:
+    ldp x7, x6, [x6, #16]
     eor x7, x7, x15
-    cbnz x7, 2f
+    cbnz x7, Lret_miss
     br x6
-2:  ldr x7, [x28, #0x128]
+Lret_miss:
+    ldr x7, [x28, #0x128]         // flags (spill[3] already holds target VA)
+    b Lijc_call_c
+
 // hv_ijc_miss_thunk: tag x15 is not in the branch cache of a block with flags x7.
 _hv_ijc_miss_thunk:
     and x6, x7, #1
     add x6, x28, x6, lsl #3
     ldr x6, [x6, #CPU_IJC_SALT]
     eor x15, x15, x6              // the VA
-    str x15, [x28, #0x130]
+    str x15, [x28, #0x130]        // spill[3] = target VA
+    tbnz x7, #0, Lijc_call_c
+    ldr x6, [x28, #CPU_IJC_SHARED_SALT]
+    cbz x6, Lijc_call_c
+    str x7, [x28, #0x128]         // spill[2] = flags
+    eor x15, x15, x6              // tag = VA ^ ijc_shared_salt
+    add x7, x28, x7, lsl #3
+    ldr x7, [x7, #CPU_IJC_TAB]
+    eor x6, x15, x15, lsr #16
+    eor x6, x6, x15, lsr #46
+    ubfx x6, x6, #2, #(IJC_BITS - 1)
+    add x6, x7, x6, lsl #5
+    ldr x7, [x6]
+    eor x7, x7, x15
+    cbnz x7, Lijc_sw1
+    ldr x6, [x6, #8]
+    br x6
+Lijc_sw1:
+    ldp x7, x6, [x6, #16]
+    eor x7, x7, x15
+    cbnz x7, Lijc_smiss
+    br x6
+Lijc_smiss:
+    ldr x7, [x28, #0x128]
+Lijc_call_c:
     BEFORE_C
-    mov x1, x15
+    ldr x1, [x28, #0x130]
     mov w2, w7
     bl _hv_ijc_resolve_asm
     AFTER_C
@@ -675,13 +754,37 @@ _hv_ijc_miss_thunk:
     str xzr, [x28, #CPU_MISS_SITE]
     b _hv_exit_thunk
 
-// hv_pic_miss_thunk: flagless compact PIC miss -> 2-way IJC lookup -> PIC refill.
+// hv_pic_miss_thunk: flagless compact PIC miss -> 2-way IJC lookup (EL0 shared salt first) -> PIC refill.
 // Entry: x6 = target guest VA, x7 = pic_off (16-byte aligned) | flags (bits 3:0), spill[0] = pic_tag.
 _hv_pic_miss_thunk:
     and x15, x7, #15              // flags (0..15), flagless
     bic x7, x7, #15               // pic_off (0x1000..0x4ff0), flagless
     str x7, [x28, #0x120]         // spill[1] = pic_off
     str x15, [x28, #0x128]        // spill[2] = flags
+    str x6, [x28, #0x130]         // spill[3] = target VA
+    tbnz x15, #0, Lpic_priv
+    ldr x7, [x28, #CPU_IJC_SHARED_SALT]
+    cbz x7, Lpic_priv
+    eor x15, x6, x7               // x15 = VA ^ ijc_shared_salt
+    ldr x7, [x28, #0x128]         // flags
+    add x7, x28, x7, lsl #3
+    ldr x7, [x7, #CPU_IJC_TAB]
+    eor x6, x15, x15, lsr #16
+    eor x6, x6, x15, lsr #46
+    ubfx x6, x6, #2, #(IJC_BITS - 1)
+    add x6, x7, x6, lsl #5        // &set[0]
+    ldr x7, [x6]
+    eor x7, x7, x15
+    cbnz x7, Lpic_sw1
+    ldr x6, [x6, #8]
+    b Lpic_hit
+Lpic_sw1:
+    ldp x7, x6, [x6, #16]
+    eor x7, x7, x15
+    cbz x7, Lpic_hit
+    ldr x6, [x28, #0x130]         // restore target VA
+    ldr x15, [x28, #0x128]        // restore flags
+Lpic_priv:
     and x7, x15, #1               // bank (0 user, 1 kernel)
     add x7, x28, x7, lsl #3
     ldr x7, [x7, #CPU_IJC_SALT]
@@ -695,19 +798,22 @@ _hv_pic_miss_thunk:
     add x6, x7, x6, lsl #5        // &set[0], kept intact across Way-0 miss
     ldr x7, [x6]
     eor x7, x7, x15
-    cbnz x7, 1f
+    cbnz x7, Lpic_pw1
     ldr x6, [x6, #8]
-    b 2f
-1:  ldp x7, x6, [x6, #16]
+    b Lpic_hit
+Lpic_pw1:
+    ldp x7, x6, [x6, #16]
     eor x7, x7, x15
-    cbnz x7, 3f
-2:  ldr x15, [x28, #0x118]        // spill[0] = pic_tag (captured before IJC lookup)
+    cbnz x7, Lpic_miss
+Lpic_hit:
+    ldr x15, [x28, #0x118]        // spill[0] = pic_tag (captured before IJC lookup)
     ldr x7, [x28, #0x120]         // spill[1] = pic_off
     add x7, x28, x7
     stp x15, x6, [x7]
     br x6
-3:  ldr x7, [x28, #0x128]         // flags
-    b _hv_ijc_miss_thunk
+Lpic_miss:
+    ldr x7, [x28, #0x128]         // flags (spill[3] already holds target VA)
+    b Lijc_call_c
 
 // hv_refill_thunk: light TLB refill for a group check miss.
 // x6 = guest address, x7 = pointer to {.word rflags; b retry_hot; b copy_at}.

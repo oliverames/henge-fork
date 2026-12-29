@@ -519,6 +519,89 @@ int main(void) {
             for (int i = 0; i < HV_STASHES; i++) c4.pc_state->stash[i].ttbr0 = 0;
         }
         hv_knob[HV_K_SHAREDKEEP] = 0;
+
+        /* HV_SHARED_IJC: shared-region L2 discovery across dummy TTBR0, cross-process IJC hit,
+           divergent-L2 isolation, VA TLBI drop, SMC code-page drop, and user reset. */
+        {
+            uint64_t rc = alloc_table();
+            map(rc, 14, 47, shared, 3, leaf | PAGE | AF | AP(1), 0); /* C has its own L2/L3 for shared! */
+            const uint64_t C = 3ull << 48 | rc;
+            hv_knob[HV_K_SHAREDIJC] = 1;
+            c4.ttbr0_el1 = A;
+            hv_tlb_flush(&c4);
+            hv_ijc_switch(&c4);
+            /* ProcA -> dummy -> ProcB discovers shared chunk 0 (0x180000000). */
+            hv_tlb_switch_user(&c4, A, 0);
+            hv_ijc_switch(&c4);
+            checks++;
+            if (c4.ijc_shared_salt != 0) printf("  FAIL shared ijc: dummy ttbr0 left shared salt live\n"), failures++;
+            hv_tlb_switch_user(&c4, 0, B);
+            hv_ijc_switch(&c4);
+            checks++;
+            if (c4.ijc_shared_salt == 0) printf("  FAIL shared ijc: A->dummy->B did not discover shared L2\n"), failures++;
+
+            HvBlock b_sh = { .va = shared, .pa = leaf, .flags = 0, .code = (uint32_t *)(uintptr_t)0x12340000 };
+            HvBlock b_pr = { .va = other,  .pa = leaf, .flags = 0, .code = (uint32_t *)(uintptr_t)0x56780000 };
+            hv_ijc_fill(&c4, &b_sh);
+            hv_ijc_fill(&c4, &b_pr);
+            uint64_t *tab0 = c4.pc_state->ijc;
+            uint64_t stag = shared ^ c4.ijc_shared_salt;
+            uint64_t *sent = tab0 + (size_t)hv_ijc_index(stag) * 2;
+            checks++;
+            if (!(sent[0] == stag && sent[1] == (uintptr_t)b_sh.code))
+                printf("  FAIL shared ijc: shared block not placed under ijc_shared_salt\n"), failures++;
+            uint64_t ptag = other ^ c4.ijc_salt[0];
+            uint64_t *pent = tab0 + (size_t)hv_ijc_index(ptag) * 2;
+            checks++;
+            if (!(pent[0] == ptag && pent[1] == (uintptr_t)b_pr.code))
+                printf("  FAIL shared ijc: non-shared block not placed under private ijc_salt[0]\n"), failures++;
+
+            /* Switch B -> dummy -> A: shared salt stays active and hits the exact same entry. */
+            uint64_t saved_ssalt = c4.ijc_shared_salt;
+            hv_tlb_switch_user(&c4, B, 0);
+            hv_ijc_switch(&c4);
+            hv_tlb_switch_user(&c4, 0, A);
+            hv_ijc_switch(&c4);
+            checks++;
+            if (c4.ijc_shared_salt != saved_ssalt)
+                printf("  FAIL shared ijc: B->dummy->A lost shared salt\n"), failures++;
+
+            /* Switch A -> C (different L2 table for 0x180000000): must disable shared salt! */
+            hv_tlb_switch_user(&c4, A, C);
+            hv_ijc_switch(&c4);
+            checks++;
+            if (c4.ijc_shared_salt != 0)
+                printf("  FAIL shared ijc: divergent L2 process C got non-zero shared salt!\n"), failures++;
+
+            /* Switch C -> A: re-enables shared salt. */
+            hv_tlb_switch_user(&c4, C, A);
+            hv_ijc_switch(&c4);
+            checks++;
+            if (c4.ijc_shared_salt != saved_ssalt)
+                printf("  FAIL shared ijc: C->A did not re-enable shared salt\n"), failures++;
+
+            /* TLBI by VA on shared page (even naming another ASID) drops shared IJC entry. */
+            hv_ijc_drop_va(&c4, shared, 2);
+            checks++;
+            if (sent[0] == stag || sent[2] == stag)
+                printf("  FAIL shared ijc: hv_ijc_drop_va left shared entry live\n"), failures++;
+
+            /* Re-fill and verify SMC hv_ijc_drop_code_page drops shared IJC entry. */
+            hv_ijc_fill(&c4, &b_sh);
+            checks++;
+            if (!(sent[0] == stag || sent[2] == stag))
+                printf("  FAIL shared ijc: refill failed\n"), failures++;
+            hv_ijc_drop_code_page(&c4, shared | 2);
+            checks++;
+            if (sent[0] == stag || sent[2] == stag)
+                printf("  FAIL shared ijc: hv_ijc_drop_code_page left shared entry live\n"), failures++;
+
+            /* Full user IJC reset clears shared_ijc_cid and ijc_shared_salt. */
+            hv_ijc_reset(&c4, 0);
+            checks++;
+            if (c4.ijc_shared_salt != 0 || c4.pc_state->shared_ijc_cid != 0)
+                printf("  FAIL shared ijc: hv_ijc_reset did not clear shared state\n"), failures++;
+        }
     }
 
     /* L2 walk cache (HV_WALK_CACHE): differential check against uncached walks across

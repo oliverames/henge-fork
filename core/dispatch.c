@@ -749,9 +749,19 @@ static void *fast_resume(HvCpu *cpu) {
     int kernel = flags & HV_BLOCK_EL1;
     uint64_t va = cpu->pc;
     if ((int)((va >> 55) & 1) != kernel || (va & 3)) return NULL;
-    uint64_t tag = va ^ cpu->ijc_salt[kernel];
-    uint64_t *ent = p->ijc + (size_t)(flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) + (size_t)hv_ijc_index(tag) * 2;
-    void *code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
+    uint64_t *tab = p->ijc + (size_t)(flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
+    void *code = NULL;
+    if (!kernel && cpu->ijc_shared_salt) {
+        uint64_t stag = va ^ cpu->ijc_shared_salt;
+        uint64_t *sent = tab + (size_t)hv_ijc_index(stag) * 2;
+        if (sent[0] == stag) code = (void *)(uintptr_t)sent[1];
+        else if (sent[2] == stag) code = (void *)(uintptr_t)sent[3];
+    }
+    if (!code) {
+        uint64_t tag = va ^ cpu->ijc_salt[kernel];
+        uint64_t *ent = tab + (size_t)hv_ijc_index(tag) * 2;
+        code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
+    }
     if (!code) code = hv_ijc_resolve(cpu, va, flags); /* made already but not cached: cache it */
     if (code) {
         uintptr_t target = (uintptr_t)code;
@@ -1172,7 +1182,8 @@ static void print_stats(HvCpu *cpu, int force) {
                 fprintf(stderr, "\n");
             }
         }
-        fprintf(stderr, "  user light fills: shared region %.0fK/s, elsewhere %.0fK/s\n", RATE(light_region[0]) / 1e3, RATE(light_region[1]) / 1e3);
+        fprintf(stderr, "  user light fills: shared region %.0fK/s, elsewhere %.0fK/s (shared-IJC fills %.0fK/s)\n",
+                RATE(light_region[0]) / 1e3, RATE(light_region[1]) / 1e3, RATE(shared_ijc_fills) / 1e3);
         fprintf(stderr, "  code-page protects/s: none %.0f, one entry %.0f, whole-TLB scans %.0f\n", RATE(protect_kind[0]),
                 RATE(protect_kind[1]), RATE(protect_kind[2]));
         fprintf(stderr, "  fast resume refused/s: state %.0f, exit request %.0f, interrupt %.0f, timer %.0f, not cached %.0f\n", RATE(fr_fail[0]),
@@ -1538,7 +1549,13 @@ static int run_loop(HvCpu *cpu, int one) {
             uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
             uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
             uint64_t *ent = t + (size_t)hv_ijc_index(tag) * 2;
-            if (why == 5 && (ent[0] == tag || ent[2] == tag)) {
+            int cached = (ent[0] == tag || ent[2] == tag);
+            if (!cached && !kernel && cpu->ijc_shared_salt) {
+                uint64_t stag = b->va ^ cpu->ijc_shared_salt;
+                uint64_t *sent = t + (size_t)hv_ijc_index(stag) * 2;
+                if (sent[0] == stag || sent[2] == stag) cached = 1;
+            }
+            if (why == 5 && cached) {
                 why = 4; /* it was cached: not a miss */
                 static int dbg = -1, shown;
                 if (dbg < 0) dbg = getenv("HV_IJC_DEBUG") != NULL;
@@ -1578,7 +1595,7 @@ static int run_loop(HvCpu *cpu, int one) {
                 int kind = !(old >> 48) ? 0 : (old >> 48) != (tag >> 48) ? 1 : 2;
                 if (kind == 1) { /* another salt: is it still in use, or dead (dropped address space, reset)? */
                     uint32_t c = (uint32_t)(old >> 48);
-                    int alive = kernel ? (c ^ 0xffff) == cpu->kernel_gen : cpu->asid_cid[cpu->cid_asid[c]] == c;
+                    int alive = kernel ? (c ^ 0xffff) == cpu->kernel_gen : (c == pcs->shared_ijc_cid || cpu->asid_cid[cpu->cid_asid[c]] == c);
                     if (!alive) kind = 3;
                 }
                 m->stats.fill_kind[kind]++;
