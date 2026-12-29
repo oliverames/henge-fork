@@ -1545,6 +1545,8 @@ static int try_inline_back_branch(Emit *e, uint32_t bare, uint64_t target, uint6
 }
 
 static int translate_one(Emit *e, uint32_t insn, uint64_t pc);
+static void put_win_check(Emit *e, int dst, int addr, int win_bits);
+static void put_swin_mask_check(Emit *e, int addr, uint32_t *miss1, uint32_t *miss2);
 
 /* Wave 71D: 2x/4x unroll tiny clean backward self-loops (1..6 non-branching insns) so exit_req
    (b946038f) is checked once every 2..4 iterations instead of every iteration, and 1-iter loops skip it. */
@@ -1577,6 +1579,138 @@ static int try_unroll_back_branch(Emit *e, uint32_t bare, uint64_t target, uint6
             } else if (kk != HV_INSN_COPY && kk != HV_INSN_MEMORY && kk != HV_INSN_PCREL &&
                        kk != HV_INSN_LOAD_LITERAL && kk != HV_INSN_PAC && kk != HV_INSN_PREFETCH) {
                 return 0;
+            }
+        }
+    }
+    /* Wave 77C: WGUARD stride-pinned loop unrolling. For tight EL0 loops starting with a positive
+       post-indexed load/store `[rn], #step` (e.g. strlen, memset, zero-scan, byte/word copy/compare),
+       check `rn` against win1/swin/win2 ONCE into x15 and emit 1-word `[x15, #(u*step)]` accesses for
+       all unrolled copies (4x..8x). Positive offsets <= 256 B stay strictly inside WGUARD (32 KB);
+       any window miss or PROT_NONE/WGUARD fault jumps to back_hot (ti) with architectural state exact. */
+    int win_bits = hv_window_enabled();
+    if (!(e->flags & HV_BLOCK_EL1) && win_bits && e->m && e->m->wft_enabled && !e->in_cold && !e->flat &&
+        body_n <= 4u && n_exits == 0 && e->kind[ti] == HV_INSN_MEMORY) {
+        HvMemOp sop;
+        if (get_memop(e, ti, e->src_code[ti], &sop) == 0 &&
+            (sop.kind == HV_MEM_SINGLE || sop.kind == HV_MEM_PAIR) &&
+            !sop.unpriv && sop.mode == HV_ADDR_POST && sop.imm > 0 && sop.imm <= 64 &&
+            sop.rn < 31 && !is_stolen(sop.rn) &&
+            (sop.vec || (!is_stolen(sop.rt) && (sop.kind != HV_MEM_PAIR || !is_stolen(sop.rt2)))) &&
+            !(sop.load && !sop.vec && (sop.rt == sop.rn || (sop.kind == HV_MEM_PAIR && sop.rt2 == sop.rn)))) {
+            int body_ok = 1;
+            for (uint32_t k = ti + 1u; k < e->cur_i && body_ok; k++) {
+                if (e->kind[k] != HV_INSN_COPY) { body_ok = 0; break; }
+                uint32_t f = e->gpr_fields[k], bi = e->src_code[k];
+                if (!f) { body_ok = 0; break; }
+                for (int fi = 0; fi < 4; fi++) {
+                    if (f & (1u << fi)) {
+                        int r = hv_field_reg(bi, fi);
+                        if (is_stolen(r)) { body_ok = 0; break; }
+                    }
+                }
+                if ((f & 1u) && (bi & 31u) == (uint32_t)sop.rn) body_ok = 0; /* writes base reg */
+            }
+            uint32_t sextra = (body_n <= 2u && sop.imm <= 32) ? 7u : (sop.imm <= 32 ? 3u : 1u);
+            int64_t scale = 1ll << sop.size;
+            int64_t max_off = (int64_t)(sextra - 1u) * sop.imm;
+            int enc_ok = sop.kind == HV_MEM_PAIR
+                       ? (sop.imm % scale == 0 && (max_off / scale) < 64)
+                       : ((sop.imm % scale == 0 && (max_off >> sop.size) < 4096) || max_off < 256);
+            uint32_t need_hot = sextra * (body_n + 2u) + 24u;
+            if (body_ok && enc_ok && max_off <= 256 &&
+                e->n + need_hot < MAX_WORDS && e->other_n + 64u < MAX_WORDS &&
+                e->nwft + sextra < MAX_RELS && e->nrel + 8u < MAX_RELS && e->nool + 2u < MAX_OOL) {
+                uint32_t inv_bare = ((bare & 0xff000000u) == 0x54000000u) ? (bare ^ 1u) : (bare ^ (1u << 24));
+                rc_reset(e);
+                e->pin_grp = -1;
+                e->pin_grp2 = -1;
+                e->pin_win = 0;
+                e->sp_derived_mask = (1u << 31) | (1u << 29);
+                memset(e->val_kind, 0, sizeof e->val_kind);
+                uint32_t sexit[7], swft[7];
+                sexit[0] = e->n;
+                put(e, inv_bare);
+                put_win_check(e, 15, sop.rn, win_bits);
+                uint32_t w1_miss = e->n;
+                put(e, CBNZ_X(15));
+                put(e, LDR_X(7, HV_HOST_CPU, HV_CPU_WIN_BASE));
+                put(e, ADD_LSL(15, sop.rn, 7, 0));
+                uint32_t pin_join = e->n;
+                for (uint32_t u = 0; u < sextra; u++) {
+                    if (u > 0) {
+                        sexit[u] = e->n;
+                        put(e, inv_bare);
+                    }
+                    int64_t off_u = (int64_t)u * sop.imm;
+                    uint32_t out_u;
+                    if (sop.kind == HV_MEM_PAIR) {
+                        uint32_t opc = sop.vec ? sop.size - 2u : (sop.sign ? 1u : sop.size == 3 ? 2u : 0u);
+                        out_u = opc << 30 | 0x29000000u | (uint32_t)sop.vec << 26 | (uint32_t)sop.load << 22 |
+                                ((uint32_t)(off_u >> sop.size) & 0x7fu) << 15 | (uint32_t)sop.rt2 << 10 | 15u << 5 | (uint32_t)sop.rt;
+                    } else {
+                        uint32_t size = sop.vec ? (sop.size == 4 ? 0 : sop.size) : sop.size;
+                        uint32_t opc = sop.vec ? ((sop.size == 4 ? 2u : 0u) | sop.load)
+                                               : (sop.store ? 0 : sop.sign == 64 ? 2 : sop.sign == 32 ? 3 : 1);
+                        if (off_u % scale == 0 && (off_u >> sop.size) < 4096)
+                            out_u = size << 30 | 0x39000000u | (uint32_t)sop.vec << 26 | opc << 22 |
+                                    (uint32_t)(off_u >> sop.size) << 10 | 15u << 5 | (uint32_t)sop.rt;
+                        else
+                            out_u = size << 30 | 0x38000000u | (uint32_t)sop.vec << 26 | opc << 22 |
+                                    ((uint32_t)off_u & 0x1ffu) << 12 | 15u << 5 | (uint32_t)sop.rt;
+                    }
+                    put(e, out_u);
+                    swft[u] = e->nwft++;
+                    e->wft[swft[u]].hot_at = (uint16_t)(e->n - 1);
+                    put_add_imm(e, sop.rn, sop.rn, sop.imm);
+                    for (uint32_t k = ti + 1u; k < e->cur_i; k++) put(e, e->src_code[k]);
+                }
+                uint32_t back_hot = e->n;
+                put_hoisted_check(e, bare, target, pc);
+                uint32_t bw = bare;
+                if (hv_branch_retarget(&bw, (int64_t)e->insn_off[ti] - (int64_t)e->n)) {
+                    put(e, bw);
+                } else {
+                    put(e, bare);
+                    put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = 2});
+                }
+                for (uint32_t u = 0; u < sextra; u++)
+                    hv_branch_retarget(&e->w[sexit[u]], (int64_t)e->n - (int64_t)sexit[u]);
+                cold_on(e);
+                int w2s = hv_window_win2_shift();
+                int use_sw = (win_bits == 2 && !sop.store);
+                uint32_t sw_m1 = ~0u, sw_m2 = ~0u, w2_miss = ~0u;
+                if (use_sw) {
+                    plink(e, w1_miss, 0, e->n, 1);
+                    put_swin_mask_check(e, sop.rn, &sw_m1, &sw_m2);
+                    put(e, LDR_X(7, HV_HOST_CPU, HV_CPU_SWIN_BASE));
+                    put(e, ADD_LSL(15, sop.rn, 7, 0));
+                    put(e, B_OP);
+                    plink(e, e->n - 1, 1, pin_join, 0);
+                }
+                if (w2s) {
+                    uint32_t cw2 = e->n;
+                    if (use_sw) plink(e, sw_m1, 1, cw2, 1);
+                    else plink(e, w1_miss, 0, cw2, 1);
+                    put(e, LDP_X(15, 7, HV_HOST_CPU, HV_CPU_WIN2_TAG));
+                    put(e, EOR_LSR(15, 15, sop.rn, w2s));
+                    w2_miss = e->n;
+                    put(e, CBNZ_X(15));
+                    put(e, ADD_LSL(15, sop.rn, 7, 0));
+                    put(e, B_OP);
+                    plink(e, e->n - 1, 1, pin_join, 0);
+                }
+                uint32_t cold_fb = e->n;
+                if (use_sw) {
+                    if (!w2s) plink(e, sw_m1, 1, cold_fb, 1);
+                    plink(e, sw_m2, 1, cold_fb, 1);
+                }
+                if (w2s) plink(e, w2_miss, 1, cold_fb, 1);
+                if (!use_sw && !w2s) plink(e, w1_miss, 0, cold_fb, 1);
+                for (uint32_t u = 0; u < sextra; u++) e->wft[swft[u]].cold_at = (uint16_t)cold_fb;
+                put(e, B_OP);
+                plink(e, e->n - 1, 1, back_hot, 0);
+                cold_off(e);
+                return 1;
             }
         }
     }
