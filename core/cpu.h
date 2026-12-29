@@ -87,63 +87,58 @@ typedef struct HvCpu {
     uint64_t spill[4];       /* 0x118: host scratch registers saved around a rewrite */
     uint32_t exit_reason;    /* 0x138 */
     uint32_t exit_insn;      /* 0x13c */
-    __uint128_t v[32];       /* 0x140 */
-    uint64_t fpcr;           /* 0x340 */
-    uint64_t fpsr;           /* 0x348 */
-    uint64_t helper_routine; /* 0x350: hv_helper_entry */
-    uint64_t helper_ret;     /* 0x358: where hv_helper_entry returns into the block */
+    /* 0x140..0x1ff: hot LDP-reachable fields (<= 0x1f8) packed on 2 L1d cache lines before v[32]. */
+    uint64_t win2_tag;       /* 0x140: HV_WIN2: latched secondary VA >> win2_shift, or ~0ull when off */
+    uint64_t win2_base;      /* 0x148: HV_WIN2: (uintptr_t)w->base2 - w->win2_lo, or 0 */
+    uint64_t kwin_tag;       /* 0x150: HV_EL1_WINDOW: latched kernel TTBR1 VA >> kwin_shift, or ~0ull when off */
+    uint64_t kwin_base;      /* 0x158: HV_EL1_WINDOW: (uintptr_t)kwin->base - kwin->lo, or 0 */
+    HvTlbEntry sp_tlb[3];    /* 0x160: 1-entry L1d-hot stack TLB per data table (0 EL0, 1 EL1, 2 EL1+PAN); 16-B aligned */
+    uint64_t win_base;       /* 0x190: HV_EL0_WINDOW: host address of guest user VA 0 (window.c), or 0 */
+    uint64_t ijc_shared_salt;/* 0x198: shared dyld-region EL0 IJC salt, or 0 when inactive */
+    uint64_t gaddend[4];     /* 0x1a0: host addends of grouped accesses (translate_mem) */
+    uint64_t ijc_salt[2];    /* 0x1c0: tags are VA ^ salt, [0] user (EL0), [1] kernel */
+    uint64_t helper_routine; /* 0x1d0: hv_helper_entry */
+    uint64_t helper_ret;     /* 0x1d8: where hv_helper_entry returns into the block */
+    uint64_t fpcr;           /* 0x1e0 */
+    uint64_t fpsr;           /* 0x1e8 */
+    uint64_t helper_came_from; /* 0x1f0: where hv_helper_entry was called from */
+    uint64_t commpage_tb;    /* 0x1f8: Darwin commpage timebase offset pointer (0xfffffc088) */
+    __uint128_t v[32];       /* 0x200..0x3ff: 128-B aligned; STP/LDP q30,q31 at 0x3e0 <= 0x3f0 max imm7 */
     /* System registers translated code reads and writes directly. */
-    uint64_t tpidr_el0;      /* 0x360 */
-    uint64_t tpidrro_el0;    /* 0x368 */
-    uint64_t tpidr_el1;      /* 0x370 */
-    uint64_t elr_el1;        /* 0x378 */
-    uint64_t spsr_el1;       /* 0x380 */
-    uint64_t sp_el0;         /* 0x388: banked SP_EL0 while SPSel is 1 */
-    uint64_t daif;           /* 0x390: D, A, I, F in bits 9..6, as in SPSR */
-    uint64_t sp_el1;         /* 0x398: banked SP_EL1 while SPSel is 0 */
-    uint64_t pstate_extra;   /* 0x3a0: PAN (bit 22), UAO (23), SSBS (12), DIT (24), TCO (25) */
-    uint64_t sctlr_el1;      /* 0x3a8 */
-    uint64_t esr_el1;        /* 0x3b0 */
-    uint64_t far_el1;        /* 0x3b8 */
-    uint32_t exit_req_pad;   /* 0x3c0: formerly exit_req (moved to 0x600 on its own 128 B cache line) */
-    uint32_t el0_cnt;        /* 0x3c4: CNTKCTL_EL1 bits 1..0 (EL0VCTEN, EL0PCTEN), for translated counter reads */
-    uint64_t last_stub;      /* 0x3c8: slot of the unchained exit just taken, or 0 */
-    uint64_t ijc;            /* 0x3d0: indirect-branch cache, HV_IJC_TABLES tables of {tag, entry} */
-    uint64_t ijc_salt[2];    /* 0x3d8: tags are VA ^ salt, [0] for user (EL0) tables, [1] kernel (see hv_ijc_* in mmu.c) */
-    uint64_t miss_site;      /* 0x3e8: --stats: guest PC of the branch whose cache lookup just missed */
-    uint64_t excl_addr;      /* 0x3f0: exclusive monitor: guest VA, or ~0 when clear */
-    uint32_t excl_size;      /* 0x3f8: bytes the LDXR read */
-    uint32_t spsel;          /* 0x3fc: SPSel (translated MSR SPSel writes it) */
-    uint64_t excl_val[2];    /* 0x400: what it read (a pair's two halves) */
-    uint64_t host_sp;        /* 0x410: the host's stack while blocks run: they keep the guest SP in the SP register */
-    uint64_t lines_ptr;      /* 0x418: &pc_state->irq_line (irq, then fiq: one 8-byte load sees both) */
-    uint64_t helper_thunk;   /* 0x420: hv_helper_thunk (blocks reach it through a register: it may be out of BL range) */
-    uint64_t chain_thunk;    /* 0x428: hv_chain_thunk */
-    uint64_t ijc_thunk;      /* 0x430: hv_ijc_thunk */
-    uint64_t refill_ret;     /* 0x438: where it goes back to */
-    uint64_t ijc_tab[16];    /* 0x440: each flags value's branch-cache table (ijc + flags * table size) */
-    uint64_t gaddend[4];     /* 0x4c0: host addends of the pages groups of accesses on one base register were checked in (translate_mem) */
-    uint64_t xjump_thunk;    /* 0x4e0: hv_xjump_thunk */
-    uint64_t tcr_el1;        /* 0x4e8: here, in reach of one load, for translated MRS (xnu reads it ~17K times a second at login) */
-    uint64_t par_el1;        /* 0x4f0: likewise, read after each AT */
-    uint64_t cntvoff;        /* 0x4f8: the virtual counter is the host's less this (m->cntvoff), read inline */
-    uint64_t win2_tag __attribute__((aligned(128))); /* 0x500: HV_WIN2: latched secondary VA >> win2_shift, or ~0ull when off */
-    uint64_t win2_base;      /* 0x508: HV_WIN2: (uintptr_t)w->base2 - w->win2_lo, or 0 */
-    uint64_t helper_came_from; /* 0x510: where hv_helper_entry was called from, to tell if it goes back there */
-    uint64_t win_base;       /* 0x518: HV_EL0_WINDOW: host address of guest user VA 0 (window.c), or 0 */
-    /* 0x520..0x578: 12 inline-accessible sysregs fitting in the alignment gap before tlb (0x580). */
-    uint64_t ttbr0_el1;      /* 0x520 */
-    uint64_t ttbr1_el1;      /* 0x528 */
-    uint64_t contextidr_el1; /* 0x530 */
-    uint64_t vbar_el1;       /* 0x538 */
-    uint64_t mair_el1;       /* 0x540 */
-    uint64_t cpacr_el1;      /* 0x548 */
-    uint64_t cntkctl_el1;    /* 0x550 */
-    uint64_t actlr_el1;      /* 0x558 */
-    uint64_t mdscr_el1;      /* 0x560 */
-    uint64_t amair_el1;      /* 0x568 */
-    uint64_t mpidr;          /* 0x570 */
-    uint64_t cntv_cval;      /* 0x578 */
+    uint64_t tpidr_el0;      /* 0x400 */
+    uint64_t tpidrro_el0;    /* 0x408 */
+    uint64_t tpidr_el1;      /* 0x410 */
+    uint64_t elr_el1;        /* 0x418 */
+    uint64_t spsr_el1;       /* 0x420 */
+    uint64_t sp_el0;         /* 0x428: banked SP_EL0 while SPSel is 1 */
+    uint64_t daif;           /* 0x430: D, A, I, F in bits 9..6, as in SPSR */
+    uint64_t sp_el1;         /* 0x438: banked SP_EL1 while SPSel is 0 */
+    uint64_t pstate_extra;   /* 0x440: PAN (bit 22), UAO (23), SSBS (12), DIT (24), TCO (25) */
+    uint64_t sctlr_el1;      /* 0x448 */
+    uint64_t esr_el1;        /* 0x450 */
+    uint64_t far_el1;        /* 0x458 */
+    uint32_t exit_req_pad;   /* 0x460: unused padding */
+    uint32_t el0_cnt;        /* 0x464: CNTKCTL_EL1 bits 1..0 (EL0VCTEN, EL0PCTEN), for translated counter reads */
+    uint64_t last_stub;      /* 0x468: slot of the unchained exit just taken, or 0 */
+    uint64_t ijc;            /* 0x470: indirect-branch cache, HV_IJC_TABLES tables of {tag, entry} */
+    uint64_t miss_site;      /* 0x478: --stats: guest PC of the branch whose cache lookup just missed */
+    uint64_t excl_addr;      /* 0x480: exclusive monitor: guest VA, or ~0 when clear */
+    uint32_t excl_size;      /* 0x488: bytes the LDXR read */
+    uint32_t spsel;          /* 0x48c: SPSel (translated MSR SPSel writes it) */
+    uint64_t excl_val[2];    /* 0x490: what it read (a pair's two halves) */
+    uint64_t host_sp;        /* 0x4a0: the host's stack while blocks run: they keep the guest SP in the SP register */
+    uint64_t lines_ptr;      /* 0x4a8: &pc_state->irq_line (irq, then fiq: one 8-byte load sees both) */
+    uint64_t helper_thunk;   /* 0x4b0: hv_helper_thunk */
+    uint64_t chain_thunk;    /* 0x4b8: hv_chain_thunk */
+    uint64_t ijc_thunk;      /* 0x4c0: hv_ijc_thunk */
+    uint64_t refill_ret;     /* 0x4c8: where it goes back to */
+    uint64_t ijc_tab[16];    /* 0x4d0..0x54f: each flags value's branch-cache table */
+    uint64_t xjump_thunk;    /* 0x550: hv_xjump_thunk */
+    uint64_t tcr_el1;        /* 0x558 */
+    uint64_t par_el1;        /* 0x560 */
+    uint64_t cntvoff;        /* 0x568 */
+    uint64_t cntv_ctl;       /* 0x570: virtual timer control (ENABLE/IMASK), read inline by MRS CNTV_CTL_EL0 */
+    uint64_t pic_miss_thunk; /* 0x578: hv_pic_miss_thunk */
     /* 0x580..0x5d8: reached from the short branches at the head of each JIT chunk (put_island). */
     uint64_t slow_thunk;       /* 0x580: hv_slow_thunk */
     uint64_t exit_thunk;       /* 0x588: hv_exit_thunk */
@@ -156,18 +151,23 @@ typedef struct HvCpu {
     uint64_t slots;            /* 0x5c8: HvMachine.slots */
     uint64_t ret_miss_thunk;   /* 0x5d0: hv_ret_miss_thunk */
     uint64_t refill_thunk;     /* 0x5d8: hv_refill_thunk */
-    uint64_t commpage_tb;      /* 0x5e0: Darwin commpage timebase offset pointer (0xfffffc088) */
-    uint64_t pic_miss_thunk;   /* 0x5e8: hv_pic_miss_thunk (compact BR/BLR PIC miss -> 2-way IJC -> PIC fill) */
-    uint64_t ijc_shared_salt;  /* 0x5f0: shared dyld-region EL0 IJC salt, or 0 when inactive */
-    char exit_req_pad_pre[0x600 - 0x5f8];
+    char exit_req_pad_pre[0x600 - 0x5e0];
     uint32_t exit_req;         /* 0x600: set (by another thread too) to make chained blocks leave; isolated 128 B line */
     char exit_req_pad_post[0x680 - 0x604];
-    uint64_t cntv_ctl;         /* 0x680: virtual timer control (ENABLE/IMASK), read inline by MRS CNTV_CTL_EL0 */
-    uint64_t sp_tlb_pad;       /* 0x688: align sp_tlb to 16 bytes for single-copy atomic 16-byte LDP (FEAT_LSE2) */
-    HvTlbEntry sp_tlb[3];      /* 0x690: 1-entry L1d-hot stack TLB per data table (0 EL0, 1 EL1, 2 EL1+PAN); tag==0 empty */
-    uint64_t kwin_tag;         /* 0x6c0: HV_EL1_WINDOW: latched kernel TTBR1 VA >> kwin_shift, or ~0ull when off */
-    uint64_t kwin_base;        /* 0x6c8: HV_EL1_WINDOW: (uintptr_t)kwin->base - kwin->lo, or 0 */
-    char ret_salt_pad_pre[0x700 - 0x6d0];
+    /* 0x680..0x6df: 12 inline-accessible sysregs fitting cleanly between exit_req (0x600) and ret_salt (0x700). */
+    uint64_t ttbr0_el1;      /* 0x680 */
+    uint64_t ttbr1_el1;      /* 0x688 */
+    uint64_t contextidr_el1; /* 0x690 */
+    uint64_t vbar_el1;       /* 0x698 */
+    uint64_t mair_el1;       /* 0x6a0 */
+    uint64_t cpacr_el1;      /* 0x6a8 */
+    uint64_t cntkctl_el1;    /* 0x6b0 */
+    uint64_t actlr_el1;      /* 0x6b8 */
+    uint64_t mdscr_el1;      /* 0x6c0 */
+    uint64_t amair_el1;      /* 0x6c8 */
+    uint64_t mpidr;          /* 0x6d0 */
+    uint64_t cntv_cval;      /* 0x6d8 */
+    char ret_salt_pad_pre[0x700 - 0x6e0];
     /* 0x700 (user) and 0x780 (kernel): separate 128 B cache lines so remote ret_salt bumps never bounce win_base/sysregs. */
     struct { uint64_t v; uint64_t pad[15]; } ret_salt[2];
     /* Per-site L1d 2-way indirect-branch PIC (0x1000..0x6fff): 512 sets EL0 (flags 0) + 256 sets EL1+SPX+PAN (flags 7).
@@ -246,68 +246,55 @@ typedef struct HvCpu {
 #define HV_CPU_EXIT        0x110
 #define HV_CPU_SPILL(n)    (0x118 + (n) * 8)
 #define HV_CPU_REASON      0x138
-#define HV_CPU_V           0x140
-#define HV_CPU_FPCR        0x340
-#define HV_CPU_FPSR        0x348
-#define HV_CPU_HELPER      0x350
-#define HV_CPU_HELPER_RET  0x358
-#define HV_CPU_TPIDR_EL0   0x360
-#define HV_CPU_TPIDRRO_EL0 0x368
-#define HV_CPU_TPIDR_EL1   0x370
-#define HV_CPU_ELR_EL1     0x378
-#define HV_CPU_SPSR_EL1    0x380
-#define HV_CPU_SP_EL0      0x388
-#define HV_CPU_DAIF        0x390
-#define HV_CPU_PSTATE_EXTRA 0x3a0
-#define HV_CPU_SCTLR_EL1   0x3a8
-#define HV_CPU_ESR_EL1     0x3b0
-#define HV_CPU_FAR_EL1     0x3b8
-#define HV_CPU_EXIT_REQ    0x600
-#define HV_CPU_CNTV_CTL    0x680
-#define HV_CPU_SP_TLB      0x690
-#define HV_CPU_KWIN_TAG    0x6c0
-#define HV_CPU_KWIN_BASE   0x6c8
-#define HV_CPU_COMMPAGE_TB 0x5e0
-#define HV_CPU_EL0_CNT     0x3c4
-#define HV_CPU_LAST_STUB   0x3c8
-#define HV_CPU_IJC         0x3d0
-#define HV_CPU_IJC_SALT    0x3d8
-#define HV_CPU_MISS_SITE   0x3e8
-#define HV_CPU_EXCL_ADDR   0x3f0
-#define HV_CPU_EXCL_SIZE   0x3f8
-#define HV_CPU_EXCL_VAL    0x400
-#define HV_CPU_HOST_SP     0x410
-#define HV_CPU_LINES_PTR   0x418
-#define HV_CPU_HELPER_THUNK 0x420
-#define HV_CPU_CHAIN_THUNK 0x428
-#define HV_CPU_IJC_THUNK   0x430
-#define HV_CPU_REFILL_RET  0x438
-#define HV_CPU_SPSEL       0x3fc
-#define HV_CPU_SP_EL1      0x398
-#define HV_CPU_IJC_TAB     0x440
-#define HV_CPU_RET_SALT0   0x700
-#define HV_CPU_RET_SALT1   0x780
-#define HV_CPU_RET_SALT(b) ((b) ? HV_CPU_RET_SALT1 : HV_CPU_RET_SALT0)
-#define HV_CPU_GADDEND     0x4c0
-#define HV_CPU_XJUMP_THUNK 0x4e0
-#define HV_CPU_TCR_EL1     0x4e8
-#define HV_CPU_PAR_EL1     0x4f0
-#define HV_CPU_CNTVOFF     0x4f8
-#define HV_CPU_WIN2_TAG    0x500
-#define HV_CPU_WIN2_BASE   0x508
-#define HV_CPU_WIN_BASE    0x518
-#define HV_CPU_TTBR0_EL1   0x520
-#define HV_CPU_TTBR1_EL1   0x528
-#define HV_CPU_CONTEXTIDR_EL1 0x530
-#define HV_CPU_VBAR_EL1    0x538
-#define HV_CPU_MAIR_EL1    0x540
-#define HV_CPU_CPACR_EL1   0x548
-#define HV_CPU_CNTKCTL_EL1 0x550
-#define HV_CPU_ACTLR_EL1   0x558
-#define HV_CPU_MDSCR_EL1   0x560
-#define HV_CPU_AMAIR_EL1   0x568
-#define HV_CPU_MPIDR       0x570
-#define HV_CPU_CNTV_CVAL   0x578
+#define HV_CPU_WIN2_TAG    0x140
+#define HV_CPU_WIN2_BASE   0x148
+#define HV_CPU_KWIN_TAG    0x150
+#define HV_CPU_KWIN_BASE   0x158
+#define HV_CPU_SP_TLB      0x160
+#define HV_CPU_WIN_BASE    0x190
+#define HV_CPU_IJC_SHARED_SALT 0x198
+#define HV_CPU_GADDEND     0x1a0
+#define HV_CPU_IJC_SALT    0x1c0
+#define HV_CPU_HELPER      0x1d0
+#define HV_CPU_HELPER_RET  0x1d8
+#define HV_CPU_FPCR        0x1e0
+#define HV_CPU_FPSR        0x1e8
+#define HV_CPU_HELPER_FROM 0x1f0
+#define HV_CPU_COMMPAGE_TB 0x1f8
+#define HV_CPU_V           0x200
+#define HV_CPU_TPIDR_EL0   0x400
+#define HV_CPU_TPIDRRO_EL0 0x408
+#define HV_CPU_TPIDR_EL1   0x410
+#define HV_CPU_ELR_EL1     0x418
+#define HV_CPU_SPSR_EL1    0x420
+#define HV_CPU_SP_EL0      0x428
+#define HV_CPU_DAIF        0x430
+#define HV_CPU_SP_EL1      0x438
+#define HV_CPU_PSTATE_EXTRA 0x440
+#define HV_CPU_SCTLR_EL1   0x448
+#define HV_CPU_ESR_EL1     0x450
+#define HV_CPU_FAR_EL1     0x458
+#define HV_CPU_EL0_CNT     0x464
+#define HV_CPU_LAST_STUB   0x468
+#define HV_CPU_IJC         0x470
+#define HV_CPU_MISS_SITE   0x478
+#define HV_CPU_EXCL_ADDR   0x480
+#define HV_CPU_EXCL_SIZE   0x488
+#define HV_CPU_SPSEL       0x48c
+#define HV_CPU_EXCL_VAL    0x490
+#define HV_CPU_HOST_SP     0x4a0
+#define HV_CPU_LINES_PTR   0x4a8
+#define HV_CPU_HELPER_THUNK 0x4b0
+#define HV_CPU_CHAIN_THUNK 0x4b8
+#define HV_CPU_IJC_THUNK   0x4c0
+#define HV_CPU_REFILL_RET  0x4c8
+#define HV_CPU_IJC_TAB     0x4d0
+#define HV_CPU_XJUMP_THUNK 0x550
+#define HV_CPU_TCR_EL1     0x558
+#define HV_CPU_PAR_EL1     0x560
+#define HV_CPU_CNTVOFF     0x568
+#define HV_CPU_CNTV_CTL    0x570
+#define HV_CPU_PIC_MISS    0x578
 #define HV_CPU_SLOW_THUNK  0x580
 #define HV_CPU_EXIT_THUNK  0x588
 #define HV_CPU_CHAIN_SLOT  0x590
@@ -315,8 +302,22 @@ typedef struct HvCpu {
 #define HV_CPU_IJC_MISS    0x5a0
 #define HV_CPU_RET_MISS    0x5d0
 #define HV_CPU_REFILL_THUNK 0x5d8
-#define HV_CPU_PIC_MISS    0x5e8
-#define HV_CPU_IJC_SHARED_SALT 0x5f0
+#define HV_CPU_EXIT_REQ    0x600
+#define HV_CPU_TTBR0_EL1   0x680
+#define HV_CPU_TTBR1_EL1   0x688
+#define HV_CPU_CONTEXTIDR_EL1 0x690
+#define HV_CPU_VBAR_EL1    0x698
+#define HV_CPU_MAIR_EL1    0x6a0
+#define HV_CPU_CPACR_EL1   0x6a8
+#define HV_CPU_CNTKCTL_EL1 0x6b0
+#define HV_CPU_ACTLR_EL1   0x6b8
+#define HV_CPU_MDSCR_EL1   0x6c0
+#define HV_CPU_AMAIR_EL1   0x6c8
+#define HV_CPU_MPIDR       0x6d0
+#define HV_CPU_CNTV_CVAL   0x6d8
+#define HV_CPU_RET_SALT0   0x700
+#define HV_CPU_RET_SALT1   0x780
+#define HV_CPU_RET_SALT(b) ((b) ? HV_CPU_RET_SALT1 : HV_CPU_RET_SALT0)
 
 /* Indirect-branch cache: one table per block-flags value, 64K entries of 16 bytes,
    indexed by ((va ^ va >> 16) >> 2) so code at the same offset in different pages spreads out. */
@@ -360,6 +361,10 @@ _Static_assert(offsetof(HvCpu, ret_salt[0].v) - HV_CPU_BASE == HV_CPU_RET_SALT0,
 _Static_assert(offsetof(HvCpu, ret_salt[1].v) - HV_CPU_BASE == HV_CPU_RET_SALT1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tcr_el1) - HV_CPU_BASE == HV_CPU_TCR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, cntvoff) - HV_CPU_BASE == HV_CPU_CNTVOFF, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, helper_came_from) - HV_CPU_BASE == HV_CPU_HELPER_FROM, "HvCpu layout");
+_Static_assert(HV_CPU_WIN2_TAG <= 0x1f0 && HV_CPU_WIN2_BASE == HV_CPU_WIN2_TAG + 8, "win2 LDP_X reach");
+_Static_assert(HV_CPU_KWIN_TAG <= 0x1f0 && HV_CPU_KWIN_BASE == HV_CPU_KWIN_TAG + 8, "kwin LDP_X reach");
+_Static_assert(HV_CPU_SP_TLB + 32 <= 0x1f0, "sp_tlb LDP_X reach");
 _Static_assert(offsetof(HvCpu, win2_tag) - HV_CPU_BASE == HV_CPU_WIN2_TAG, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, win2_base) - HV_CPU_BASE == HV_CPU_WIN2_BASE, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, win_base) - HV_CPU_BASE == HV_CPU_WIN_BASE, "HvCpu layout");

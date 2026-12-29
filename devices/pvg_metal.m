@@ -2762,6 +2762,10 @@ static BOOL group_ok(const Gpu *gpu, MTLSize s) {
     return s.width - 1 < most && s.height - 1 < most && s.depth - 1 < most && s.width * s.height <= most && s.width * s.height * s.depth <= most;
 }
 
+- (void)render:(id<MTLRenderCommandEncoder>)e tag:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
+    [self render:e tag:tag rec:r task:task table:replay_task_table(self, task, NO)];
+}
+
 - (void)render:(id<MTLRenderCommandEncoder>)e tag:(uint32_t)tag rec:(Rec)r task:(uint32_t)task table:(HvTaskTable *)tbl {
     if (![self complete:tag rec:r]) return;
     BOOL draw = tag <= 19 || tag == 28 || tag == 29 || tag == 155 || tag == 162, patches = (tag >= 12 && tag <= 15) || tag == 18 || tag == 19;
@@ -3162,6 +3166,10 @@ outside:
 }
 
 /* Compute calls. Tags start at 200. */
+- (void)compute:(id<MTLComputeCommandEncoder>)e tag:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
+    [self compute:e tag:tag rec:r task:task table:replay_task_table(self, task, NO)];
+}
+
 - (void)compute:(id<MTLComputeCommandEncoder>)e tag:(uint32_t)tag rec:(Rec)r task:(uint32_t)task table:(HvTaskTable *)tbl {
     if (![self complete:tag rec:r]) return;
     if (!pipeline_set && (tag == 200 || tag == 202)) return;
@@ -3572,6 +3580,10 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
 }
 
 /* Returns YES if the GPU's completion gives the stamp back. */
+- (BOOL)exec:(const uint32_t *)a length:(uint32_t)len channel:(uint32_t)ch stamp:(uint32_t)stamp {
+    return [self exec:a length:len channel:ch stamp:stamp coalesce:NO];
+}
+
 - (BOOL)exec:(const uint32_t *)a length:(uint32_t)len channel:(uint32_t)ch stamp:(uint32_t)stamp coalesce:(BOOL)coalesce {
     uint32_t task = a[0], nres = a[1], nbuf = a[2];
     if (12 + nres * 8ull + nbuf * 16ull > len) { /* never quietly: a lost job is a frame that never gets drawn */
