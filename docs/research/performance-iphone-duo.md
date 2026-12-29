@@ -312,9 +312,26 @@ Verified wins landed across Waves 73 to 76:
 - **`d14201c7` (`sub x7, x14, #0x80000`, EL1 PAN=1 SW-TLB base):** rose from 8.43% to 9.45% in Arm C after Wave 75 routed EL1 `SP`/`FP` and const VAs directly to SW-TLB.
 - **Profiler `x28` to `x14` lag (`362d9a9`):** `host/prof_ios.c` and `tools/prof_words.py` still inspected `x28`, leaving `(el0 0.0%, el1 0.0%)` in Wave 76 `hvprof` output. Fixed for Wave 77.
 
-### 8.3 Wave 77 built and queued on Chickadee (`362d9a9`, verified on `home-server` 11/11 suites)
+### 8.3 Waves 77 to 79 landed on fork `main` (`55afa52`, unmeasured on Chickadee Desktop)
 
 - **Wave 77A (`43c5424`, `c1c0887`):** decoupled `HvWin2Slab` pool (12 slabs), dual-slot `win2a`/`win2b` heap slabs, adaptive `win2b` re-latching, and `HV_WIN2_FIRST` (`test_mmu` 320/320).
 - **Wave 77B (`6bda5d3`):** zero-NEON `hv_fast_dabt` directly from `hv_tlb_refill` and inline zero-NEON `ERET` IRQ/FIQ delivery (`test_exc` 275/275).
-- **Wave 77C (`8ce0880`, `c1c0887`):** WGUARD stride-pinned loop unrolling (`win1`/`swin`/`win2a`/`win2b`) for tight post-indexed EL0 loops (`strlen`, `memset`, scans).
+- **Wave 77C (`8ce0880`, `c1c0887`):** `WGUARD` stride-pinned loop unrolling (`win1`/`swin`/`win2a`/`win2b`) for tight post-indexed EL0 loops (`strlen`, `memset`, scans).
+- **Wave 78C (`d57cb5b`):** placed the EL1 `PAN=1` SW-TLB table (`table == 2`) at offset 0 right below `HV_HOST_CPU`, removing the `sub x7, x14, #0x80000` hotspot from EL1 memory accesses.
+- **Wave 78A (`13c4be8`):** moved host scratch registers from `x6`/`x7` to `x12`/`x13` so guest `x6` and `x7` run natively instead of spilling through `HvCpu`.
+- **Wave 78D (`f18b309`):** added a 64-miss `win2` `SIGBUS`-storm circuit breaker with a per-window 4-tag blacklist, capped `HV_EL0_WINDOW=2` primary windows at 10 when `HV_WIN2` is active so `win2` slabs fit, and added symmetric lower and upper 32 KB `WGUARD` bands on `win1` and `kwin`.
+- **Wave 78B (`6e1c28c`):** added intra-block `win_ok_mask` bounds proofs across `win1`/`kwin` accesses (covering offsets within +/-16,000 B inside symmetric `WGUARD`, `ADD`/`SUB`/`MOV` propagation, forward diamond meets, and cold-exit soundness on used proofs).
+- **Wave 79 (`4c9fe66`):** scheduled `put_return` and `put_call` `RET_SALT` loads in parallel with table math, replaced `put_swin_mask_check`'s `UBFM`+`CBZ` with one `TBZ`, elided idle `exit_req` atomic RMWs, raised non-stride loop unrolling to `body_n <= 12`, and added 2-pointer (`memcpy`/`memcmp`) plus EL1 `kwin` stride-pinned loop unrolling.
+- **`passOK:` fix (`55afa52`):** switched `devices/pvg_metal.m` to query `![device supportsFamily:MTLGPUFamilyApple5]` directly so `test_graphics_bounds` (`test_other_records:787`) honors swapped test devices.
+
+Verification: all 11 non-GPU engine suites (`test_classify`, `test_operands`, `test_jit`, `test_mem`, `test_exc` 275/275, `test_mmu` 327/327, `test_dns_lifecycle`, `test_graphics_rings`, `test_shutdown`, `test_legacy_vmm` 166/166, `test_platform`) passed on `home-server` (`~/ci/quiet.py`) with 0 warnings and 0 NEON instructions in `mmu.o` and `window.o`. GitHub Actions run `52529202326` on `55afa52` covers the macOS Metal/GPU suite (`test_graphics_bounds`).
+
+### 8.4 RecoveryOS boot loop resolved and next measurements
+
+The `04:44` to `05:39 AM` Chickadee boots (`w72`, `w76`, `w77`) all landed in RecoveryOS Startup Disk Verification rather than macOS Desktop because Chickadee's live `auxiliary.bin` carried `ignition-failure-reason=failed to load trust cache: cryptex = os: 89` and `IASCurrentInstallPhase=OS Installer`. Restoring the clean Nov 13 backup `auxiliary.bin` (archived original at `/tmp/chickadee-aux/auxiliary.bin`, 64 GB `disk.img` untouched) and clearing `Documents/henge-env.txt` returned Chickadee to the macOS 27.2 Desktop.
+
+Because Wave 72 to 77 phone numbers are RecoveryOS boot telemetry and Waves 78 to 79 are unmeasured on Chickadee, the next step is a fresh, thermally controlled Desktop and Speedometer 3.0 A/B pass starting at Normal thermal state, followed by the next ranked engine candidates:
+
+1. **Wave 80A (dual-slot `HvKernelWindow`, `kwin1` + `kwin2`):** Wave 77 RecoveryOS telemetry still showed 307K/s EL1 light refills (142K/s conflict) while single-slot `kwin` latched once during early boot (18.2 pg/fault, 0 fallbacks). A second slot can hold XNU kernel/zalloc and physmap together.
+2. **Wave 80B (cold JIT bloat pruning on `SP`/`FP` and const-VA accesses):** `use_swin` and `use_win2` still emit roughly 54 unreachable cold words per stack or frame-pointer load, driving the 15.3x code expansion and 1,536 MB ring evictions seen in real Desktop runs (`w68`).
 
