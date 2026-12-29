@@ -30,6 +30,7 @@ targets:
           - "Resources/**"
           - "Info.plist"
           - "Henge.entitlements"
+          - "Henge.dev.entitlements"
           - "Henge.personal.entitlements"
           - "*.icon/**"
           - "*.icon"
