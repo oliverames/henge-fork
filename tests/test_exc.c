@@ -250,6 +250,42 @@ int main(void) {
         m.stats_interval = 0;
     }
 
+    /* Zero-NEON fast MSR TTBR0_EL1 (x0 fast path + x19 fallback): TTBR0 updates, NEON & NZCV preserved. */
+    {
+        static const uint32_t ttbr0_prog[] = {
+            0xd2aa0003u, /* movz x3, #0x5000, lsl #16 (NZCV = 0x50000000) */
+            0xd51b4203u, /* msr nzcv, x3 */
+            0xd2800220u, /* movz x0, #0x11 */
+            0xf2e00020u, /* movk x0, #0x1, lsl #48 (ASID 1, base 0x11) */
+            0xd5182000u, /* msr ttbr0_el1, x0 (fast zero-NEON path) */
+            0xd5382001u, /* mrs x1, ttbr0_el1 */
+            0xd2800453u, /* movz x19, #0x22 */
+            0xf2e00053u, /* movk x19, #0x2, lsl #48 (ASID 2, base 0x22) */
+            0xd5182013u, /* msr ttbr0_el1, x19 (x19 fallback path) */
+            0xd5382002u, /* mrs x2, ttbr0_el1 */
+            0xd53b4204u, /* mrs x4, nzcv */
+            0xd503201fu, /* nop (stop) */
+        };
+        memcpy(code, ttbr0_prog, sizeof ttbr0_prog);
+        TestProgram tp = {"fast_ttbr0", NULL, code, code + sizeof ttbr0_prog - 4};
+        hv_cpu_reset(&c, &m);
+        __uint128_t v0_want = ((__uint128_t)0x0123456789abcdefull << 64) | 0xfedcba9876543210ull;
+        __uint128_t v31_want = ((__uint128_t)0xdeadbeefcafebabeull << 64) | 0x1122334455667788ull;
+        c.v[0] = v0_want;
+        c.v[31] = v31_want;
+        c.pc = ADDR(code);
+        m.stop_pc = ADDR(code) + sizeof ttbr0_prog - 4;
+        hv_run(&c);
+        check("fast_ttbr0", "x1 after fast path", c.x[1], (1ull << 48) | 0x11ull);
+        check("fast_ttbr0", "x2 after fallback path", c.x[2], (2ull << 48) | 0x22ull);
+        check("fast_ttbr0", "NZCV preserved", c.x[4], 0x50000000ull);
+        check("fast_ttbr0", "v0 low preserved", (uint64_t)c.v[0], (uint64_t)v0_want);
+        check("fast_ttbr0", "v0 high preserved", (uint64_t)(c.v[0] >> 64), (uint64_t)(v0_want >> 64));
+        check("fast_ttbr0", "v31 low preserved", (uint64_t)c.v[31], (uint64_t)v31_want);
+        check("fast_ttbr0", "v31 high preserved", (uint64_t)(c.v[31] >> 64), (uint64_t)(v31_want >> 64));
+        (void)tp;
+    }
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

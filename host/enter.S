@@ -26,7 +26,7 @@
 #define CPU_HOST_SP 0x410
 #define CPU_PC 0x100
 #define CPU_EXIT 0x110
-#define CPU_EXIT_REQ 0x3c0
+#define CPU_EXIT_REQ 0x600
 #define CPU_LAST_STUB 0x3c8
 #define CPU_REFILL_RET 0x438
 #define CPU_IJC_SALT 0x3d8
@@ -335,14 +335,11 @@ Lht_refill_fail:
     sub x0, x28, #CPU_BASE_PAGES, lsl #12
     ldr x1, [x28, #0x130]
     b Lcall_hv_helper
-3:  // Zero-NEON fast path for SYS (HV_OP_SYS == 4), SVC (HV_OP_EXCEPTION == 5), and ERET (HV_OP_ERET == 6).
+3:  // Zero-NEON fast path for MSR (3), SYS (4), SVC (5), and ERET (6) without touching NZCV.
     ldr w15, [x6, #12]
     and w15, w15, #0xff
-    sub w15, w15, #4
-    cbz w15, Lfast_el
-    sub w15, w15, #1
-    cbz w15, Lfast_el
-    sub w15, w15, #1
+    sub w15, w15, #3
+    lsr w15, w15, #2
     cbz w15, Lfast_el
     stp x0, x1, [x28]
     mov x0, x6

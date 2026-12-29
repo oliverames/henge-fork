@@ -97,7 +97,7 @@ typedef struct HvCpu {
     uint64_t sctlr_el1;      /* 0x3a8 */
     uint64_t esr_el1;        /* 0x3b0 */
     uint64_t far_el1;        /* 0x3b8 */
-    uint32_t exit_req;       /* 0x3c0: set (by another thread too) to make chained blocks leave */
+    uint32_t exit_req_pad;   /* 0x3c0: formerly exit_req (moved to 0x600 on its own 128 B cache line) */
     uint32_t el0_cnt;        /* 0x3c4: CNTKCTL_EL1 bits 1..0 (EL0VCTEN, EL0PCTEN), for translated counter reads */
     uint64_t last_stub;      /* 0x3c8: slot of the unchained exit just taken, or 0 */
     uint64_t ijc;            /* 0x3d0: indirect-branch cache, HV_IJC_TABLES tables of {tag, entry} */
@@ -149,10 +149,13 @@ typedef struct HvCpu {
     uint64_t slots;            /* 0x5c8: HvMachine.slots */
     uint64_t ret_miss_thunk;   /* 0x5d0: hv_ret_miss_thunk */
     uint64_t refill_thunk;     /* 0x5d8: hv_refill_thunk */
+    uint64_t commpage_tb;      /* 0x5e0: Darwin commpage timebase offset pointer (0xfffffc088) */
+    char exit_req_pad_pre[0x600 - 0x5e8];
+    uint32_t exit_req;         /* 0x600: set (by another thread too) to make chained blocks leave; isolated 128 B line */
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from x28, as the
        translated code adds it with one ADD. */
-    char ret_pad[HV_CPU_RET_TAB - 0x5e0];
+    char ret_pad[HV_CPU_RET_TAB - 0x604];
     uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES];
 
     /* The rest is only touched by C. */
@@ -232,7 +235,8 @@ typedef struct HvCpu {
 #define HV_CPU_SCTLR_EL1   0x3a8
 #define HV_CPU_ESR_EL1     0x3b0
 #define HV_CPU_FAR_EL1     0x3b8
-#define HV_CPU_EXIT_REQ    0x3c0
+#define HV_CPU_EXIT_REQ    0x600
+#define HV_CPU_COMMPAGE_TB 0x5e0
 #define HV_CPU_EL0_CNT     0x3c4
 #define HV_CPU_LAST_STUB   0x3c8
 #define HV_CPU_IJC         0x3d0
@@ -306,6 +310,7 @@ _Static_assert(offsetof(HvCpu, xjump_slot_thunk) - HV_CPU_BASE == HV_CPU_XJUMP_S
 _Static_assert(offsetof(HvCpu, ijc_miss_thunk) - HV_CPU_BASE == HV_CPU_IJC_MISS, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_miss_thunk) - HV_CPU_BASE == HV_CPU_RET_MISS, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, refill_thunk) - HV_CPU_BASE == HV_CPU_REFILL_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, commpage_tb) - HV_CPU_BASE == HV_CPU_COMMPAGE_TB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_info) - HV_CPU_BASE == 0x5a8 && offsetof(HvCpu, helper_join) - HV_CPU_BASE == 0x5b8 &&
                offsetof(HvCpu, slot_info) - HV_CPU_BASE == 0x5c0 && offsetof(HvCpu, slots) - HV_CPU_BASE == 0x5c8, "HvCpu layout"); /* host/enter.S */
 _Static_assert(offsetof(HvCpu, ret_salt) - HV_CPU_BASE == HV_CPU_RET_SALT, "HvCpu layout");

@@ -1533,7 +1533,7 @@ static inline uint64_t fast_host_now(void) {
 #endif
 }
 
-/* Zero-NEON fast path for SVC, ERET, AT S1E*, and single-page TLBI VAE1(IS)/VALE1(IS)
+/* Zero-NEON fast path for MSR TTBR0_EL1, SVC, ERET, AT S1E*, and single-page TLBI VAE1(IS)/VALE1(IS)
    (compiled with -mgeneral-regs-only, zero libc calls).
    Returns:
      0   : not handled (caller falls back to full hv_helper)
@@ -1545,6 +1545,30 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr) {
     HvPerCpu *p = cpu->pc_state;
     if (!m || !p || !m->chain || m->trace || m->log >= 2 || cpu->halted || cpu->off) return 0;
     uint32_t op = info->op & 0xffu;
+    if (op == HV_OP_MSR) {
+        if (cpu->el == 0) return 0;
+        uint32_t insn = info->insn;
+        if (((insn >> 19) & 3u) == 0) return 0; /* MSR (immediate) */
+        uint32_t reg = (insn >> 5) & 0xffffu;
+        /* TTBR0_EL1 (S3_0_C2_C0_0): process switch without saving/restoring NEON q0..q31. */
+        if (reg != (3u << 14 | 0u << 11 | 2u << 7 | 0u << 3 | 0u)) return 0;
+        uint32_t rt = insn & 0x1fu;
+        if (!((0x500781ffu >> rt) & 1u) && rt != 31u) return 0;
+        if (hv_knob[HV_K_EL0WINDOW] || hv_knob[HV_K_SHAREDKEEP] >= 2 || hv_knob[HV_K_NOSTASH] ||
+            current_asid(cpu) < 0 || m->watch_va || m->watch_pa ||
+            (cpu->ret_salt[0] >> 48) >= 0xfffdu || cpu->next_cid >= 0xfffdu)
+            return 0;
+        uint64_t v = rt == 31u ? 0 : cpu->x[rt];
+        uint64_t old = cpu->ttbr0_el1;
+        if (old != v) {
+            uint64_t now = fast_host_now();
+            if (now != ~0ull) cpu->ttbr0_changed_at = now;
+            hv_tlb_switch_user(cpu, old, v);
+            hv_ijc_switch(cpu);
+        }
+        if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
+        return cpu->helper_ret;
+    }
     if (op == HV_OP_SYS) {
         if (cpu->el == 0) return 0;
         uint32_t insn = info->insn;
@@ -1562,7 +1586,7 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr) {
             return cpu->helper_ret;
         }
         /* Fast single-page TLBI VAE1/VALE1/VAE1IS/VALE1IS (asid >= 0 so ijc_drop_va never calls memset/reset). */
-        if (crn == 8 && op1 == 0 && (crm == 1 || crm == 3 || crm == 7) && (op2 == 1 || op2 == 5) && !hv_window_enabled()) {
+        if (crn == 8 && op1 == 0 && (crm == 1 || crm == 3 || crm == 7) && (op2 == 1 || op2 == 5) && !hv_knob[HV_K_EL0WINDOW]) {
             uint64_t va = (uint64_t)((int64_t)((xt & 0xfffffffffffull) << 20) >> 8);
             int kernel = (int)((va >> 55) & 1);
             /* If TLBI hits the page currently executing, or ret_salt is about to wrap (which calls memset), fall back. */
@@ -1984,7 +2008,7 @@ static uint64_t user_l2_table(HvCpu *cpu, uint64_t ttbr0, uint64_t *attrs) {
 
 /* Valid chunks (bit c: SHARED_LO + c * 32 MB) in ttbr0's level 2 table (for holding across XNU's empty dummy TTBR0). */
 static int shared_chunks_valid(HvCpu *cpu, uint64_t ttbr0, uint64_t keep[SHARED_CHUNKS / 64]) {
-    memset(keep, 0, SHARED_CHUNKS / 8);
+    for (uint32_t w = 0; w < SHARED_CHUNKS / 64; w++) keep[w] = 0;
     uint64_t a = 0, t = user_l2_table(cpu, ttbr0, &a);
     if (!t) return 0;
     uint64_t base_off = (SHARED_LO >> 25) * 8ull, span = (uint64_t)SHARED_CHUNKS * 8ull;
@@ -2005,7 +2029,7 @@ static int shared_chunks_valid(HvCpu *cpu, uint64_t ttbr0, uint64_t keep[SHARED_
 
 /* Chunks (bit c: SHARED_LO + c * 32 MB) that old and now reach through the same level 2 entry. */
 static int shared_chunks(HvCpu *cpu, uint64_t old, uint64_t now, uint64_t keep[SHARED_CHUNKS / 64]) {
-    memset(keep, 0, SHARED_CHUNKS / 8);
+    for (uint32_t w = 0; w < SHARED_CHUNKS / 64; w++) keep[w] = 0;
     uint64_t ao = 0, an = 0, to = user_l2_table(cpu, old, &ao), tn = user_l2_table(cpu, now, &an);
     if (!to || !tn || ao != an) return 0;
     if (to == tn) return shared_chunks_valid(cpu, now, keep); /* same L2 table (e.g. ProcA -> dummy -> ProcA) */
@@ -2042,9 +2066,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     HvMachine *m = cpu->m;
     if (old == now) return; /* the same address space: a TLB tagged by ASID would keep everything too */
     /* WalkCache entries are keyed by ttbr_base so active processes keep their L2 descriptors warm across switches. */
-    static int no_stash = -1; /* HV_NO_STASH: a switch just drops the user entries */
-    if (no_stash < 0) no_stash = getenv("HV_NO_STASH") != NULL;
-    if (!p || current_asid(cpu) < 0 || m->watch_va || m->watch_pa || no_stash) {
+    if (!p || current_asid(cpu) < 0 || m->watch_va || m->watch_pa || hv_knob[HV_K_NOSTASH]) {
         if (p) walk_begin(cpu, HV_WALK_ANY);
         __atomic_store_n(&cpu->ttbr0_el1, now, __ATOMIC_SEQ_CST);
         hv_tlb_flush_user(cpu);
@@ -2128,7 +2150,8 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     if (s) s->n = k;
     cpu->nuser_fills = nkept;
     int new_is_real = granule_bits((cpu->tcr_el1 >> 14) & 3, 0) == 14 ? (tn_l2 != 0) : (now != 0);
-    hv_window_switch(cpu, old, now, new_is_real, keep_src_ttbr0, SHARED_LO, keeping ? keep : NULL, SHARED_CHUNKS);
+    if (hv_window_enabled())
+        hv_window_switch(cpu, old, now, new_is_real, keep_src_ttbr0, SHARED_LO, keeping ? keep : NULL, SHARED_CHUNKS);
     if (keeping && m->stats_interval) m->stats.shared_keeps++, m->stats.shared_kept += nkept;
 
     for (int i = 0; i < HV_STASHES; i++) {

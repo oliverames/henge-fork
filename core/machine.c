@@ -134,6 +134,7 @@ static int init_rest(HvMachine *m) {
     hv_knob[HV_K_GROUPS] = getenv("HV_GROUPS") ? atoi(getenv("HV_GROUPS")) : 1;
     /* Single-pass remote range TLBI drops up to 256 pages, avoiding per-page stash rescans and synchronous ack waits. */
     hv_knob[HV_K_RANGEDROP] = getenv("HV_RANGE_DROP") ? atoi(getenv("HV_RANGE_DROP")) : 256;
+    hv_knob[HV_K_NOSTASH] = getenv("HV_NO_STASH") != NULL;
     /* As many blocks as the region holds, so the region filling, not this table, is what flushes; two
        chainable exits each at most. Untouched entries cost nothing. */
     size_t bytes = m->jit.capacity * sizeof(uint32_t);
@@ -808,6 +809,7 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->ijc_miss_thunk = (uint64_t)hv_ijc_miss_thunk;
     cpu->ret_miss_thunk = (uint64_t)hv_ret_miss_thunk;
     cpu->refill_thunk = (uint64_t)hv_refill_thunk;
+    cpu->commpage_tb = 0xfffffc088ull;
     cpu->slot_info = (uint64_t)(uintptr_t)m->slot_info;
     cpu->slots = (uint64_t)(uintptr_t)m->slots;
     cpu->el = 1;

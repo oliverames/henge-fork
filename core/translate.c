@@ -292,8 +292,8 @@ static int put_mov_imm(Emit *e, int reg, uint64_t value, int max) {
    (nearly all addresses, user and kernel) can be built in the register instead, in as many words: HV_MOVIMM=1
    (off: no measured gain on the Mac mix, 2026-11-08). */
 static void put_lit(Emit *e, int reg, uint64_t value) {
-    /* 1-instruction MOVZ/MOVN has the same 4-byte code size as LDR literal with 0 pool bytes and 0 D-cache load. */
-    if (put_mov_imm(e, reg, value, hv_knob[HV_K_MOVIMM] ? 3 : 1)) return;
+    /* Up to 2-instruction MOVZ/MOVN+MOVK is <=8 B total vs 4 B LDR + 8 B pool (12 B) with 0 D-cache load. */
+    if (put_mov_imm(e, reg, value, hv_knob[HV_K_MOVIMM] ? 3 : 2)) return;
     uint32_t idx = e->npool;
     for (uint32_t i = 0; i < e->npool; i++)
         if (e->pool[i] == value) {
@@ -2274,8 +2274,14 @@ static int translate_msr_inline(Emit *e, uint32_t insn, uint64_t pc) {
             put(e, 0xca000000u | (uint32_t)r << 16 | (uint32_t)s[0] << 5 | s[0]);
         }
         put(e, CBNZ_X(s[0]));
-        put_ool(e, (Ool){.kind = OOL_MSR, .pc = pc, .insn = insn, .nrestore = (uint8_t)(need2 ? 2 : 1), .restore = {s[0], s[1]}});
+        /* TTBR0_EL1 written from EL1 kernel space (TTBR1) cannot change the executing mapping or block flags:
+           resume directly at the next instruction in the block after the helper runs instead of exiting. */
+        int cont = reg == SR(3, 0, 2, 0, 0) && ((pc >> 55) & 1) != 0 &&
+                   pc + 4 != e->m->stop_pc && pc + 4 != e->m->stop_pc2;
+        uint32_t slow = e->nool;
+        put_ool(e, (Ool){.kind = OOL_MSR, .pc = pc, .insn = insn, .plain = (uint8_t)cont, .nrestore = (uint8_t)(need2 ? 2 : 1), .restore = {s[0], s[1]}});
         unspill(e, s, need2 ? 2 : 1);
+        if (cont) e->ool[slow].join = e->n;
         return 1;
     }
     if (e->no_ijc) return 0;
@@ -2354,7 +2360,7 @@ static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) 
     int r = is_stolen(rt) ? 15 : rt;
     if (type == 1) put(e, 0xd5033fdfu);                                  /* isb; then CNTVCT_EL0 */
     put(e, (type == 1 ? 0xd53be040u : type == 2 ? 0xd53be0c0u : 0xd53cfac0u) | (uint32_t)r);
-    put_lit(e, 6, COMMPAGE_TIMEBASE_OFFSET);
+    put(e, LDR_X(6, 28, HV_CPU_COMMPAGE_TB));
     put(e, LDR_X(6, 6, 0));
     put(e, ADD_LSL(r, r, 6, 0));
     if (!physical) {
@@ -3028,7 +3034,12 @@ static void emit_ool(Emit *e) {
             }
         } else if (o->kind == OOL_MSR) {
             put_helper(e, o->pc, o->insn, HV_OP_MSR);
-            put_exit(e, o->pc + 4);
+            if (o->plain == 1) {
+                put(e, B_OP);
+                plink(e, e->n - 1, 1, o->join, o->cold);
+            } else {
+                put_exit(e, o->pc + 4);
+            }
         } else {
             uint32_t op = o->kind == OOL_SYS ? HV_OP_SYS
                         : o->kind == OOL_MRS ? HV_OP_MRS
