@@ -23,6 +23,10 @@ void hv_window_free_percpu(struct HvPerCpu *pc); /* clear per-CPU pointer on mac
 /* Process switch: hit an ASID-pinned pool window, detach on dummy TTBR0, or claim LRU idle window. */
 void hv_window_switch(HvCpu *cpu, uint64_t old_ttbr0, uint64_t new_ttbr0, int new_is_real,
                       uint64_t keep_src_ttbr0, uint64_t keep_lo, const uint64_t *keep_mask, uint32_t nchunks);
+/* Fast zero-syscall window helpers for hv_fast_el_helper (no NEON save/restore).
+   Return 1 if handled without syscalls, 0 if caller must fall back to full helper. */
+int hv_window_switch_fast(HvCpu *cpu, uint64_t new_ttbr0, int new_is_real);
+int hv_window_try_drop_fast(HvCpu *cpu, uint64_t va, uint64_t len, int asid);
 void hv_window_drop_all(HvCpu *cpu);
 void hv_window_drop_asid(HvCpu *cpu, int asid); /* asid < 0: all windows */
 /* Every page but those in the 32 MB chunks set in keep (bit c: lo + c * 32 MB), as a process switch keeps them. */

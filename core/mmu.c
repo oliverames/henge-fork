@@ -1091,14 +1091,21 @@ void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
    not every entry of the address space (macOS 27 sends tens of thousands a second, and each made a
    process refill its whole TLB the next time it ran). Last-level TLBIs (leaf != 0) cannot invalidate
    L2 table descriptors so they preserve the WalkCache. */
-void hv_tlb_flush_va_page_leaf(HvCpu *cpu, uint64_t va, int asid, int leaf) {
+static void tlb_flush_va_page_leaf_impl(HvCpu *cpu, uint64_t va, int asid, int leaf, int drop_win) {
     if (!leaf) wc_drop_va(cpu, va);
     int kernel = (va >> 55) & 1;
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     hv_ijc_drop_va(cpu, va, asid);
-    if (!kernel && cpu->pc_state) stash_drop_va(cpu->pc_state, va, asid), hv_window_drop_range_asid(cpu, va, 1, asid);
+    if (!kernel && cpu->pc_state) {
+        stash_drop_va(cpu->pc_state, va, asid);
+        if (drop_win) hv_window_drop_range_asid(cpu, va, 1, asid);
+    }
     sp_tlb_clear_va(cpu, va, kernel);
     tlb_empty_va_tables(cpu, idx, kernel);
+}
+
+void hv_tlb_flush_va_page_leaf(HvCpu *cpu, uint64_t va, int asid, int leaf) {
+    tlb_flush_va_page_leaf_impl(cpu, va, asid, leaf, 1);
 }
 
 void hv_tlb_flush_va_page(HvCpu *cpu, uint64_t va, int asid) {
@@ -1107,14 +1114,14 @@ void hv_tlb_flush_va_page(HvCpu *cpu, uint64_t va, int asid) {
 
 /* Small-range TLBI: one coalesced stash/window range drop instead of wiping the whole stash and
    calling mmap per page. */
-void hv_tlb_flush_va_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid, int leaf) {
+static void tlb_flush_va_range_impl(HvCpu *cpu, uint64_t va, uint64_t len, int asid, int leaf, int drop_win) {
     int kernel = (va >> 55) & 1;
     uint64_t first = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
     uint64_t end = va + len;
     uint64_t npages = ((end - first) + PAGE_MASK) >> HV_TLB_PAGE_BITS;
     if (!kernel && cpu->pc_state) {
         stash_drop_range(cpu->pc_state, first, npages, asid);
-        if (hv_knob[HV_K_EL0WINDOW]) hv_window_drop_range_asid(cpu, first, npages << HV_TLB_PAGE_BITS, asid);
+        if (drop_win && hv_knob[HV_K_EL0WINDOW]) hv_window_drop_range_asid(cpu, first, npages << HV_TLB_PAGE_BITS, asid);
     }
     sp_tlb_clear_range(cpu, first, npages << HV_TLB_PAGE_BITS, kernel);
     if (!leaf) wc_drop_range(cpu, first, npages << HV_TLB_PAGE_BITS, kernel);
@@ -1122,6 +1129,10 @@ void hv_tlb_flush_va_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid, int 
         hv_ijc_drop_va(cpu, p, asid);
         tlb_empty_va_tables(cpu, (uint32_t)(p >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), kernel);
     }
+}
+
+void hv_tlb_flush_va_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid, int leaf) {
+    tlb_flush_va_range_impl(cpu, va, len, asid, leaf, 1);
 }
 
 void hv_tlb_flush_asid(HvCpu *cpu, uint16_t asid) {
@@ -1500,7 +1511,7 @@ static int ijc_fills_elsewhere(HvCpu *target, uint32_t c1, uint32_t c2, uint64_t
     return 1;
 }
 
-int hv_tlbi_drop_remote_va_leaf(HvCpu *target, uint64_t va, int asid, int leaf) {
+static int tlbi_drop_remote_va_leaf_impl(HvCpu *target, uint64_t va, int asid, int leaf, int drop_win) {
     HvPerCpu *p = target->pc_state;
     int kernel = (va >> 55) & 1;
     uint32_t s1 = __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST);
@@ -1528,7 +1539,7 @@ int hv_tlbi_drop_remote_va_leaf(HvCpu *target, uint64_t va, int asid, int leaf) 
        is valid, under the window lock, so a map that read the slot before this is undone here, and one after sees
        it gone. The initiator already dropped matching pool windows; here we drop target's attached window to close
        any race before target's slots were cleared. */
-    if (!kernel) hv_window_drop_range_cpu(target, va, 1, asid);
+    if (!kernel && drop_win) hv_window_drop_range_cpu(target, va, 1, asid);
     /* Its cached branch targets in the page too: a cache fill checks the TLB
        entry first (hv_ijc_fill_checked), so one after this sees it gone, and one
        during it changed ijc_seq. */
@@ -1542,6 +1553,10 @@ int hv_tlbi_drop_remote_va_leaf(HvCpu *target, uint64_t va, int asid, int leaf) 
         hv_cpu_kick(target);
     }
     return ok;
+}
+
+int hv_tlbi_drop_remote_va_leaf(HvCpu *target, uint64_t va, int asid, int leaf) {
+    return tlbi_drop_remote_va_leaf_impl(target, va, asid, leaf, 1);
 }
 
 int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
@@ -1594,7 +1609,7 @@ int hv_tlbi_drop_remote_asid(HvCpu *target, uint16_t asid) {
 /* hv_tlbi_drop_remote_va for npages pages from va at once (big range TLBIs, HV_RANGE_DROP): one pass over the
    stashes instead of one per page, then each page's TLB slots and cached branch targets, all inside one
    walk_seq/ijc_seq window. Same answers: 1 done, 0 raced (try again), -1 only the target can do it. */
-int hv_tlbi_drop_remote_range_leaf(HvCpu *target, uint64_t va, uint64_t npages, int asid, int leaf) {
+static int tlbi_drop_remote_range_leaf_impl(HvCpu *target, uint64_t va, uint64_t npages, int asid, int leaf, int drop_win) {
     HvPerCpu *p = target->pc_state;
     int kernel = (va >> 55) & 1;
     uint32_t s1 = __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST);
@@ -1623,7 +1638,7 @@ int hv_tlbi_drop_remote_range_leaf(HvCpu *target, uint64_t va, uint64_t npages, 
     }
     sp_tlb_clear_range(target, va, npages << HV_TLB_PAGE_BITS, kernel);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (!kernel) hv_window_drop_range_cpu(target, va, npages << HV_TLB_PAGE_BITS, asid); /* after the slots, as for one page */
+    if (!kernel && drop_win) hv_window_drop_range_cpu(target, va, npages << HV_TLB_PAGE_BITS, asid); /* after the slots, as for one page */
     if (!kernel && asid >= 0 && npages >= 64 && p->cid_chunks) {
         HvMachine *m = target->m;
         int cur = current_asid(target);
@@ -1686,6 +1701,10 @@ int hv_tlbi_drop_remote_range_leaf(HvCpu *target, uint64_t va, uint64_t npages, 
         hv_cpu_kick(target);
     }
     return ok;
+}
+
+int hv_tlbi_drop_remote_range_leaf(HvCpu *target, uint64_t va, uint64_t npages, int asid, int leaf) {
+    return tlbi_drop_remote_range_leaf_impl(target, va, npages, asid, leaf, 1);
 }
 
 int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int asid) {
@@ -2447,6 +2466,8 @@ static void fast_gic_update_local_self(HvGic *g, HvCpu *cpu, int c) {
      0   : not handled (caller falls back to full hv_helper)
      2   : exception/ERET taken, fast resume refused (caller saves remaining regs and exits to dispatcher)
      >=4 : resume directly into target block or cpu->helper_ret (bit 0 = caller must run ISB) */
+static void tlb_switch_user_impl(HvCpu *cpu, uint64_t old, uint64_t now, int win_done);
+
 HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, uint64_t xt) {
     const HvHelperInfo *info = (const HvHelperInfo *)info_ptr;
     HvMachine *m = cpu->m;
@@ -2605,16 +2626,24 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
         }
         /* TTBR0_EL1 (S3_0_C2_C0_0): process switch without saving/restoring NEON q0..q31. */
         if (reg != (3u << 14 | 0u << 11 | 2u << 7 | 0u << 3 | 0u)) return 0;
-        if (hv_knob[HV_K_EL0WINDOW] || hv_knob[HV_K_SHAREDKEEP] >= 2 || hv_knob[HV_K_NOSTASH] ||
+        if (hv_knob[HV_K_SHAREDKEEP] >= 2 || hv_knob[HV_K_NOSTASH] ||
             current_asid(cpu) < 0 || m->watch_va || m->watch_pa ||
             __atomic_load_n(&cpu->next_ret_cid, __ATOMIC_RELAXED) >= 0xeff0u || cpu->next_cid >= 0xeff0u)
             return 0;
         uint64_t v = xt;
         uint64_t old = cpu->ttbr0_el1;
         if (old != v) {
+            int win_done = 0;
+            if (hv_knob[HV_K_EL0WINDOW]) {
+                uint64_t tmp_a = 0;
+                int new_is_real = granule_bits((cpu->tcr_el1 >> 14) & 3, 0) == 14
+                                ? (user_l2_table(cpu, v, &tmp_a) != 0) : (v != 0);
+                if (!hv_window_switch_fast(cpu, v, new_is_real)) return 0;
+                win_done = 1;
+            }
             uint64_t now = fast_host_now();
             if (now != ~0ull) cpu->ttbr0_changed_at = now;
-            hv_tlb_switch_user(cpu, old, v);
+            tlb_switch_user_impl(cpu, old, v, win_done);
             hv_ijc_switch(cpu);
         }
         if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
@@ -2647,9 +2676,11 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             return cpu->helper_ret;
         }
         /* Fast single-page TLBI VAE1/VALE1/VAE1IS/VALE1IS (asid >= 0 so ijc_drop_va never calls memset/reset). */
-        if (crn == 8 && op1 == 0 && (crm == 1 || crm == 3 || crm == 7) && (op2 == 1 || op2 == 5) && !hv_knob[HV_K_EL0WINDOW]) {
+        if (crn == 8 && op1 == 0 && (crm == 1 || crm == 3 || crm == 7) && (op2 == 1 || op2 == 5)) {
             uint64_t va = (uint64_t)((int64_t)((xt & 0xfffffffffffull) << 20) >> 8);
             int kernel = (int)((va >> 55) & 1);
+            int asid = (int)(xt >> 48);
+            if (!kernel && hv_knob[HV_K_EL0WINDOW] && !hv_window_try_drop_fast(cpu, va, 1, asid)) return 0;
             /* If TLBI hits the page currently executing, or ret_salt is about to wrap (which calls memset), fall back. */
             if ((va & 0x00ffffffffffc000ull) == (info->pc & 0x00ffffffffffc000ull)) return 0;
             if ((kernel ? (cpu->ret_salt[1].v >> 48) : __atomic_load_n(&cpu->next_ret_cid, __ATOMIC_RELAXED)) >= 0xeff0u) return 0;
@@ -2657,25 +2688,26 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
                 (((va & 0x00ffffffffffffffull) - SHARED_LO) >> 25) < SHARED_CHUNKS &&
                 ucode_has(cpu->pc_state, cpu->pc_state->shared_ijc_cid, va))
                 return 0;
-            int asid = (int)(xt >> 48);
             int leaf = op2 == 5;
             if ((crm == 1 || crm == 3) && m->ncpus > 1) {
                 for (int i = 0; i < m->ncpus; i++) {
                     HvCpu *c = m->cpus[i];
                     if (!c || c == cpu) continue;
                     int r = 0;
-                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_va_leaf(c, va, asid, leaf)) == 0; t++)
+                    for (int t = 0; t < 4 && (r = tlbi_drop_remote_va_leaf_impl(c, va, asid, leaf, 0)) == 0; t++)
                         for (int s = 0; s < 64; s++) __asm__ volatile("yield");
                     if (r != 1) return 0; /* rare race or fallback: let full hv_helper post and wait */
                 }
+                /* Re-check after clearing remote TLB slots so any concurrent fault that mapped va is caught. */
+                if (!kernel && hv_knob[HV_K_EL0WINDOW] && !hv_window_try_drop_fast(cpu, va, 1, asid)) return 0;
             }
-            hv_tlb_flush_va_page_leaf(cpu, va, asid, leaf);
+            tlb_flush_va_page_leaf_impl(cpu, va, asid, leaf, 0);
             m->stats.tlb_flushes++;
             if (m->stats_interval) m->stats.helper[HV_OP_SYS]++;
             return cpu->helper_ret;
         }
         /* Fast range TLBI RVAE1/RVALE1/RVAE1IS/RVALE1IS (up to 256 pages, asid >= 0). */
-        if (crn == 8 && op1 == 0 && (crm == 2 || crm == 5 || crm == 6) && (op2 == 1 || op2 == 5) && !hv_knob[HV_K_EL0WINDOW]) {
+        if (crn == 8 && op1 == 0 && (crm == 2 || crm == 5 || crm == 6) && (op2 == 1 || op2 == 5)) {
             uint32_t tg = (uint32_t)((xt >> 46) & 3u);
             int shift = tg == 1 ? 12 : tg == 2 ? 14 : tg == 3 ? 16 : 0;
             if (!shift) return 0;
@@ -2684,6 +2716,8 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             if (len > (256ull << HV_TLB_PAGE_BITS)) return 0;
             uint64_t va = (uint64_t)((int64_t)((xt & 0x1fffffffffull) << (64 - 37)) >> (64 - 37 - shift));
             int kernel = (int)((va >> 55) & 1);
+            int asid = (int)(xt >> 48);
+            if (!kernel && hv_knob[HV_K_EL0WINDOW] && !hv_window_try_drop_fast(cpu, va, len, asid)) return 0;
             uint64_t pc_page = info->pc & 0x00ffffffffffc000ull;
             uint64_t first = va & 0x00ffffffffffc000ull;
             uint64_t end = (va + len - 1) & 0x00ffffffffffc000ull;
@@ -2697,7 +2731,6 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
                 for (uint64_t c = c0; c <= c1; c++)
                     if ((cpu->pc_state->shared_ijc_cached[c >> 6] >> (c & 63)) & 1u) return 0;
             }
-            int asid = (int)(xt >> 48);
             int leaf = op2 == 5;
             uint64_t npages = (((va + len) - (va & ~PAGE_MASK)) + PAGE_MASK) >> HV_TLB_PAGE_BITS;
             if ((crm == 2 || crm == 5) && m->ncpus > 1) {
@@ -2705,12 +2738,13 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
                     HvCpu *c = m->cpus[i];
                     if (!c || c == cpu) continue;
                     int r = 0;
-                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_range_leaf(c, va & ~PAGE_MASK, npages, asid, leaf)) == 0; t++)
+                    for (int t = 0; t < 4 && (r = tlbi_drop_remote_range_leaf_impl(c, va & ~PAGE_MASK, npages, asid, leaf, 0)) == 0; t++)
                         for (int s = 0; s < 64; s++) __asm__ volatile("yield");
                     if (r != 1) return 0;
                 }
+                if (!kernel && hv_knob[HV_K_EL0WINDOW] && !hv_window_try_drop_fast(cpu, va, len, asid)) return 0;
             }
-            hv_tlb_flush_va_range(cpu, va, len, asid, leaf);
+            tlb_flush_va_range_impl(cpu, va, len, asid, leaf, 0);
             m->stats.tlb_flushes++;
             if (m->stats_interval) m->stats.helper[HV_OP_SYS]++;
             return cpu->helper_ret;
@@ -3383,7 +3417,7 @@ static void shared_ijc_on_switch(HvCpu *cpu, uint64_t old, uint64_t to_l2, uint6
 /* TTBR0 went from old to now (a process switch): keep old's user entries
    aside, drop them from the TLB, and bring back now's if they were kept and no
    TLBI touched them since. */
-void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
+static void tlb_switch_user_impl(HvCpu *cpu, uint64_t old, uint64_t now, int win_done) {
     HvPerCpu *p = cpu->pc_state;
     HvMachine *m = cpu->m;
     if (old == now) return; /* the same address space: a TLB tagged by ASID would keep everything too */
@@ -3511,7 +3545,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     }
     if (s) s->n = k;
     int new_is_real = granule_bits((cpu->tcr_el1 >> 14) & 3, 0) == 14 ? (tn_l2 != 0) : (now != 0);
-    if (hv_window_enabled())
+    if (!win_done && hv_window_enabled())
         hv_window_switch(cpu, old, now, new_is_real, keep_src_ttbr0, SHARED_LO, keeping ? keep : NULL, SHARED_CHUNKS);
     if (keeping && m->stats_interval) m->stats.shared_keeps++, m->stats.shared_kept += nkept;
 
@@ -3560,4 +3594,8 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
         if (m->stats_interval) m->stats.shared_bad++;
         hv_tlb_flush_user(cpu);
     }
+}
+
+void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
+    tlb_switch_user_impl(cpu, old, now, 0);
 }

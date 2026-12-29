@@ -324,8 +324,9 @@ int hv_window_reserve(HvMachine *m, int ncpus) {
     pool->size = size;
     int want = pool_target_count(size, ncpus);
     /* Hold a temporary VA headroom guard while reserving windows so Metal/iOS allocators never starve.
-       6 GB lets iPhone Duo's split 40+20+16.5 GB extended-VA map fit 3 x 16 GB or 6-7 x 8 GB windows. */
-    uint64_t headroom = size >= (32ull << 30) ? (8ull << 30) : size >= (8ull << 30) ? (6ull << 30) : (2ull << 30);
+       Guest RAM is already mapped before hv_window_reserve, so 4 GB headroom lets iPhone Duo's
+       extended-VA map fit 3 x 16 GB or 6 x 8 GB windows safely alongside Metal. */
+    uint64_t headroom = size >= (32ull << 30) ? (8ull << 30) : size >= (8ull << 30) ? (4ull << 30) : (2ull << 30);
     void *guard = mmap(NULL, headroom, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (guard == MAP_FAILED && headroom > (2ull << 30)) {
         headroom = 2ull << 30;
@@ -432,6 +433,120 @@ void hv_window_detach(HvCpu *cpu) {
         cpu->pc_state->win = NULL;
     }
     cpu->win_base = 0;
+}
+
+/* Zero-syscall window switch for hv_fast_el_helper (no NEON save/restore):
+   performs the switch under pool_lock for dummy TTBR0, same TTBR0, pool HIT,
+   empty idle slot (n == 0), or all-busy fallback. Returns 0 without mutating
+   state if eviction requires mmap unmaps (caller falls back to full helper). */
+int hv_window_switch_fast(HvCpu *cpu, uint64_t new_ttbr0, int new_is_real) {
+    HvWindowPool *pool = (cpu && cpu->m && cpu->pc_state) ? cpu->m->win_pool : NULL;
+    if (!pool) return 1;
+    HvMachine *m = cpu->m;
+    pool_lock(pool);
+    HvWindow *cur = cpu->pc_state->win;
+    if (!new_is_real) {
+        if (cur) {
+            if (cur->refcount) cur->refcount--;
+            cur->last_used = ++pool->clock;
+            __atomic_store_n(&cpu->pc_state->win, NULL, __ATOMIC_RELEASE);
+        }
+        cpu->win_base = HV_WINDOW_DUMMY_BASE;
+        pool_unlock(pool);
+        return 1;
+    }
+    if (cur && cur->ttbr0 == new_ttbr0) {
+        cur->last_used = ++pool->clock;
+        cpu->win_base = win_base_for(cur);
+        if (m->stats_interval) m->stats.win_switches++, m->stats.win_pool_hits++;
+        pool_unlock(pool);
+        return 1;
+    }
+    if (new_ttbr0) {
+        for (int i = 0; i < pool->nwin; i++) {
+            HvWindow *w = pool->win[i];
+            if (w->ttbr0 == new_ttbr0) {
+                if (cur) {
+                    if (cur->refcount) cur->refcount--;
+                    cur->last_used = ++pool->clock;
+                }
+                w->refcount++;
+                w->last_used = ++pool->clock;
+                __atomic_store_n(&cpu->pc_state->win, w, __ATOMIC_RELEASE);
+                cpu->win_base = win_base_for(w);
+                if (m->stats_interval) m->stats.win_switches++, m->stats.win_pool_hits++;
+                pool_unlock(pool);
+                return 1;
+            }
+        }
+    }
+    /* Check LRU idle victim without mutating cur first: only handle fast if empty or none idle. */
+    HvWindow *victim = NULL;
+    for (int i = 0; i < pool->nwin; i++) {
+        HvWindow *w = pool->win[i];
+        if (w == cur) {
+            if (w->refcount > 1) continue; /* still pinned by another vCPU after we detach */
+        } else if (w->refcount != 0) {
+            continue;
+        }
+        if (!victim || (victim->ttbr0 != 0 && (w->ttbr0 == 0 || w->last_used < victim->last_used))) victim = w;
+    }
+    if (!victim) {
+        if (cur) {
+            if (cur->refcount) cur->refcount--;
+            cur->last_used = ++pool->clock;
+            __atomic_store_n(&cpu->pc_state->win, NULL, __ATOMIC_RELEASE);
+        }
+        cpu->win_base = HV_WINDOW_DUMMY_BASE;
+        if (m->stats_interval) m->stats.win_switches++, m->stats.win_pool_misses++;
+        pool_unlock(pool);
+        return 1;
+    }
+    if (victim->n != 0) {
+        pool_unlock(pool);
+        return 0; /* eviction needs mmap unmaps: fall back to full helper with NEON saved */
+    }
+    if (cur) {
+        if (cur->refcount) cur->refcount--;
+        cur->last_used = ++pool->clock;
+    }
+    win_lock(victim);
+    if (victim->n != 0) {
+        /* Should never happen since victim was idle (refcount == 0), but stay strictly safe. */
+        win_unlock(victim);
+        if (cur) cur->refcount++;
+        pool_unlock(pool);
+        return 0;
+    }
+    __atomic_store_n(&victim->ttbr0, new_ttbr0, __ATOMIC_RELEASE);
+    victim->refcount = 1;
+    victim->last_used = ++pool->clock;
+    win_unlock(victim);
+    __atomic_store_n(&cpu->pc_state->win, victim, __ATOMIC_RELEASE);
+    cpu->win_base = win_base_for(victim);
+    if (m->stats_interval) m->stats.win_switches++, m->stats.win_pool_misses++;
+    pool_unlock(pool);
+    return 1;
+}
+
+int hv_window_try_drop_fast(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
+    HvWindowPool *pool = (cpu && cpu->m) ? cpu->m->win_pool : NULL;
+    if (!pool || !len) return 1;
+    uint64_t lo = va & 0x00ffffffffffffffull;
+    if (lo >= pool->va_lo + pool->size) return 1;
+    uint64_t end = len >= (pool->va_lo + pool->size) - lo ? (pool->va_lo + pool->size) : lo + len;
+    if (end <= pool->va_lo) return 1;
+    if (len > WPAGE) return 0; /* multi-page range inside window: let full helper handle mmap unmaps */
+    if (asid >= 0 && ((cpu->tcr_el1 >> 22) & 1)) asid = -1;
+    uint64_t pg = lo & ~(WPAGE - 1);
+    for (int i = 0; i < pool->nwin; i++) {
+        HvWindow *w = pool->win[i];
+        win_lock(w);
+        int hit = (asid < 0 || !w->ttbr0 || (int)(w->ttbr0 >> 48) == asid) && w->n && find(w, pg) >= 0;
+        win_unlock(w);
+        if (hit) return 0;
+    }
+    return 1;
 }
 
 void hv_window_switch(HvCpu *cpu, uint64_t old_ttbr0, uint64_t new_ttbr0, int new_is_real,

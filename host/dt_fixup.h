@@ -41,9 +41,11 @@ void hv_dt_fixup_poll(void);
    Returns 1 if it took the address (a valid tree is there). */
 int hv_dt_fixup_tree(uint64_t offset, uint64_t len);
 /* The guest's GPU has drawn: the kernel has the tree in its registry now.
-   Logs what became of the rewrite. Does not wait for the scan thread, so it is
-   safe on a guest CPU thread. */
+   Logs what became of the rewrite and waits for the scan thread. */
 void hv_dt_fixup_stop(void);
+/* Non-blocking stop for a guest CPU thread holding dev_mu: clears active so the
+   scan thread exits within one 4 MB chunk and logs on exit; teardown calls join(). */
+void hv_dt_fixup_signal_stop(void);
 /* Stops the scan and waits for its thread to exit. Call before guest RAM is
    freed (machine teardown); hv_dt_fixup_start calls it too, so a new machine
    never shares state with an old scan. */

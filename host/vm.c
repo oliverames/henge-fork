@@ -171,7 +171,7 @@ static void board_poll(void) {
         /* The identity scan runs on its own thread (dt_fixup.c). Once the guest's
            GPU has drawn, the kernel has the tree in its registry: stop. */
         if (hv_vm_gpu_frames() > 0) {
-            hv_dt_fixup_stop();
+            hv_dt_fixup_signal_stop();
             dt_fixup_on = 0;
         }
     }
@@ -342,7 +342,6 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     m.gen_checks = getenv("HV_JIT_POISON") != NULL;
     if (getenv("HV_SLOW_MEM")) m.slow_mem = 1; /* debugging: every load and store through the helper */
     ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
-    hv_window_reserve(&m, ncpus); /* HV_EL0_WINDOW: before any CPU resets (each takes its window then) */
     m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK"); /* debugging: one CPU in guest code at a time */
     uint8_t mac[6];
     if (c->has_mac_en0) memcpy(mac, c->mac_en0, 6);
@@ -375,6 +374,8 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     }
     if (hv_vmapple_create(&board, &m, cpus, (c->ram_mb ? c->ram_mb : 2048) << 20, &disk, &aux, &cfg, mac) != 0)
         return fail(err, errlen, "Cannot build the machine (not enough memory for the guest's RAM?).");
+    /* Reserve EL0 windows AFTER guest RAM is mapped so large pools never starve ram.tmp's 8 GB VA slot. */
+    hv_window_reserve(&m, ncpus);
     if (hv_vmapple_load_rom(&board, c->rom) != 0) return fail(err, errlen, "Cannot read the ROM (AVPBooter.vmapple2.bin).");
     hv_vmapple_reset_cpu(&board);
     int account_compat = c->account_compat && !c->installer;
