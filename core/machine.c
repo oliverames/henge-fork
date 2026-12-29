@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "mmu.h"
 #include "sysreg.h"
@@ -189,6 +190,20 @@ static int init_rest(HvMachine *m) {
         !m->slot_xnext || !m->slot_xprev || !m->slot_tseg || !m->slot_tprev || !m->slot_tnext) return -1;
     /* Per-CPU IJC, ucode, cid_chunks, and TLB stashes are allocated lazily in hv_cpu_reset_index so unused
        slots out of HV_MAX_CPUS=8 consume zero memory (~140-210 MiB saved on 2-4 vCPU iPhone Duo configs). */
+    m->wft_nchunks = (uint32_t)(m->jit.capacity >> HV_WFT_CHUNK_SHIFT);
+    if (m->wft_nchunks > 0 && (!m->jit.seg_words || (m->jit.seg_words & (HV_WFT_CHUNK_WORDS - 1)) == 0)) {
+        size_t wft_bytes = (size_t)m->wft_nchunks * HV_WFT_CHUNK_CAP * sizeof *m->wft_base;
+        void *wb = mmap(NULL, wft_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        uint32_t *wl = wb != MAP_FAILED ? calloc(m->wft_nchunks, sizeof *m->wft_len) : NULL;
+        if (wb != MAP_FAILED && wl) {
+            m->wft_base = wb;
+            m->wft_len = wl;
+            m->wft_enabled = 1;
+        } else {
+            if (wb != MAP_FAILED) munmap(wb, wft_bytes);
+            free(wl);
+        }
+    }
     hv_tpl_init(m, bytes);
     return 0;
 }
@@ -502,6 +517,8 @@ void hv_machine_free(HvMachine *m) {
     free(m->hash_seen);
     for (int i = 0; i < HV_JIT_MAX_SEGS; i++) free(m->seg_slots[i]);
     hv_tpl_free(m);
+    if (m->wft_base) munmap(m->wft_base, (size_t)m->wft_nchunks * HV_WFT_CHUNK_CAP * sizeof *m->wft_base);
+    free(m->wft_len);
     hv_window_pool_free(m);
     for (int i = 0; i < HV_MAX_CPUS; i++) {
         hv_window_free_percpu(&m->percpu[i]);

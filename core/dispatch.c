@@ -74,6 +74,9 @@ void hv_flush_blocks(HvMachine *m) {
     hv_jit_reset(&m->jit);
     m->jit.limit = hv_knob[HV_K_JITCAP] > 0 ? ((size_t)hv_knob[HV_K_JITCAP] << 20) / sizeof(uint32_t) : 0; /* MB of it to use (testing) */
     hv_jit_ring(&m->jit, hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : 8); /* after the limit: segments of what is used */
+    if (m->wft_len) memset(m->wft_len, 0, (size_t)m->wft_nchunks * sizeof *m->wft_len);
+    m->wft_enabled = m->wft_base && m->wft_len && m->wft_nchunks > 0 &&
+                     (!m->jit.seg_words || (m->jit.seg_words & (HV_WFT_CHUNK_WORDS - 1)) == 0);
     /* HV_JIT_POISON: nothing old is left to run, so a stale pointer faults where it is used. */
     m->gen_checks = poison_on();
     if (m->gen_checks) hv_jit_poison(&m->jit, m->jit.base, m->jit.capacity);
@@ -131,6 +134,11 @@ void hv_evict_blocks(HvMachine *m) {
         m->seg_tchains[seg] = 0;
     }
     const uint32_t *lo = r->base + (size_t)seg * r->seg_words, *hi = lo + r->seg_words;
+    if (m->wft_len && (r->seg_words & (HV_WFT_CHUNK_WORDS - 1)) == 0) {
+        uint32_t c0 = (uint32_t)(((size_t)seg * r->seg_words) >> HV_WFT_CHUNK_SHIFT);
+        uint32_t c1 = (uint32_t)(((size_t)(seg + 1) * r->seg_words) >> HV_WFT_CHUNK_SHIFT);
+        for (uint32_t c = c0; c < c1 && c < m->wft_nchunks; c++) m->wft_len[c] = 0;
+    }
 #define GONE(p) ((const uint32_t *)(uintptr_t)(p) >= lo && (const uint32_t *)(uintptr_t)(p) < hi)
     m->stats.evictions++;
     if (m->stats_interval) reset_retrans();

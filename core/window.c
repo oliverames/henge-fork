@@ -2316,9 +2316,37 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
     ucontext_t *uc = ctx;
     uint64_t pc = uc->uc_mcontext->__ss.__pc;
     uint64_t rx = (uint64_t)(uintptr_t)m->jit.base;
-    if (pc - rx >= (uint64_t)m->jit.capacity * 4 || pc + 4 - rx >= (uint64_t)m->jit.capacity * 4) return 0;
-    uint32_t marker = *(const uint32_t *)(uintptr_t)(pc + 4);
-    if ((marker & 0x9f00001fu) != 0x1000001fu) return 0; /* ADR XZR, <the TLB path> */
+    if (pc - rx >= (uint64_t)m->jit.capacity * 4) return 0;
+    uint64_t tlb_path = 0;
+    int found_fault = 0;
+    if (m->wft_enabled) {
+        uint32_t woff = (uint32_t)((pc - rx) >> 2);
+        uint32_t cid = woff >> HV_WFT_CHUNK_SHIFT;
+        if (cid < m->wft_nchunks) {
+            uint32_t lo_off = woff & (HV_WFT_CHUNK_WORDS - 1u);
+            uint32_t len = __atomic_load_n(&m->wft_len[cid], __ATOMIC_ACQUIRE);
+            const struct HvWinFaultEnt *ents = m->wft_base + (size_t)cid * HV_WFT_CHUNK_CAP;
+            uint32_t lo = 0, hi = len;
+            while (lo < hi) {
+                uint32_t mid = lo + ((hi - lo) >> 1);
+                uint32_t f = ents[mid].fault_off;
+                if (f == lo_off) {
+                    tlb_path = rx + (((uint64_t)cid << HV_WFT_CHUNK_SHIFT) + ents[mid].tlb_off) * 4ull;
+                    found_fault = 1;
+                    break;
+                }
+                if (f < lo_off) lo = mid + 1u;
+                else hi = mid;
+            }
+        }
+    }
+    if (!found_fault) {
+        if (pc + 4 - rx >= (uint64_t)m->jit.capacity * 4) return 0;
+        uint32_t marker = *(const uint32_t *)(uintptr_t)(pc + 4);
+        if ((marker & 0x9f00001fu) != 0x1000001fu) return 0; /* ADR XZR, <the TLB path> */
+        int64_t off = (int64_t)((((uint64_t)marker >> 5 & 0x7ffff) << 2) | (marker >> 29 & 3)) << 43 >> 43;
+        tlb_path = pc + 4 + (uint64_t)off;
+    }
 
     /* O(1) CPU lookup from x14 (HvCpu * + HV_CPU_BASE, valid in JIT code) verified against m->cpus[cpu->index]. */
     uint64_t cpu_reg = uc->uc_mcontext->__ss.__x[14];
@@ -2326,9 +2354,6 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
     HvCpu *cpu = (HvCpu *)(uintptr_t)(cpu_reg - HV_CPU_BASE);
     uint32_t cidx = cpu->index;
     if (cidx >= HV_MAX_CPUS || cidx >= (uint32_t)m->ncpus || m->cpus[cidx] != cpu) return 0;
-
-    int64_t off = (int64_t)((((uint64_t)marker >> 5 & 0x7ffff) << 2) | (marker >> 29 & 3)) << 43 >> 43;
-    uint64_t tlb_path = pc + 4 + (uint64_t)off;
 
     /* Alignment faults (e.g. misaligned LDAR/STLR/LDAPR, ARM64 DFSC 0x21) cannot be fixed by mapping the page:
        fall back to cold TLB/emulate even if the host pointer came from a SW-TLB group shortcut. Do not check

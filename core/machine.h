@@ -369,6 +369,16 @@ typedef struct HvMachine {
     struct HvSharedWindow *swin;     /* HV_EL0_WINDOW=2: global 8 GB RO shared-dyld [6,14GB) window */
     struct HvKernelWindow *kwin;     /* HV_EL1_WINDOW: single machine-wide TTBR1 kernel direct RAM window */
     struct HvTplCache *tpl;        /* HV_PA_TPL: PA-keyed relocatable block template cache */
+    /* Per-1MB-chunk sorted fault table replacing hot inline `adr xzr, cold_full` markers (-12..16% hot L1i).
+       Each 1 MB JIT chunk is filled monotonically by one CPU thread; entries are written before publishing
+       wft_len[cid] (RELEASE) and binary-searched async-signal-safely in hv_window_signal (ACQUIRE). */
+#define HV_WFT_CHUNK_SHIFT 18u
+#define HV_WFT_CHUNK_WORDS (1u << HV_WFT_CHUNK_SHIFT)
+#define HV_WFT_CHUNK_CAP   32768u
+    struct HvWinFaultEnt { uint32_t fault_off, tlb_off; } *wft_base;
+    uint32_t *wft_len;
+    uint32_t wft_nchunks;
+    int wft_enabled;
     /* With more than one CPU, only the holder of this runs guest code (a fair
        ticket lock, handed over at every kick and while a CPU sleeps). */
     int big_lock_on;

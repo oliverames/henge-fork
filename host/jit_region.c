@@ -193,6 +193,8 @@ void hv_jit_reset(HvJitRegion *region) {
 void hv_jit_ring(HvJitRegion *region, uint32_t nseg) {
     if (nseg > HV_JIT_MAX_SEGS) nseg = HV_JIT_MAX_SEGS;
     size_t seg = nseg >= 2 ? (region_cap(region) / nseg) & ~(size_t)1 : 0;
+    /* Align >=1 MB segments to 1 MB (256K words) chunk boundaries so per-chunk fault tables stay 1:1. */
+    if (seg >= (256u * 1024)) seg &= ~((size_t)(256u * 1024) - 1);
     if (seg < 2048) seg = 0, nseg = 0; /* under 8 KB a segment holds too few blocks to be worth keeping the rest */
     region->seg_words = seg;
     region->nseg = nseg;

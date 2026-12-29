@@ -122,6 +122,8 @@ typedef struct {
     uint32_t nconst_tlb;
     struct { uint64_t got_va; uint16_t pool_idx, site_idx; } tpl_got[4];
     uint32_t ntpl_got;
+    struct { uint16_t hot_at, cold_at; } wft[MAX_RELS];
+    uint32_t nwft;
     uint8_t tpl_ok;
     uint8_t next_is_ret;
     int site_direct;    /* the exit just written needs nothing done before its B: no check, no restores */
@@ -2424,8 +2426,16 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         }
         uint8_t pre_dirty = e->rc_dirty;
         put(e, out);
-        uint32_t win_adr = 0;
-        if (grp->win) { /* adr xzr, cold_acc: fault handler maps cold RAM or jumps to helper fallback */
+        uint32_t win_adr = 0, wft_i = ~0u;
+        int wft_hot = grp->win && e->m && e->m->wft_enabled && !e->flat;
+        if (wft_hot) {
+            if (e->nwft < MAX_RELS) {
+                wft_i = e->nwft++;
+                e->wft[wft_i].hot_at = (uint16_t)(e->n - 1);
+            } else {
+                e->overflow = 1;
+            }
+        } else if (grp->win) { /* adr xzr, cold_acc: fault handler maps cold RAM or jumps to helper fallback */
             win_adr = e->n;
             put(e, 0x1000001fu);
         }
@@ -2440,7 +2450,11 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             uint32_t win_join_hot = e->n;
             cold_on(e);
             uint32_t cold_acc = e->n;
-            plink(e, win_adr, 0, cold_acc, 1);
+            if (wft_hot) {
+                if (wft_i != ~0u) e->wft[wft_i].cold_at = (uint16_t)cold_acc;
+            } else {
+                plink(e, win_adr, 0, cold_acc, 1);
+            }
             int keep_x15 = pinned && e->cur_i < grp->last;
             if (keep_x15) put(e, STR_X(15, HV_HOST_CPU, HV_CPU_SPILL(0)));
             for (int k = 0; k < 2; k++)
@@ -2615,7 +2629,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         else host = T;
     }
     int reg_offset = op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_LITERAL || op.kind == HV_MEM_LDRA;
-    uint32_t win_cbnz = ~0u, win_access = 0, win_adr = 0;
+    uint32_t win_cbnz = ~0u, win_access = 0, win_adr = 0, win_wft_i = ~0u;
+    int win_wft_hot = win && e->m && e->m->wft_enabled && !e->flat;
     int rm_uses_T = op.mode == HV_ADDR_REG && is_stolen(op.rm);
     int win_reused = win && had_win && T == 7 && !rm_uses_T;
     int win_cold_ok = win && (!rmw || (!is_stolen(op.rt) && !is_stolen(op.rs))) && T == 7 && host != 7 &&
@@ -2855,7 +2870,14 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         break;
     }
     put(e, out);
-    if (win) { /* adr xzr, Lfull_cold: executes as nothing; the fault handler reads where it points */
+    if (win_wft_hot) {
+        if (e->nwft < MAX_RELS) {
+            win_wft_i = e->nwft++;
+            e->wft[win_wft_i].hot_at = (uint16_t)(e->n - 1);
+        } else {
+            e->overflow = 1;
+        }
+    } else if (win) { /* adr xzr, Lfull_cold: executes as nothing; the fault handler reads where it points */
         win_adr = e->n;
         put(e, 0x1000001fu);
     }
@@ -2995,7 +3017,11 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         if (!use_swin && !use_win2 && !use_cold_win1 && win_cbnz != ~0u) {
             plink(e, win_cbnz, 0, cold_full, 1);
         }
-        plink(e, win_adr, 0, cold_full, 1);
+        if (win_wft_hot) {
+            if (win_wft_i != ~0u) e->wft[win_wft_i].cold_at = (uint16_t)cold_full;
+        } else {
+            plink(e, win_adr, 0, cold_full, 1);
+        }
         int32_t tlb = put_tlb_slot(e, T, U, addr, el_idx);
         put(e, LDP_X_S(U, T, T, tlb)); /* U = tag, T = addend */
         uint32_t tbz_at = 0;
@@ -3134,8 +3160,19 @@ static void translate_dc_zva(Emit *e, uint32_t insn, uint64_t pc) {
         if (!had_win) put(e, LDR_X(7, HV_HOST_CPU, zbase_off));
         put(e, ADD_LSL(15, 15, 7, 0));
         put(e, 0xd50b7420u | 15u); /* dc zva, x15 */
-        uint32_t win_adr = e->n;
-        put(e, 0x1000001fu); /* adr xzr, cold_sys */
+        uint32_t win_adr = 0, zva_wft_i = ~0u;
+        int zva_wft_hot = e->m && e->m->wft_enabled && !e->flat;
+        if (zva_wft_hot) {
+            if (e->nwft < MAX_RELS) {
+                zva_wft_i = e->nwft++;
+                e->wft[zva_wft_i].hot_at = (uint16_t)(e->n - 1);
+            } else {
+                e->overflow = 1;
+            }
+        } else {
+            win_adr = e->n;
+            put(e, 0x1000001fu); /* adr xzr, cold_sys */
+        }
         uint32_t join_hot = e->n;
         int restore_zva = e->cur_i < HV_MAX_BLOCK_INSNS && e->win_live_after[e->cur_i];
         cold_on(e);
@@ -3163,7 +3200,11 @@ static void translate_dc_zva(Emit *e, uint32_t insn, uint64_t pc) {
         } else {
             plink(e, win_cbnz, 0, cold_at, 1);
         }
-        plink(e, win_adr, 0, cold_at, 1);
+        if (zva_wft_hot) {
+            if (zva_wft_i != ~0u) e->wft[zva_wft_i].cold_at = (uint16_t)cold_at;
+        } else {
+            plink(e, win_adr, 0, cold_at, 1);
+        }
         put_helper(e, pc, insn, HV_OP_SYS);
         if (restore_zva) put(e, LDR_X(7, HV_HOST_CPU, zbase_off));
         put(e, B_OP);
@@ -5003,6 +5044,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->pin_win = 0;
     e->pin_grp2 = -1;
     e->ntpl_got = 0;
+    e->nwft = 0;
     e->dispatch_mask = 0;
     e->sp_derived_mask = (1u << 31) | (1u << 29);
     e->unroll_keep_win = 0;
@@ -5182,12 +5224,15 @@ static __thread struct {
     uint32_t *hot, *cold;
     uint32_t *islands;
     uint32_t seg, epoch;  /* the ring segment it is in, and that segment's epoch then (taken back since: gone) */
+    uint32_t cid;         /* 1 MB chunk index inside m->jit.base for m->wft_base */
 } chunk;
 
-static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_at, uint32_t **cold_at) {
+static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t need_wft, uint32_t **hot_at, uint32_t **cold_at) {
     uint64_t gen = __atomic_load_n(&m->jit_gen, __ATOMIC_ACQUIRE);
+    int wft_full = m->wft_enabled && chunk.hot && chunk.cid < m->wft_nchunks &&
+                   m->wft_len[chunk.cid] + need_wft > HV_WFT_CHUNK_CAP;
     if (chunk.m != m || chunk.gen != gen || !chunk.hot || (size_t)(chunk.cold - chunk.hot) < (size_t)hot + cold ||
-        (m->jit.seg_words && m->jit.seg_epoch[chunk.seg] != chunk.epoch)) {
+        wft_full || (m->jit.seg_words && m->jit.seg_epoch[chunk.seg] != chunk.epoch)) {
         size_t want = JIT_CHUNK_WORDS;
         if (want > m->jit.capacity) want = m->jit.capacity;
         if (m->jit.seg_words && want > m->jit.seg_words) want = m->jit.seg_words;
@@ -5199,6 +5244,7 @@ static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_
         }
         chunk.m = m, chunk.gen = gen, chunk.hot = p, chunk.cold = p + ((want + 1) & ~(size_t)1);
         chunk.islands = p;
+        chunk.cid = (uint32_t)((size_t)(p - m->jit.base) >> HV_WFT_CHUNK_SHIFT);
         hv_jit_write(&m->jit, p, islands, sizeof islands);
         hv_jit_finish(&m->jit, p, 2 * ISLANDS);
         chunk.hot += 2 * ISLANDS;
@@ -5214,6 +5260,21 @@ static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_
     return 0;
 }
 
+static void wft_publish(HvMachine *m, uint32_t *dst, uint32_t *cold, const Emit *e) {
+    if (!m->wft_enabled || e->flat || !e->nwft) return;
+    uint32_t cid = (uint32_t)((size_t)(dst - m->jit.base) >> HV_WFT_CHUNK_SHIFT);
+    if (cid >= m->wft_nchunks) return;
+    uint32_t len = m->wft_len[cid];
+    if (len + e->nwft > HV_WFT_CHUNK_CAP) return;
+    uint32_t *cbase = m->jit.base + ((size_t)cid << HV_WFT_CHUNK_SHIFT);
+    struct HvWinFaultEnt *ents = m->wft_base + (size_t)cid * HV_WFT_CHUNK_CAP;
+    for (uint32_t k = 0; k < e->nwft; k++) {
+        ents[len + k].fault_off = (uint32_t)((dst + e->wft[k].hot_at) - cbase);
+        ents[len + k].tlb_off = (uint32_t)((cold + e->wft[k].cold_at) - cbase);
+    }
+    __atomic_store_n(&m->wft_len[cid], len + e->nwft, __ATOMIC_RELEASE);
+}
+
 static HvRam *ram_of_host_tr(HvMachine *m, const uint8_t *host) {
     HvRam *mr = m->main_ram;
     if (mr && (uint64_t)(host - mr->host) < mr->size) return mr;
@@ -5226,7 +5287,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     Emit *e = &E;
     uint32_t pad = hv_knob[HV_K_TEST1] & ~1u; /* HV_K1: words of nothing after each block's hot part, to see what density is worth */
     uint32_t *dst, *cold;
-    if (chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold) != 0) return -1;
+    if (chunk_take(m, e->nhot + pad, e->ncold, e->nwft, &dst, &cold) != 0) return -1;
     e->place_seg = m->jit.seg_words ? chunk.seg : 0u;
     for (uint32_t k = 0; k < e->nrel; k++) {
         uint32_t at = e->rel[k].at, target = e->rel[k].target;
@@ -5312,6 +5373,8 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         hv_jit_write(&m->jit, cold, e->cold, e->pool_at * 4);
         hv_jit_write(&m->jit, cold + e->pool_at, e->pool, e->npool * 8);
     }
+    /* Publish fault-table entries (RELEASE) before making the new block's instructions visible. */
+    wft_publish(m, dst, cold, e);
     /* Invalidate only instruction words, skipping the trailing data literal pool. */
     hv_jit_finish2(&m->jit, dst, e->flat ? e->pool_at : e->nhot, e->flat ? NULL : cold, e->flat ? 0 : e->pool_at); /* one wait for both parts */
     b->code = dst;
@@ -5407,6 +5470,7 @@ typedef struct {
 typedef struct { uint32_t at; uint64_t ret; uint8_t cold, plus1; } HvTplCallHi;
 typedef struct { uint32_t at; uint64_t cva; uint8_t el_idx, reg; } HvTplConstTlb;
 typedef struct { uint64_t got_va; uint16_t pool_idx, site_idx; } HvTplGot;
+typedef struct { uint16_t hot_at, cold_at; } HvTplWft;
 
 typedef struct {
     uint64_t va;
@@ -5416,7 +5480,7 @@ typedef struct {
     uint32_t ninsns;
     uint32_t nhot, pool_at, ncold;
     uint16_t npool, nrel, nisl, nback, nsite, ncall_hi;
-    uint16_t nconst_tlb, ntpl_got;
+    uint16_t nconst_tlb, ntpl_got, nwft;
 } HvTplHdr;
 
 typedef struct {
@@ -5510,7 +5574,7 @@ void hv_tpl_record(HvMachine *m, const HvBlock *b) {
     HvTplCache *c = m->tpl;
     if (!c || !e->tpl_ok || e->flat || e->overflow) return;
     if (e->nhot > 2048 || e->pool_at > 2048 || e->npool > 256 || e->nrel > 512 ||
-        e->nisl > 256 || e->nback > 128 || e->nsite > 64 || e->ncall_hi > 64 || e->nconst_tlb > 64)
+        e->nisl > 256 || e->nback > 128 || e->nsite > 64 || e->ncall_hi > 64 || e->nconst_tlb > 64 || e->nwft > 512)
         return;
     uint32_t vm_words = (e->npool + 63u) >> 6;
     size_t sz = sizeof(HvTplHdr);
@@ -5526,6 +5590,7 @@ void hv_tpl_record(HvMachine *m, const HvBlock *b) {
     sz += (size_t)e->nrel * sizeof(HvTplRel);
     sz += (size_t)e->nisl * sizeof(HvTplIsl);
     sz += (size_t)e->nback * sizeof(HvTplBack);
+    sz += (size_t)e->nwft * sizeof(HvTplWft);
     sz = tpl_align8(sz);
     if (sz > c->slab_cap) return;
 
@@ -5570,6 +5635,7 @@ void hv_tpl_record(HvMachine *m, const HvBlock *b) {
         .ncall_hi = (uint16_t)e->ncall_hi,
         .nconst_tlb = (uint16_t)e->nconst_tlb,
         .ntpl_got = (uint16_t)e->ntpl_got,
+        .nwft = (uint16_t)e->nwft,
     };
     memcpy(p, &hdr, sizeof hdr);
     p += sizeof hdr;
@@ -5636,6 +5702,11 @@ void hv_tpl_record(HvMachine *m, const HvBlock *b) {
         HvTplBack tb = {e->back[k].at, e->back[k].join, e->back[k].cold};
         memcpy(p, &tb, sizeof tb);
         p += sizeof tb;
+    }
+    for (uint32_t k = 0; k < e->nwft; k++) {
+        HvTplWft tw = {e->wft[k].hot_at, e->wft[k].cold_at};
+        memcpy(p, &tw, sizeof tw);
+        p += sizeof tw;
     }
 
     HvTplEnt *w0 = &c->sets[(size_t)set * 2u];
@@ -5778,6 +5849,13 @@ static int tpl_try_clone_inner(HvMachine *m, HvBlock *b, uint32_t max_hot, uint3
         e->back[k].join = tb.join;
         e->back[k].cold = tb.cold;
     }
+    for (uint32_t k = 0; k < hdr.nwft; k++) {
+        HvTplWft tw;
+        memcpy(&tw, p, sizeof tw);
+        p += sizeof tw;
+        e->wft[k].hot_at = tw.hot_at;
+        e->wft[k].cold_at = tw.cold_at;
+    }
     pthread_mutex_unlock(&c->mu);
 
     e->flat = 0;
@@ -5803,6 +5881,7 @@ static int tpl_try_clone_inner(HvMachine *m, HvBlock *b, uint32_t max_hot, uint3
     e->ncall_hi = hdr.ncall_hi;
     e->nconst_tlb = hdr.nconst_tlb;
     e->ntpl_got = hdr.ntpl_got;
+    e->nwft = hdr.nwft;
 
     uint64_t delta = b->va - hdr.va;
     if (hdr.win_cva_min <= hdr.win_cva_max) {
@@ -6009,6 +6088,7 @@ int hv_tpl_plan_batch(HvMachine *m, uint64_t va0, uint64_t pa0, uint32_t flags, 
     out->n = 1;
     out->total_hot = hdr0.nhot;
     out->total_cold = hdr0.ncold;
+    out->total_wft = hdr0.nwft;
 
     if (!hv_knob[HV_K_TEST1]) {
         for (uint32_t qi = 0; qi < out->n && out->n < HV_TPL_BATCH_MAX; qi++) {
@@ -6061,6 +6141,7 @@ int hv_tpl_plan_batch(HvMachine *m, uint64_t va0, uint64_t pa0, uint32_t flags, 
                 ents[idx] = thit;
                 out->total_hot += thdr.nhot;
                 out->total_cold += thdr.ncold;
+                out->total_wft += thdr.nwft;
             }
         }
     }
@@ -6070,7 +6151,7 @@ int hv_tpl_plan_batch(HvMachine *m, uint64_t va0, uint64_t pa0, uint32_t flags, 
 
 int hv_translate_batch_reserve(HvMachine *m, HvTplBatch *batch) {
     BS.n = 0;
-    if (chunk_take(m, batch->total_hot, batch->total_cold, &batch->hot_base, &batch->cold_base) != 0) return -1;
+    if (chunk_take(m, batch->total_hot, batch->total_cold, batch->total_wft, &batch->hot_base, &batch->cold_base) != 0) return -1;
     batch->seg = m->jit.seg_words ? chunk.seg : 0u;
     uint32_t *hp = batch->hot_base;
     uint32_t *cp = batch->cold_base;
@@ -6167,6 +6248,7 @@ void hv_translate_batch_place_one(HvMachine *m, HvBlock *b, uint32_t *dst, uint3
     hv_jit_write(&m->jit, dst, e->hot, e->nhot * 4);
     hv_jit_write(&m->jit, cold, e->cold, e->pool_at * 4);
     hv_jit_write(&m->jit, cold + e->pool_at, e->pool, e->npool * 8);
+    wft_publish(m, dst, cold, e);
     b->code = dst;
     for (uint32_t k = 0; k < e->nsite; k++) {
         uint32_t idx = e->site[k].slot;

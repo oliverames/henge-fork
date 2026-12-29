@@ -55,7 +55,7 @@ typedef struct HvTplBatch {
     uint32_t *dst[HV_TPL_BATCH_MAX];
     uint32_t *cold[HV_TPL_BATCH_MAX];
     uint32_t *hot_base, *cold_base;
-    uint32_t total_hot, total_cold;
+    uint32_t total_hot, total_cold, total_wft;
     uint32_t seg;
     uint32_t n;
 } HvTplBatch;
