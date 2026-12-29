@@ -457,11 +457,16 @@ static inline int hv_tlb_table(const HvCpu *cpu, int el) {
    the line holds those of four neighbouring pages. Changed only during a stop-the-world flush, which empties every TLB
    (dispatch.c), and translated code is emitted for the layout in force (put_tlb_slot). */
 extern int hv_tlb_tmajor;
+/* In table-major layout, place table 2 (EL1 PAN=1, the hottest SW-TLB table when HV_EL0_WINDOW handles EL0)
+   at physical slot 0 right below HV_HOST_CPU so EL1 PAN=1 lookups skip `sub T, base, #0x80000`. */
+static inline int hv_tlb_phys_table(int table) {
+    return (table & 1) ? table : (table ^ 2);
+}
 static inline uint32_t hv_tlb_code(uint32_t slot, int table) {
-    return hv_tlb_tmajor ? (uint32_t)table << HV_TLB_BITS | slot : slot << 2 | (uint32_t)table;
+    return hv_tlb_tmajor ? (uint32_t)hv_tlb_phys_table(table) << HV_TLB_BITS | slot : slot << 2 | (uint32_t)table;
 }
 static inline int hv_tlb_table_of(uint32_t code) {
-    return hv_tlb_tmajor ? (int)(code >> HV_TLB_BITS) : (int)(code & 3u);
+    return hv_tlb_tmajor ? hv_tlb_phys_table((int)(code >> HV_TLB_BITS)) : (int)(code & 3u);
 }
 static inline HvTlbEntry *hv_tlb_at(HvCpu *cpu, uint32_t code) {
     return &cpu->tlb[HV_TLB_ENTRIES - 1u - code];

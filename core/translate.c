@@ -234,16 +234,17 @@ static void put(Emit *e, uint32_t w);
    first field (tag), so LDP loads (tag, addend) at +0 in one op. */
 static int32_t put_tlb_slot(Emit *e, int T, int U, int va, int table) {
     if (hv_tlb_tmajor) {
-        if (table && U != va && U != T) {
-            /* Compute the table base off x28 (0-dep on va) in parallel with UBFX, shaving 1 cycle off EL1 TLB lookups. */
-            put(e, 0xd1400000u | (uint32_t)table * (HV_TLB_SIZE * 16 / 4096) << 10 | HV_HOST_CPU << 5 | (uint32_t)T);
+        int pt = hv_tlb_phys_table(table);
+        if (pt && U != va && U != T) {
+            /* Compute the table base off HV_HOST_CPU (0-dep on va) in parallel with UBFX. */
+            put(e, 0xd1400000u | (uint32_t)pt * (HV_TLB_SIZE * 16 / 4096) << 10 | HV_HOST_CPU << 5 | (uint32_t)T);
             put(e, UBFM_X(U, va, HV_TLB_PAGE_BITS, HV_TLB_PAGE_BITS + HV_TLB_BITS - 1));
             put(e, SUB_LSL(T, T, U, 4));
             return -16;
         }
         put(e, UBFM_X(T, va, HV_TLB_PAGE_BITS, HV_TLB_PAGE_BITS + HV_TLB_BITS - 1));
         put(e, SUB_LSL(T, HV_HOST_CPU, T, 4));
-        if (table) put(e, 0xd1400000u | (uint32_t)table * (HV_TLB_SIZE * 16 / 4096) << 10 | (uint32_t)T << 5 | (uint32_t)T); /* sub T, T, #table's offset */
+        if (pt) put(e, 0xd1400000u | (uint32_t)pt * (HV_TLB_SIZE * 16 / 4096) << 10 | (uint32_t)T << 5 | (uint32_t)T); /* sub T, T, #table's offset */
         return -16;
     }
     put(e, UBFM_X(T, va, HV_TLB_PAGE_BITS, HV_TLB_PAGE_BITS + HV_TLB_BITS - 1));

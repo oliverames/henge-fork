@@ -583,7 +583,9 @@ _hv_slow_thunk:
     ubfx x0, x6, #14, #HV_TLB_BITS
     sub x0, x14, x0, lsl #4
     ubfx w1, w7, #9, #2
-    sub x0, x0, x1, lsl #(HV_TLB_BITS + 4)
+    tbnz w1, #0, 10f
+    eor w1, w1, #2
+10: sub x0, x0, x1, lsl #(HV_TLB_BITS + 4)
     ldur x1, [x0, #-16]           // tag
     tbz w7, #8, 1f
     tbz x1, #0, 2f                // write: RO / code-protected / empty fails recheck
