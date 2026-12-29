@@ -892,6 +892,65 @@ int main(void) {
             check("pin_grp1_unaligned_ldp", "x15 == dat[2]", c.x[15], 0x1122334455667788ull);
             check("pin_grp1_unaligned_ldp", "x2 == dat[3]", c.x[2], 0x99aabbccddeeff00ull);
             check("pin_grp1_unaligned_ldp", "x17 == dat32[1] via alias x19", c.x[17], 0x13579bdfu);
+
+            /* Wave 62: superblock continuation past inlined same-page leaf BL (with diamond skip and
+               post-BL grouping) + grouped LDAPUR/STLUR + direct HV_ADDR_BASE LDAR/STLR. */
+            uint32_t *lp3 = (uint32_t *)(void *)(tmem + 16384 * 5 + 0x500);
+            lp3[0] = 0xb4000043u; /* cbz   x3, +8 (lp3[2]: diamond skip over leaf BL) */
+            lp3[1] = 0x94000009u; /* bl    +0x24 (lp3[10]: same-page leaf callee ending in RETAA) */
+            lp3[2] = 0xf9400144u; /* ldr   x4, [x10]       (post-BL group role 1) */
+            lp3[3] = 0xd9408145u; /* ldapur x5, [x10, #8]  (post-BL grouped LDAPUR) */
+            lp3[4] = 0xd9010145u; /* stlur  x5, [x10, #16] (post-BL grouped STLUR) */
+            lp3[5] = 0xc89ffd45u; /* stlr   x5, [x10]      (direct HV_ADDR_BASE STLR) */
+            lp3[6] = 0xc8dffd46u; /* ldar   x6, [x10]      (direct HV_ADDR_BASE LDAR) */
+            lp3[7] = 0xd503207fu; /* wfi */
+            lp3[8] = 0xd503201fu; /* nop */
+            lp3[9] = 0xd503201fu; /* nop */
+            lp3[10] = 0x91005400u; /* add  x0, x0, #21 */
+            lp3[11] = 0xd65f0bffu; /* retaa */
+            hv_invalidate_code(&m, pg1_pa);
+            hv_flush_blocks(&m);
+            dat[0] = 0x1111111122222222ull;
+            dat[1] = 0x3333333344444444ull;
+            dat[2] = 0;
+            hv_cpu_reset(&c, &m);
+            c.ttbr0_el1 = pt_l0;
+            c.tcr_el1 = tcr16k;
+            c.mair_el1 = 0xff;
+            c.vbar_el1 = va_vec;
+            c.sctlr_el1 |= 1;
+            c.sp = va_dat + 0x100;
+            c.x[0] = 100;
+            c.x[3] = 1; /* take leaf BL */
+            c.x[10] = va_dat;
+            c.pc = va1 + 0x500;
+            hv_run(&c);
+            check("sb_leaf_bl_cont", "x0 == 121", c.x[0], 121);
+            check("sb_leaf_bl_cont", "x30 == va1+0x508", c.x[30], va1 + 0x508);
+            check("sb_leaf_bl_cont", "x4 == old dat[0]", c.x[4], 0x1111111122222222ull);
+            check("sb_leaf_bl_cont", "grouped ldapur x5 == dat[1]", c.x[5], 0x3333333344444444ull);
+            check("sb_leaf_bl_cont", "grouped stlur dat[2] == dat[1]", dat[2], 0x3333333344444444ull);
+            check("sb_leaf_bl_cont", "direct stlr/ldar x6 == dat[1]", c.x[6], 0x3333333344444444ull);
+            /* Diamond skip path (x3 == 0): must skip leaf BL cleanly and still run post-BL group */
+            dat[0] = 0xaaaa0000bbbb1111ull;
+            dat[1] = 0xcccc2222dddd3333ull;
+            dat[2] = 0;
+            hv_cpu_reset(&c, &m);
+            c.ttbr0_el1 = pt_l0;
+            c.tcr_el1 = tcr16k;
+            c.mair_el1 = 0xff;
+            c.vbar_el1 = va_vec;
+            c.sctlr_el1 |= 1;
+            c.sp = va_dat + 0x100;
+            c.x[0] = 100;
+            c.x[3] = 0; /* skip leaf BL */
+            c.x[10] = va_dat;
+            c.x[30] = 0x1234;
+            c.pc = va1 + 0x500;
+            hv_run(&c);
+            check("sb_leaf_bl_skip", "x0 unchanged == 100", c.x[0], 100);
+            check("sb_leaf_bl_skip", "x30 unchanged == 0x1234", c.x[30], 0x1234);
+            check("sb_leaf_bl_skip", "grouped stlur dat[2]", dat[2], 0xcccc2222dddd3333ull);
         }
 
         m.stats_interval = 0;
