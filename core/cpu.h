@@ -59,13 +59,13 @@ _Static_assert(HV_TLB_BITS >= 8 && HV_TLB_BITS <= 14, "a table's offset is added
 #endif
 _Static_assert(HV_RET_BITS >= 8 && HV_RET_BITS <= 14, "return table size");
 #define HV_RET_TAB_BYTES ((1u << HV_RET_BITS) * 16)
-#define HV_PIC_EL0_BITS 9 /* 512 sets x 2 ways x 16 B = 16 KB L1d-resident EL0 BR/BLR PIC */
-#define HV_PIC_EL1_BITS 8 /* 256 sets x 2 ways x 16 B =  8 KB L1d-resident EL1 BR/BLR PIC */
+#define HV_PIC_EL0_BITS 8 /* 256 sets x 4 ways x 16 B = 16 KB (64 B/set in 1 L1d cache line) */
+#define HV_PIC_EL1_BITS 8 /* 256 sets x 2 ways x 16 B =  8 KB (32 B/set) */
 #define HV_PIC_EL0_SETS (1u << HV_PIC_EL0_BITS)
 #define HV_PIC_EL1_SETS (1u << HV_PIC_EL1_BITS)
-#define HV_PIC_EL0_BYTES (HV_PIC_EL0_SETS * 32u)
+#define HV_PIC_EL0_BYTES (HV_PIC_EL0_SETS * 64u)
 #define HV_PIC_EL1_BYTES (HV_PIC_EL1_SETS * 32u)
-#define HV_PIC_TOTAL_SETS (HV_PIC_EL0_SETS + HV_PIC_EL1_SETS)
+#define HV_PIC_TOTAL_ENTRIES (HV_PIC_EL0_SETS * 4u + HV_PIC_EL1_SETS * 2u)
 #define HV_CPU_PIC_TAB 0x1000 /* 4 KB past x28 */
 #define HV_CPU_RET_TAB (HV_CPU_PIC_TAB + HV_PIC_EL0_BYTES + HV_PIC_EL1_BYTES) /* 28 KB past x28, multiple of 4 KB */
 
@@ -175,7 +175,7 @@ typedef struct HvCpu {
        Tags are VA ^ ret_salt[bank].v; empty entries hold {0, 0}. */
     uint64_t swin_mask[4]; /* 0x800..0x81f: 256-bit mask of active pure-RO confirmed shared-dyld [6,14GB) chunks */
     char ret_pad[HV_CPU_PIC_TAB - 0x820];
-    uint64_t pic_tab[HV_PIC_TOTAL_SETS][2][2];
+    uint64_t pic_tab[HV_PIC_TOTAL_ENTRIES][2];
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from x28, as the
        translated code adds it with one ADD. */

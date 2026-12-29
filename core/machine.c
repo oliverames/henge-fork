@@ -417,11 +417,9 @@ void hv_cpu_kick(HvCpu *cpu) {
    one's empty tag is 4, which looks in entry 1. */
 void hv_ret_clear(HvCpu *cpu) {
     /* Odd empty tag (1) can never match VA ^ ret_salt (bit 0 == 0), removing hot CBZ_X in PIC lookups. */
-    for (size_t s = 0; s < HV_PIC_TOTAL_SETS; s++) {
-        cpu->pic_tab[s][0][0] = 1;
-        cpu->pic_tab[s][0][1] = 0;
-        cpu->pic_tab[s][1][0] = 1;
-        cpu->pic_tab[s][1][1] = 0;
+    for (size_t s = 0; s < HV_PIC_TOTAL_ENTRIES; s++) {
+        cpu->pic_tab[s][0] = 1;
+        cpu->pic_tab[s][1] = 0;
     }
     memset(cpu->ret_tab, 0, sizeof cpu->ret_tab);
     memset(cpu->asid_ret_cid, 0, sizeof cpu->asid_ret_cid);
@@ -493,6 +491,9 @@ void hv_machine_free(HvMachine *m) {
         free(m->ram[i].wr_slot);
         free(m->ram[i].ijc_va);
         free(m->ram[i].xhead);
+#ifdef __APPLE__
+        if (m->ram[i].ro_entry) mach_port_deallocate(mach_task_self(), (mach_port_t)m->ram[i].ro_entry);
+#endif
     }
     free(m->blocks);
     free(m->chunk_len);
@@ -566,6 +567,18 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
     r->npages = pages;
     r->ijc_va = calloc(pages, sizeof *r->ijc_va);
     r->xhead = calloc(pages, sizeof *r->xhead);
+    r->ro_entry = 0;
+#ifdef __APPLE__
+    if (size >= (1u << HV_TLB_PAGE_BITS) && ((uintptr_t)host & ((1u << HV_TLB_PAGE_BITS) - 1)) == 0) {
+        memory_object_size_t esz = (memory_object_size_t)size;
+        mach_port_t port = MACH_PORT_NULL;
+        if (mach_make_memory_entry_64(mach_task_self(), &esz, (memory_object_offset_t)(uintptr_t)host,
+                                      VM_PROT_READ, &port, MACH_PORT_NULL) == KERN_SUCCESS && esz >= size)
+            r->ro_entry = (uint32_t)port;
+        else if (port != MACH_PORT_NULL)
+            mach_port_deallocate(mach_task_self(), port);
+    }
+#endif
     return r->code_pages && r->page_gen && r->sub_gen && r->straddle_sub && r->code_sub && r->code_blocks && r->write_seq && r->wr_slot && r->ijc_va && r->xhead ? 0 : -1;
 }
 
@@ -677,7 +690,7 @@ static void invalidate_code_impl(HvMachine *m, uint64_t pa, int slice) {
     for (uint32_t k = r->xhead[pg]; k;) {
         uint32_t idx = k - 1;
         uint32_t next_k = m->slot_xnext[idx];
-        if (partial && (int)((m->slot_xpa[idx] - 1u) & 7u) != slice) {
+        if (partial && (int)(m->slot_xpa[idx] & 7u) != slice) {
             k = next_k;
             continue;
         }

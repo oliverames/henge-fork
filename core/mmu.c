@@ -533,13 +533,11 @@ void hv_ijc_drop_code_range(HvCpu *cpu, const void *lo, const void *hi) {
             }
         }
     }
-    for (size_t s = 0; s < HV_PIC_TOTAL_SETS; s++) {
-        for (int w = 0; w < 2; w++) {
-            uintptr_t code = (uintptr_t)cpu->pic_tab[s][w][1];
-            if (code >= lo_a && code < hi_a) {
-                cpu->pic_tab[s][w][0] = 1;
-                cpu->pic_tab[s][w][1] = 0;
-            }
+    for (size_t s = 0; s < HV_PIC_TOTAL_ENTRIES; s++) {
+        uintptr_t code = (uintptr_t)cpu->pic_tab[s][1];
+        if (code >= lo_a && code < hi_a) {
+            cpu->pic_tab[s][0] = 1;
+            cpu->pic_tab[s][1] = 0;
         }
     }
     size_t ret_n = HV_RET_TAB_BYTES / 16;

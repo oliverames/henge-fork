@@ -1376,7 +1376,7 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
     if (tseg != sseg) hv_slot_tlist_insert(m, tseg, idx);
     int cross_slice = !xa && !m->slot_cond[idx]; /* same-page cross-slice chain needs xhead tracking */
     if (xa || cross_slice) {
-        m->slot_xpa[idx] = hv_xpa_enc(b->pa);
+        m->slot_xpa[idx] = hv_xpa_enc(m, b->ram, b->pg, b->pa);
         hv_slot_xlist_insert(m, b->ram, b->pg, idx); /* on the target page's list (hv_invalidate_code_range) */
     }
     __atomic_store_n(slot, (uint64_t)(uintptr_t)b->code, __ATOMIC_RELEASE);

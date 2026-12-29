@@ -30,6 +30,7 @@ typedef struct HvRam {
        phone's busy time at a login, and the other CPUs waited for the lock). */
     uint32_t *xhead;
     size_t npages;
+    uint32_t ro_entry;   /* mach_port_t (VM_PROT_READ memory entry) for 1-syscall vm_map RO aliases */
 } HvRam;
 
 typedef struct HvMmio {
@@ -335,7 +336,7 @@ typedef struct HvMachine {
        (| 1) so that invalidating its code can unchain it. Doubly linked on HvRam.xhead
        through slot_xnext/slot_xprev (slot + 1, 0 at the ends) for O(1) removal on eviction. */
     uint64_t *slot_xa;
-    uint32_t *slot_xpa; /* compact (pa >> 11) + 1: covers 8 TB guest PA + 2 KB slice in 4 B/slot (~96 MiB saved) */
+    uint32_t *slot_xpa; /* compact ((ram_idx + 1) << 28) | ((pg & 0x1ffffff) << 3) | slice (4 B/slot, O(1) unlink) */
     uint32_t *slot_xnext, *slot_xprev, nxchained;
     HvExitInfo *slot_info;   /* where each exit goes, for its stub's thunk */
     /* Incoming chain list per target JIT segment (slot_tseg = seg + 1 when chained, 0 otherwise)
@@ -515,21 +516,21 @@ static inline void hv_slot_xlist_insert(HvMachine *m, HvRam *ram, uint64_t pg, u
     m->nxchained++;
 }
 
-static inline uint32_t hv_xpa_enc(uint64_t pa) {
-    return (uint32_t)((pa >> 11) + 1u);
-}
+_Static_assert(HV_MAX_RAM <= 15, "HvRam index fits in 4 bits of slot_xpa");
 
-static inline uint64_t hv_xpa_dec(uint32_t enc) {
-    return ((uint64_t)(enc - 1u)) << 11;
+static inline uint32_t hv_xpa_enc(const HvMachine *m, const HvRam *ram, uint64_t pg, uint64_t pa) {
+    uint32_t ridx = (uint32_t)(ram - m->ram);
+    uint32_t slice = (uint32_t)((pa >> 11) & 7u);
+    return ((ridx + 1u) << 28) | (((uint32_t)pg & 0x01ffffffu) << 3) | slice;
 }
 
 static inline void hv_slot_xlist_unlink(HvMachine *m, uint32_t idx) {
-    uint32_t xpa_enc = m->slot_xpa[idx];
-    if (!xpa_enc) return;
-    uint64_t xpa = hv_xpa_dec(xpa_enc);
-    HvRam *ram = hv_ram_lookup(m, xpa);
-    if (ram) {
-        uint64_t pg = (xpa - ram->pa) >> HV_TLB_PAGE_BITS;
+    uint32_t enc = m->slot_xpa[idx];
+    if (!enc) return;
+    uint32_t ridx = (enc >> 28) - 1u;
+    if (ridx < (uint32_t)m->nram) {
+        HvRam *ram = &m->ram[ridx];
+        uint64_t pg = (uint64_t)((enc >> 3) & 0x01ffffffu);
         uint32_t prev = m->slot_xprev[idx], next = m->slot_xnext[idx];
         if (prev) m->slot_xnext[prev - 1] = next;
         else if (pg < ram->npages && ram->xhead[pg] == idx + 1u) ram->xhead[pg] = next;

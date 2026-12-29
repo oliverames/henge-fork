@@ -543,8 +543,9 @@ static void put_pic_ijc_jump_reg(Emit *e, int check, int src, uint64_t pc) {
     uint32_t bank = (e->flags & HV_BLOCK_EL1) ? 1u : 0u;
     uint64_t site_pa = e->block_pa + (pc - e->block_va);
     uint32_t bits = bank ? HV_PIC_EL1_BITS : HV_PIC_EL0_BITS;
+    uint32_t set_bytes = bank ? 32u : 64u;
     uint32_t pic_id = (uint32_t)(((site_pa >> 2) ^ (site_pa >> 11)) & ((1u << bits) - 1u));
-    uint32_t pic_off = HV_CPU_PIC_TAB + (bank ? HV_PIC_EL0_BYTES : 0u) + pic_id * 32u;
+    uint32_t pic_off = HV_CPU_PIC_TAB + (bank ? HV_PIC_EL0_BYTES : 0u) + pic_id * set_bytes;
     _Static_assert(HV_CPU_PIC_TAB + HV_PIC_EL0_BYTES + HV_PIC_EL1_BYTES <= 32768u, "pic_tab fits in direct LDR_X/STR_X imm12");
     uint32_t to_exit = 0;
     if (check) {
@@ -577,15 +578,18 @@ static void put_pic_ijc_jump_reg(Emit *e, int check, int src, uint64_t pc) {
     }
     if (!p0) cold_on(e);
     link_here(e, to_miss1, p0);
-    /* Way 1 check (cold, same L1d cache line): catches bimorphic C++ vtables and JSC inline caches. */
+    /* Way 1 (and Ways 2-3 for 4-way EL0, all in 1 L1d cache line): catches polymorphic C++ vtables & JSC ICs. */
     uint32_t tag_reg = src == 15 ? 6u : 15u;
-    put(e, LDR_X(7, 28, pic_off + 16u));
-    put(e, 0xca000000u | tag_reg << 16 | 7u << 5 | 7u);                  /* eor x7, x7, pic_tag */
-    uint32_t to_w1_miss1 = e->n;
-    put(e, CBNZ_X(7));
-    put(e, LDR_X(7, 28, pic_off + 24u));
-    put(e, BR_X(7));
-    patch_branch(&e->w[to_w1_miss1], (int64_t)e->n - to_w1_miss1);
+    uint32_t nways = bank ? 2u : 4u;
+    for (uint32_t w = 1u; w < nways; w++) {
+        put(e, LDR_X(7, 28, pic_off + w * 16u));
+        put(e, 0xca000000u | tag_reg << 16 | 7u << 5 | 7u);              /* eor x7, x7, pic_tag */
+        uint32_t to_wn_miss = e->n;
+        put(e, CBNZ_X(7));
+        put(e, LDR_X(7, 28, pic_off + w * 16u + 8u));
+        put(e, BR_X(7));
+        patch_branch(&e->w[to_wn_miss], (int64_t)e->n - to_wn_miss);
+    }
     /* Save pic_tag BEFORE reading the 2-way IJC so any concurrent ret_salt bump invalidates the fill. */
     put(e, STR_X(tag_reg, 28, HV_CPU_SPILL(0)));
     if (compact(e)) {
@@ -5336,7 +5340,7 @@ int hv_translate_commit_slots(HvMachine *m) {
                     }
                     continue;
                 }
-                m->slot_xpa[idx] = hv_xpa_enc(e->site[k].xpa);
+                m->slot_xpa[idx] = hv_xpa_enc(m, tram, tpg, e->site[k].xpa);
                 hv_slot_xlist_insert(m, tram, tpg, idx);
                 if (m->stats_interval) m->stats.xchained++;
             }
@@ -6197,7 +6201,7 @@ int hv_translate_batch_commit_slots(HvMachine *m, uint32_t seg) {
                     }
                     continue;
                 }
-                m->slot_xpa[idx] = hv_xpa_enc(BS.s[k].xpa);
+                m->slot_xpa[idx] = hv_xpa_enc(m, BS.s[k].xram, BS.s[k].xpg, BS.s[k].xpa);
                 hv_slot_xlist_insert(m, tram, tpg, idx);
                 if (m->stats_interval) m->stats.xchained++;
             }

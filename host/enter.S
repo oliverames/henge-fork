@@ -867,10 +867,17 @@ Lpic_pw1:
     cbnz x7, Lpic_miss
 Lpic_hit:
     str x6, [x28, #0x130]         // spill[3] = new target
-    ldr x7, [x28, #0x120]         // spill[1] = pic_off (32-byte aligned)
+    ldr x15, [x28, #0x128]        // flags (bit 0 == 0 -> EL0 4-way 64B set, bit 0 == 1 -> EL1 2-way 32B set)
+    ldr x7, [x28, #0x120]         // spill[1] = pic_off
     add x7, x28, x7               // &pic_tab[set][0]
-    ldp x15, x6, [x7]             // old Way 0
-    stp x15, x6, [x7, #16]        // demote old Way 0 -> Way 1
+    tbnz x15, #0, Lpic_fill2
+    ldp x15, x6, [x7, #32]        // old Way 2 -> Way 3
+    stp x15, x6, [x7, #48]
+    ldp x15, x6, [x7, #16]        // old Way 1 -> Way 2
+    stp x15, x6, [x7, #32]
+Lpic_fill2:
+    ldp x15, x6, [x7]             // old Way 0 -> Way 1
+    stp x15, x6, [x7, #16]
     ldr x15, [x28, #0x118]        // spill[0] = new pic_tag (captured before IJC lookup)
     ldr x6, [x28, #0x130]         // restore new target
     stp x15, x6, [x7]             // install new Way 0

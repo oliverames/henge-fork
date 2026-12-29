@@ -1901,6 +1901,30 @@ static HvRam *ram_with(HvMachine *m, const uint8_t *host) {
 /* Map a contiguous run of `run` guest pages [va, va + run*WPAGE) -> [host0, host0 + run*WPAGE)
    with one vm_remap call (and one mprotect if read-only). Caller holds win_lock(w) and verified
    none of the `run` pages are currently in w->slot[]. 0 on success. */
+static int map_pages_host(HvMachine *m, uint8_t *dst_ptr, const uint8_t *host0, uint64_t bytes, int rw) {
+    vm_address_t dst = (vm_address_t)(uintptr_t)dst_ptr;
+    if (!rw) {
+        /* 1-syscall RO mapping via cached Mach memory entry (zero mprotect, zero host TLBI IPI). */
+        HvRam *ram = ram_with(m, host0);
+        if (ram && ram->ro_entry) {
+            uint64_t off = (uint64_t)(host0 - ram->host);
+            if (off + bytes <= ram->size) {
+                kern_return_t kr = vm_map(mach_task_self(), &dst, (vm_size_t)bytes, 0,
+                                          VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, (mach_port_t)ram->ro_entry,
+                                          (vm_offset_t)off, FALSE, VM_PROT_READ, VM_PROT_READ, VM_INHERIT_NONE);
+                if (kr == KERN_SUCCESS) return 0;
+                dst = (vm_address_t)(uintptr_t)dst_ptr;
+            }
+        }
+    }
+    vm_prot_t cur, max;
+    kern_return_t kr = vm_remap(mach_task_self(), &dst, (vm_size_t)bytes, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                                mach_task_self(), (vm_address_t)(uintptr_t)host0, FALSE, &cur, &max, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS) return (int)kr;
+    if (!rw && mprotect(dst_ptr, (size_t)bytes, PROT_READ)) return -1;
+    return 0;
+}
+
 static int map_run_locked(HvMachine *m, HvWindow *w, uint64_t va, const uint8_t *host0, uint32_t run, int rw) {
     if (w->n + run > MAXPAGES) {
         evict_some_locked(w, EVICT_BATCH);
@@ -1910,21 +1934,15 @@ static int map_run_locked(HvMachine *m, HvWindow *w, uint64_t va, const uint8_t 
     if (!dst_ptr) return -1;
     int is_w2 = va_in_win2(w, va);
     uint64_t bytes = (uint64_t)run * WPAGE;
-    vm_address_t dst = (vm_address_t)(uintptr_t)dst_ptr;
-    vm_prot_t cur, max;
-    kern_return_t kr = vm_remap(mach_task_self(), &dst, (vm_size_t)bytes, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
-                                mach_task_self(), (vm_address_t)(uintptr_t)host0, FALSE, &cur, &max, VM_INHERIT_NONE);
-    if (kr != KERN_SUCCESS) {
+    int mr = map_pages_host(m, dst_ptr, host0, bytes, rw);
+    if (mr != 0) {
+        if (mr < 0) unmap_range(w, va, bytes);
         static int remap_err_logged;
         if (!remap_err_logged) {
             remap_err_logged = 1;
-            fprintf(stderr, "henge: window vm_remap failed: kr=%d va=%llx run=%u host=%p\n",
-                    kr, (unsigned long long)va, run, (const void *)host0);
+            fprintf(stderr, "henge: window map failed: rc=%d va=%llx run=%u host=%p\n",
+                    mr, (unsigned long long)va, run, (const void *)host0);
         }
-        return -1;
-    }
-    if (!rw && mprotect(dst_ptr, (size_t)bytes, PROT_READ)) {
-        unmap_range(w, va, bytes);
         return -1;
     }
     for (uint32_t k = 0; k < run; k++) {
@@ -1948,13 +1966,9 @@ static int kw_map_run_locked(HvMachine *m, HvKernelWindow *kw, uint64_t va, cons
     if (kw->lo == ~0ull || va < kw->lo || va >= kw->hi) return -1;
     uint8_t *dst_ptr = kw->base + (va - kw->lo);
     uint64_t bytes = (uint64_t)run * WPAGE;
-    vm_address_t dst = (vm_address_t)(uintptr_t)dst_ptr;
-    vm_prot_t cur, max;
-    kern_return_t kr = vm_remap(mach_task_self(), &dst, (vm_size_t)bytes, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
-                                mach_task_self(), (vm_address_t)(uintptr_t)host0, FALSE, &cur, &max, VM_INHERIT_NONE);
-    if (kr != KERN_SUCCESS) return -1;
-    if (!rw && mprotect(dst_ptr, (size_t)bytes, PROT_READ)) {
-        kw_unmap_range(kw, va, bytes);
+    int mr = map_pages_host(m, dst_ptr, host0, bytes, rw);
+    if (mr != 0) {
+        if (mr < 0) kw_unmap_range(kw, va, bytes);
         return -1;
     }
     for (uint32_t k = 0; k < run; k++) {
@@ -2016,7 +2030,8 @@ static int kwin_signal(HvMachine *m, HvCpu *cpu, HvKernelWindow *kw, uint64_t ad
                     int existing = kw_find(kw, va);
                     if (existing >= 0 && kw->slot[existing].host == host0) {
                         if (rw && !kw->slot[existing].rw) {
-                            if (mprotect(kw->base + pg_off, WPAGE, PROT_READ | PROT_WRITE) == 0) {
+                            if (mprotect(kw->base + pg_off, WPAGE, PROT_READ | PROT_WRITE) == 0 ||
+                                map_pages_host(m, kw->base + pg_off, host0, WPAGE, 1) == 0) {
                                 kw->slot[existing].rw = 1;
                                 kw->rw_n++;
                                 done = 1;
@@ -2099,18 +2114,14 @@ static int kwin_signal(HvMachine *m, HvCpu *cpu, HvKernelWindow *kw, uint64_t ad
     return 1;
 }
 
-static int sw_map_run_locked(HvSharedWindow *sw, uint64_t va, const uint8_t *host0, uint32_t run) {
+static int sw_map_run_locked(HvMachine *m, HvSharedWindow *sw, uint64_t va, const uint8_t *host0, uint32_t run) {
     if (sw->n + run > MAXPAGES) sw_evict_some_locked(sw, EVICT_BATCH);
     if (va < sw->va_lo || va >= sw->va_hi) return -1;
     uint8_t *dst_ptr = sw->base + (va - sw->va_lo);
     uint64_t bytes = (uint64_t)run * WPAGE;
-    vm_address_t dst = (vm_address_t)(uintptr_t)dst_ptr;
-    vm_prot_t cur, max;
-    kern_return_t kr = vm_remap(mach_task_self(), &dst, (vm_size_t)bytes, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
-                                mach_task_self(), (vm_address_t)(uintptr_t)host0, FALSE, &cur, &max, VM_INHERIT_NONE);
-    if (kr != KERN_SUCCESS) return -1;
-    if (mprotect(dst_ptr, (size_t)bytes, PROT_READ)) {
-        sw_unmap_range(sw, va, bytes);
+    int mr = map_pages_host(m, dst_ptr, host0, bytes, 0);
+    if (mr != 0) {
+        if (mr < 0) sw_unmap_range(sw, va, bytes);
         return -1;
     }
     for (uint32_t k = 0; k < run; k++) {
@@ -2235,7 +2246,7 @@ static int swin_signal(HvMachine *m, HvCpu *cpu, HvSharedWindow *sw, uint64_t ad
                                 if (pa_k < ram->pa || pa_k + WPAGE - ram->pa > ram->size) break;
                                 run++;
                             }
-                            if (sw_map_run_locked(sw, va, host0, run) == 0) {
+                            if (sw_map_run_locked(m, sw, va, host0, run) == 0) {
                                 done = 1;
                                 mapped_pages = run;
                             }
@@ -2365,7 +2376,8 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
             if (existing >= 0 && w->slot[existing].host == host0) {
                 if (rw && !w->slot[existing].rw) {
                     uint8_t *hp = win_host_for(w, va);
-                    if (hp && mprotect(hp, WPAGE, PROT_READ | PROT_WRITE) == 0) {
+                    if (hp && (mprotect(hp, WPAGE, PROT_READ | PROT_WRITE) == 0 ||
+                               map_pages_host(m, hp, host0, WPAGE, 1) == 0)) {
                         w->slot[existing].rw = 1;
                         w->rw_n++;
                         done = 1;
