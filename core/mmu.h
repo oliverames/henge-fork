@@ -70,14 +70,22 @@ void hv_tlb_flush_va_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid, int 
 void hv_tlb_flush_asid(HvCpu *cpu, uint16_t asid);
 int hv_tlb_check_all(HvCpu *cpu); /* one page: stashes lose only its entries */
 void hv_ijc_drop_va(HvCpu *cpu, uint64_t va, int asid);
+#if defined(__clang__) && defined(__aarch64__) && defined(__APPLE__)
+#define HV_PRESERVE_MOST __attribute__((preserve_most))
+#else
+#define HV_PRESERVE_MOST
+#endif
+
 /* Translated code's TLB miss: walk and fill without the full helper (see mmu.c). */
-int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags);
+HV_PRESERVE_MOST int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags);
 struct HvBlock;
 void hv_ijc_fill(HvCpu *cpu, struct HvBlock *b);
 int hv_ijc_fill_checked(HvCpu *cpu, struct HvBlock *b); /* only if the TLB still maps it (0: not cached) */
 void *hv_ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags);
-void *hv_ijc_resolve_asm(HvCpu *cpu, uint64_t va, uint32_t flags); /* bit 0 set if caller must run ISB */
-void *hv_xjump_refill(HvCpu *cpu, uint32_t slot_idx);              /* refill iTLB on cross-page exec_tag miss */
+HV_PRESERVE_MOST void *hv_ijc_resolve_asm(HvCpu *cpu, uint64_t va, uint32_t flags); /* bit 0 set if caller must run ISB */
+HV_PRESERVE_MOST void *hv_xjump_refill(HvCpu *cpu, uint32_t slot_idx);              /* refill iTLB on cross-page exec_tag miss */
+/* Zero-NEON fast SVC/ERET handler (see mmu.c): 0 = fall back to hv_helper, 2 = exit to dispatcher, >=4 = resume code (bit 0 = ISB). */
+HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info);
 /* Another CPU's TLBI of one page: drop target's entries for it from here. 1 if
    that is enough (no page walk of target's raced it), 0 if target must do it
    itself and be waited for. Its branch cache is still target's own business. */

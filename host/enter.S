@@ -81,10 +81,8 @@
     str x29, [x28, #232]
 .endm
 
-// Uses x0 as a temporary, so x0 must already be saved.
-.macro SAVE_FLAGS_FP
-    mrs x0, nzcv
-    str x0, [x28, #CPU_NZCV]
+// Save only q0..q31 (when CPU_NZCV was already saved into [x28, #CPU_NZCV]).
+.macro SAVE_FP_ONLY
     stp q0, q1, [x28, #320]
     stp q2, q3, [x28, #352]
     stp q4, q5, [x28, #384]
@@ -101,6 +99,13 @@
     stp q26, q27, [x28, #736]
     stp q28, q29, [x28, #768]
     stp q30, q31, [x28, #800]
+.endm
+
+// Uses x0 as a temporary, so x0 must already be saved.
+.macro SAVE_FLAGS_FP
+    mrs x0, nzcv
+    str x0, [x28, #CPU_NZCV]
+    SAVE_FP_ONLY
 .endm
 
 // Uses x0 and x1 as temporaries. FPCR and FPSR are not here: reading or writing
@@ -142,6 +147,75 @@
     ldp x25, x26, [x28, #200]
     ldr x27, [x28, #216]
     ldp x29, x30, [x28, #232]
+.endm
+
+// Around a call to C from translated code that keeps every guest register live: only what C may
+// clobber (it uses no SIMD: see read_desc in core/mmu.c). Under Apple Clang arm64 preserve_most,
+// C preserves x9..x15 and x19..x29, so BEFORE_C/AFTER_C skip x9..x14 (6 fewer spills/reloads).
+// x6, x7 and x15 are free.
+.macro BEFORE_C_NO_X30
+    stp x0, x1, [x28, #0]
+    stp x2, x3, [x28, #16]
+    stp x4, x5, [x28, #32]
+#if defined(__clang__) && defined(__aarch64__) && defined(__APPLE__)
+    str x8, [x28, #64]
+#else
+    stp x8, x9, [x28, #64]
+    stp x10, x11, [x28, #80]
+    stp x12, x13, [x28, #96]
+    str x14, [x28, #112]
+#endif
+    stp x16, x17, [x28, #128]
+    mrs x0, nzcv
+    str x0, [x28, #CPU_NZCV]
+    mov x0, sp
+    str x0, [x28, #CPU_SP]
+    ldr x0, [x28, #CPU_HOST_SP]
+    mov sp, x0
+    sub x0, x28, #CPU_BASE_PAGES, lsl #12
+.endm
+.macro BEFORE_C
+    str x30, [x28, #240]
+    BEFORE_C_NO_X30
+.endm
+.macro AFTER_C_NO_X30             // C's answer is in x0; it is in x6 after this
+    mov x6, x0
+    ldr x0, [x28, #CPU_SP]
+    mov sp, x0
+    ldr x0, [x28, #CPU_NZCV]
+    msr nzcv, x0
+    ldp x0, x1, [x28, #0]
+    ldp x2, x3, [x28, #16]
+    ldp x4, x5, [x28, #32]
+#if defined(__clang__) && defined(__aarch64__) && defined(__APPLE__)
+    ldr x8, [x28, #64]
+#else
+    ldp x8, x9, [x28, #64]
+    ldp x10, x11, [x28, #80]
+    ldp x12, x13, [x28, #96]
+    ldr x14, [x28, #112]
+#endif
+    ldp x16, x17, [x28, #128]
+.endm
+.macro AFTER_C
+    AFTER_C_NO_X30
+    ldr x30, [x28, #240]
+.endm
+// Save the remaining guest registers not saved by BEFORE_C (leaving CPU_NZCV and CPU_SP intact).
+.macro SAVE_REST_AFTER_BEFORE_C
+#if defined(__clang__) && defined(__aarch64__) && defined(__APPLE__)
+    str x9, [x28, #72]
+    stp x10, x11, [x28, #80]
+    stp x12, x13, [x28, #96]
+    str x14, [x28, #112]
+#endif
+    stp x19, x20, [x28, #152]
+    stp x21, x22, [x28, #168]
+    stp x23, x24, [x28, #184]
+    stp x25, x26, [x28, #200]
+    str x27, [x28, #216]
+    str x29, [x28, #232]
+    SAVE_FP_ONLY
 .endm
 
 _hv_enter:
@@ -208,6 +282,7 @@ _hv_helper_entry:
     mov sp, x2
     SAVE_FLAGS_FP
     sub x0, x28, #CPU_BASE_PAGES, lsl #12
+Lcall_hv_helper:
     bl _hv_helper
     cbnz w0, Lrestore_host
     LOAD_FLAGS_FP
@@ -239,49 +314,59 @@ _hv_helper_thunk:
     cbz w15, 3f
     str x30, [x28, #CPU_REFILL_RET]
     str x6, [x28, #0x130]         // spill[3]: free in a slow path, its registers are back
-    stp x0, x1, [x28, #0]
-    stp x2, x3, [x28, #16]
-    stp x4, x5, [x28, #32]
-    stp x8, x9, [x28, #64]
-    stp x10, x11, [x28, #80]
-    stp x12, x13, [x28, #96]
-    str x14, [x28, #112]
-    stp x16, x17, [x28, #128]
-    mov w2, w15
-    mrs x15, nzcv
-    str x15, [x28, #CPU_NZCV]
-    mov x15, sp
-    str x15, [x28, #CPU_SP]
-    ldr x15, [x28, #CPU_HOST_SP]
-    mov sp, x15
-    sub x0, x28, #CPU_BASE_PAGES, lsl #12
+    BEFORE_C_NO_X30
     mov x1, x7
+    mov w2, w15
     bl _hv_tlb_refill
-    mov x7, x0
-    ldr x0, [x28, #CPU_SP]
-    mov sp, x0
-    ldr x0, [x28, #CPU_NZCV]
-    msr nzcv, x0
-    ldp x0, x1, [x28, #0]
-    ldp x2, x3, [x28, #16]
-    ldp x4, x5, [x28, #32]
-    ldp x8, x9, [x28, #64]
-    ldp x10, x11, [x28, #80]
-    ldp x12, x13, [x28, #96]
-    ldr x14, [x28, #112]
-    ldp x16, x17, [x28, #128]
+    cbnz x0, Lht_refill_fail
+    AFTER_C_NO_X30
     ldr x30, [x28, #CPU_REFILL_RET]
     ldr x6, [x28, #0x130]
-    cbnz x7, 3f
     // Filled: back to the start of the access, (op >> 19) words before where the helper would resume.
     ldr w15, [x6, #12]
     lsr w15, w15, #19
     sub x6, x30, x15, lsl #2
     ldr x30, [x28, #240]
     ret x6
-3:  stp x0, x1, [x28]
+Lht_refill_fail:
+    ldr x1, [x28, #CPU_REFILL_RET]
+    str x1, [x28, #CPU_HELPER_RET]
+    SAVE_REST_AFTER_BEFORE_C
+    sub x0, x28, #CPU_BASE_PAGES, lsl #12
+    ldr x1, [x28, #0x130]
+    b Lcall_hv_helper
+3:  // Zero-NEON fast path for SVC (HV_OP_EXCEPTION == 5) and ERET (HV_OP_ERET == 6).
+    ldr w15, [x6, #12]
+    and w15, w15, #0xff
+    sub w15, w15, #5
+    cbz w15, Lfast_el
+    sub w15, w15, #1
+    cbz w15, Lfast_el
+    stp x0, x1, [x28]
     mov x0, x6
     b _hv_helper_entry
+Lfast_el:
+    str x30, [x28, #CPU_HELPER_RET]
+    str x6, [x28, #0x130]
+    BEFORE_C_NO_X30
+    mov x1, x6
+    bl _hv_fast_el_helper
+    cbz x0, Lfast_el_fallback
+    lsr x1, x0, #2
+    cbz x1, Lfast_el_exit
+    AFTER_C
+    tbz x6, #0, 1f
+    bic x6, x6, #1
+    isb
+1:  ret x6
+Lfast_el_exit:
+    SAVE_REST_AFTER_BEFORE_C
+    b Lrestore_host
+Lfast_el_fallback:
+    SAVE_REST_AFTER_BEFORE_C
+    sub x0, x28, #CPU_BASE_PAGES, lsl #12
+    ldr x1, [x28, #0x130]
+    b Lcall_hv_helper
 
 // hv_chain_thunk: a chainable exit's slow side. The site did `str x30, [x28, #x30]`
 // and `blr`; x30 points at {slot address, target VA}. Follows the slot when
@@ -309,40 +394,13 @@ _hv_chain_thunk:
 // with x7 still the VA. Saves only what C may clobber, as the refill does.
 _hv_ijc_thunk:
     str x30, [x28, #CPU_REFILL_RET]
-    stp x0, x1, [x28, #0]
-    stp x2, x3, [x28, #16]
-    stp x4, x5, [x28, #32]
-    stp x8, x9, [x28, #64]
-    stp x10, x11, [x28, #80]
-    stp x12, x13, [x28, #96]
-    str x14, [x28, #112]
-    stp x16, x17, [x28, #128]
     str x7, [x28, #0x130]   // spill[3]: free at a block's end, where these lookups are
-    mrs x15, nzcv
-    str x15, [x28, #CPU_NZCV]
-    mov x15, sp
-    str x15, [x28, #CPU_SP]
-    ldr x15, [x28, #CPU_HOST_SP]
-    mov sp, x15
-    sub x0, x28, #CPU_BASE_PAGES, lsl #12
+    BEFORE_C_NO_X30
     mov x1, x7
     ldr w2, [x30]
     bl _hv_ijc_resolve_asm
-    mov x6, x0
-    ldr x0, [x28, #CPU_SP]
-    mov sp, x0
-    ldr x0, [x28, #CPU_NZCV]
-    msr nzcv, x0
-    ldp x0, x1, [x28, #0]
-    ldp x2, x3, [x28, #16]
-    ldp x4, x5, [x28, #32]
-    ldp x8, x9, [x28, #64]
-    ldp x10, x11, [x28, #80]
-    ldp x12, x13, [x28, #96]
-    ldr x14, [x28, #112]
-    ldp x16, x17, [x28, #128]
+    AFTER_C
     ldr x7, [x28, #0x130]
-    ldr x30, [x28, #240]
     cbz x6, 1f
     tbz x6, #0, 2f
     bic x6, x6, #1
@@ -386,40 +444,12 @@ _hv_xjump_thunk:
     br x6
 1:  // a miss: as hv_ijc_thunk, then leave if the block is not made yet
     ldr x7, [x28, #CPU_REFILL_RET]
-    str x30, [x28, #240]
-    stp x0, x1, [x28, #0]
-    stp x2, x3, [x28, #16]
-    stp x4, x5, [x28, #32]
-    stp x8, x9, [x28, #64]
-    stp x10, x11, [x28, #80]
-    stp x12, x13, [x28, #96]
-    str x14, [x28, #112]
-    stp x16, x17, [x28, #128]
-    mrs x15, nzcv
-    str x15, [x28, #CPU_NZCV]
-    mov x15, sp
-    str x15, [x28, #CPU_SP]
-    ldr x15, [x28, #CPU_HOST_SP]
-    mov sp, x15
-    sub x0, x28, #CPU_BASE_PAGES, lsl #12
+    BEFORE_C
     ldr x1, [x7, #8]
     ldr w2, [x7]
     and w2, w2, #0x7fffffff
     bl _hv_ijc_resolve_asm
-    mov x6, x0
-    ldr x0, [x28, #CPU_SP]
-    mov sp, x0
-    ldr x0, [x28, #CPU_NZCV]
-    msr nzcv, x0
-    ldp x0, x1, [x28, #0]
-    ldp x2, x3, [x28, #16]
-    ldp x4, x5, [x28, #32]
-    ldp x8, x9, [x28, #64]
-    ldp x10, x11, [x28, #80]
-    ldp x12, x13, [x28, #96]
-    ldr x14, [x28, #112]
-    ldp x16, x17, [x28, #128]
-    ldr x30, [x28, #240]
+    AFTER_C
     ldr x7, [x28, #CPU_REFILL_RET]
     cbz x6, 3f
     tbz x6, #0, 4f
@@ -434,43 +464,6 @@ _hv_xjump_thunk:
     br x1
 
 // ---- what blocks reach through an island (see put_island in core/translate.c) ----
-
-// Around a call to C from translated code that keeps every guest register live: only what C may
-// clobber (it uses no SIMD: see read_desc in core/mmu.c). x6, x7 and x15 are free.
-.macro BEFORE_C
-    stp x0, x1, [x28, #0]
-    stp x2, x3, [x28, #16]
-    stp x4, x5, [x28, #32]
-    stp x8, x9, [x28, #64]
-    stp x10, x11, [x28, #80]
-    stp x12, x13, [x28, #96]
-    str x14, [x28, #112]
-    stp x16, x17, [x28, #128]
-    str x30, [x28, #240]
-    mrs x0, nzcv
-    str x0, [x28, #CPU_NZCV]
-    mov x0, sp
-    str x0, [x28, #CPU_SP]
-    ldr x0, [x28, #CPU_HOST_SP]
-    mov sp, x0
-    sub x0, x28, #CPU_BASE_PAGES, lsl #12
-.endm
-.macro AFTER_C                    // C's answer is in x0; it is in x6 after this
-    mov x6, x0
-    ldr x0, [x28, #CPU_SP]
-    mov sp, x0
-    ldr x0, [x28, #CPU_NZCV]
-    msr nzcv, x0
-    ldp x0, x1, [x28, #0]
-    ldp x2, x3, [x28, #16]
-    ldp x4, x5, [x28, #32]
-    ldp x8, x9, [x28, #64]
-    ldp x10, x11, [x28, #80]
-    ldp x12, x13, [x28, #96]
-    ldr x14, [x28, #112]
-    ldp x16, x17, [x28, #128]
-    ldr x30, [x28, #240]
-.endm
 
 // hv_slow_thunk: a load or store whose TLB check failed. x6 = the address, x15 = what the site says
 // (slow_stub): .word insn, .word op, .quad pc >> 2 | distance << 46.
@@ -519,17 +512,28 @@ _hv_slow_thunk:
     mov x1, x6
     ubfx w2, w7, #8, #11
     bl _hv_tlb_refill
+    cbnz x0, Lslow_refill_fail
     AFTER_C
-    cbnz x6, 5f
     ldr w7, [x28, #CPU_INFO + 12] // filled: the access again, from the start of its translation
     ldr x15, [x28, #CPU_JOIN]
     lsr w7, w7, #25
     sub x15, x15, x7, lsl #2
     br x15
+Lslow_refill_fail:
+    // Refill failed: BEFORE_C already saved x0..x5, x8, x16, x17, x30, NZCV, SP and switched to host SP.
+    SAVE_REST_AFTER_BEFORE_C
+    sub x0, x28, #CPU_BASE_PAGES, lsl #12
+    add x1, x28, #CPU_INFO
+    bl Lslow_call_helper
+    b Lslow_after_helper
+Lslow_call_helper:
+    str x30, [x28, #CPU_HELPER_RET]
+    b Lcall_hv_helper
 4:  str x30, [x28, #240]
     stp x0, x1, [x28]
-5:  add x0, x28, #CPU_INFO        // x0, x1 and x30 are in the HvCpu
+    add x0, x28, #CPU_INFO        // x0, x1 and x30 are in the HvCpu
     bl _hv_helper_entry
+Lslow_after_helper:
     ldr x0, [x28]
     ldr x15, [x28, #CPU_JOIN]
     br x15

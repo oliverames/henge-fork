@@ -62,6 +62,8 @@ int main(void) {
     static HvCpu c;
 
     static const TestProgram svc = TEST_PROGRAM(p_svc);
+    static HvCpu seeded_check;
+    seed_cpu(&seeded_check, 5, 0);
     if (!run(&svc, &c, 0)) {
         check("svc", "ESR", c.x[1], 0x56000042);
         check("svc", "ELR", c.x[2], c.x[6]);
@@ -69,6 +71,10 @@ int main(void) {
         check("svc", "NZCV after ERET", c.x[4], 0x80000000);
         check("svc", "vector", c.x[7], 0x200);
         check("svc", "count", c.x[24], 1);
+        int v_ok = 1;
+        for (int vi = 0; vi < 32; vi++)
+            if (c.v[vi] != seeded_check.v[vi]) v_ok = 0;
+        check("svc", "SIMD v0..v31 preserved across zero-NEON SVC/ERET", v_ok, 1);
     }
 
     static const TestProgram bu = TEST_PROGRAM(p_brk_undef);
@@ -212,6 +218,36 @@ int main(void) {
         memcpy(code, p->start, len);
         TestProgram copy = {p->name, NULL, code, code + ((const char *)p->end - (const char *)p->start)};
         if (!run(&copy, &c, 0)) check(p->name, "1 then 2 after patching", c.x[1], 3);
+    }
+
+    /* Inline MRS ISR_EL1: 0 MRS helper traps, exact IRQ/FIQ bits, NZCV preserved. */
+    {
+        static const uint32_t isr_prog[] = {
+            0xd2aa0000u, /* movz x0, #0x5000, lsl #16 (NZCV = 0x50000000: Z=1, V=1) */
+            0xd51b4200u, /* msr nzcv, x0 */
+            0xd538c101u, /* mrs x1, isr_el1 */
+            0xd538c106u, /* mrs x6, isr_el1 (stolen reg) */
+            0xd53b4202u, /* mrs x2, nzcv */
+            0xd503201fu, /* nop (stop) */
+        };
+        memcpy(code, isr_prog, sizeof isr_prog);
+        TestProgram tp = {"isr_inline", NULL, code, code + sizeof isr_prog - 4};
+        m.stats_interval = 1000000;
+        static const int cases[4][3] = {{0, 0, 0}, {1, 0, 0x80}, {0, 1, 0x40}, {3, 2, 0xc0}};
+        for (int ci = 0; ci < 4; ci++) {
+            m.percpu[0].irq_line = cases[ci][0];
+            m.percpu[0].fiq_line = cases[ci][1];
+            uint64_t mrs_before = m.stats.helper[HV_OP_MRS];
+            if (!run(&tp, &c, 0)) {
+                check("isr_inline", "x1 matches expected bits", c.x[1], (uint64_t)cases[ci][2]);
+                check("isr_inline", "stolen x6 matches expected bits", c.x[6], (uint64_t)cases[ci][2]);
+                check("isr_inline", "NZCV preserved", c.x[2], 0x50000000ull);
+                check("isr_inline", "0 MRS helper traps", m.stats.helper[HV_OP_MRS] - mrs_before, 0);
+            }
+        }
+        m.percpu[0].irq_line = 0;
+        m.percpu[0].fiq_line = 0;
+        m.stats_interval = 0;
     }
 
     printf("%d checks, %d failures\n", checks, failures);

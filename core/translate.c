@@ -2394,6 +2394,27 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
         else put_store_field(e, rt, off);
         return 1;
     }
+    case SR(3, 0, 12, 1, 0): /* ISR_EL1: pending IRQ (bit 7) / FIQ (bit 6), read directly from lines_ptr */
+        if (!el1 || !read) return 0;
+        if (rt == 31) return 1;
+        rc_flush_all(e);
+        {
+            int dst = is_stolen(rt) ? 7 : rt;
+            put(e, LDR_X(6, 28, HV_CPU_LINES_PTR));
+            put(e, 0xd2800000u | (uint32_t)dst);                                  /* mov dst, #0 */
+            put(e, 0xb4000000u | (10u << 5) | 6u);                                /* cbz x6, +10 (skip to done) */
+            put(e, 0x29400000u | (15u << 10) | (6u << 5) | 6u);                   /* ldp w6, w15, [x6] */
+            put(e, 0x4b000000u | (6u << 16) | (31u << 5) | 7u);                   /* sub w7, wzr, w6 */
+            put(e, 0x2a000000u | (6u << 16) | (7u << 5) | 7u);                    /* orr w7, w7, w6 */
+            put(e, 0x531f7c00u | (7u << 5) | 7u);                                 /* lsr w7, w7, #31 (!!irq) */
+            put(e, 0x4b000000u | (15u << 16) | (31u << 5) | 6u);                  /* sub w6, wzr, w15 */
+            put(e, 0x2a000000u | (15u << 16) | (6u << 5) | 6u);                   /* orr w6, w6, w15 */
+            put(e, 0x531f7c00u | (6u << 5) | 6u);                                 /* lsr w6, w6, #31 (!!fiq) */
+            put(e, 0x53196000u | (7u << 5) | 7u);                                 /* lsl w7, w7, #7 */
+            put(e, 0x2a000000u | (6u << 16) | (6u << 10) | (7u << 5) | (uint32_t)dst); /* orr wdst, w7, w6, lsl #6 */
+            if (dst != rt) put(e, STR_X(dst, 28, slot_of(rt)));
+        }
+        return 1;
     case SR(3, 0, 12, 0, 0): /* VBAR_EL1 (writes clear low 11 bits) */
         if (!el1) return 0;
         if (read) put_load_field(e, rt, HV_CPU_VBAR_EL1);

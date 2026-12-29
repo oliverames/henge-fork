@@ -6,6 +6,7 @@
 
 #include "exception.h"
 #include "machine.h"
+#include "translate.h"
 
 /* VMSAv8-64 stage 1 translation for the EL1&0 regime, 4 KB, 16 KB and 64 KB
    granules, 48-bit VA and PA. There is no stage 2: HengeVM is the hypervisor. */
@@ -1196,7 +1197,7 @@ const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *av
    the page). Called by hv_helper_thunk with the guest's SIMD registers live,
    so nothing here may use them (see read_desc). flags: bit 0 write, bits 2..1
    the TLB table (0 EL0 or unprivileged, 1 EL1, 2 EL1 with PAN), bits 8..3 bytes - 1. */
-int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
+HV_PRESERVE_MOST int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     int write = flags & 1, table = (flags >> 1) & 3;
     uint32_t bytes = ((flags >> 3) & 63) + 1;
     int el = table ? 1 : 0;
@@ -1209,7 +1210,7 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     if (!(flags & (1u << 10)) && bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) return 1;
     HvWalk w;
     walk_begin(cpu, va);
-    hv_mmu_walk(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w);
+    mmu_walk(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w, hv_knob[HV_K_WALKCACHE]);
     if (!w.fsc) tlb_fill(cpu, va, el, &w);
     walk_end(cpu);
     if (w.fsc) return 1;
@@ -1362,7 +1363,7 @@ void *hv_ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
     return b ? (void *)b->code : NULL;
 }
 
-void *hv_ijc_resolve_asm(HvCpu *cpu, uint64_t va, uint32_t flags) {
+HV_PRESERVE_MOST void *hv_ijc_resolve_asm(HvCpu *cpu, uint64_t va, uint32_t flags) {
     HvBlock *b = ijc_resolve_block(cpu, va, flags);
     if (!b) return NULL;
     uintptr_t code = (uintptr_t)b->code;
@@ -1376,7 +1377,7 @@ void *hv_ijc_resolve_asm(HvCpu *cpu, uint64_t va, uint32_t flags) {
     return (void *)code;
 }
 
-void *hv_xjump_refill(HvCpu *cpu, uint32_t slot_idx) {
+HV_PRESERVE_MOST void *hv_xjump_refill(HvCpu *cpu, uint32_t slot_idx) {
     HvMachine *m = cpu->m;
     HvPerCpu *pcs = cpu->pc_state;
     if (!m || !pcs || slot_idx >= m->max_slots) return NULL;
@@ -1392,7 +1393,7 @@ void *hv_xjump_refill(HvCpu *cpu, uint32_t slot_idx) {
     if (e->tag != hv_exec_key(ekey_va, e->addend)) {
         HvWalk w;
         walk_begin(cpu, target);
-        hv_mmu_walk(cpu, target, HV_ACC_EXEC, kernel, &w);
+        mmu_walk(cpu, target, HV_ACC_EXEC, kernel, &w, hv_knob[HV_K_WALKCACHE]);
         if (!w.fsc) itlb_fill(cpu, target, kernel, &w);
         walk_end(cpu);
         if (w.fsc) return NULL;
@@ -1413,6 +1414,145 @@ void *hv_xjump_refill(HvCpu *cpu, uint32_t slot_idx) {
         }
     }
     return hv_ijc_resolve_asm(cpu, target, flags);
+}
+
+/* Host 24 MHz mach_absolute_time via Darwin commpage without calling libc (safe in -mgeneral-regs-only). */
+static inline uint64_t fast_host_now(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    uint8_t type = *(volatile uint8_t *)(uintptr_t)0xfffffc090ull;
+    uint64_t cnt;
+    if (type == 3) {
+        __asm__ volatile("mrs %0, S3_4_C15_C10_6" : "=r"(cnt));
+    } else if (type == 2) {
+        __asm__ volatile("mrs %0, S3_3_C14_C0_6" : "=r"(cnt));
+    } else if (type == 1) {
+        __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(cnt));
+    } else {
+        return ~0ull; /* unknown commpage type: conservatively exit to dispatcher when timer_due is set */
+    }
+    return cnt + *(volatile uint64_t *)(uintptr_t)0xfffffc088ull;
+#else
+    return ~0ull;
+#endif
+}
+
+/* Zero-NEON fast path for SVC and ERET (compiled with -mgeneral-regs-only, zero libc calls).
+   Returns:
+     0   : not handled (caller falls back to full hv_helper)
+     2   : exception/ERET taken, fast resume refused (caller saves remaining regs and exits to dispatcher)
+     >=4 : exception/ERET taken and resumed directly into target block (bit 0 = caller must run ISB) */
+HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr) {
+    const HvHelperInfo *info = (const HvHelperInfo *)info_ptr;
+    HvMachine *m = cpu->m;
+    HvPerCpu *p = cpu->pc_state;
+    if (!m || !p || !m->chain || m->trace || m->log >= 2 || m->no_fast_resume || cpu->halted || cpu->off) return 0;
+    uint32_t op = info->op & 0xffu;
+    static const uint64_t extra_mask = (1ull << 22) | (1ull << 23) | (1ull << 12) | (1ull << 24) | (1ull << 25);
+    if (op == HV_OP_EXCEPTION) {
+        uint32_t insn = info->insn;
+        if (((insn >> 21) & 7u) != 0 || (insn & 3u) != 1) return 0; /* only SVC; HVC/BRK/SMC use full helper */
+        if (m->stats_interval) m->stats.helper[HV_OP_EXCEPTION]++;
+        m->stats.exceptions++;
+        uint32_t imm16 = (insn >> 5) & 0xffffu;
+        uint32_t esr = (HV_EC_SVC64 << 26) | (1u << 25) | imm16;
+        uint64_t ret = info->pc + 4;
+        uint64_t spsr = (cpu->nzcv & 0xf0000000ull) | (cpu->daif & HV_PSTATE_DAIF) |
+                        (cpu->pstate_extra & extra_mask) | ((uint64_t)cpu->el << 2) | (cpu->el ? cpu->spsel : 0);
+        uint32_t k = m->stats.nelchg++ & 15u;
+        m->stats.elchg[k].from = ret;
+        m->stats.elchg[k].spsr = spsr;
+        m->stats.elchg[k].kind = HV_EXC_SYNC;
+        m->stats.elchg[k].el = cpu->el;
+        m->stats.elchg[k].to = esr;
+        uint64_t offset = cpu->el == 0 ? 0x400 : cpu->spsel ? 0x200 : 0x000;
+        cpu->spsr_el1 = spsr;
+        cpu->elr_el1 = ret;
+        cpu->esr_el1 = esr;
+        if (cpu->el == 0 || cpu->spsel == 0) cpu->sp_el0 = cpu->sp;
+        else cpu->sp_el1 = cpu->sp;
+        cpu->el = 1;
+        cpu->spsel = 1;
+        cpu->sp = cpu->sp_el1;
+        cpu->daif = HV_PSTATE_DAIF;
+        uint64_t extra = cpu->pstate_extra;
+        if (!((cpu->sctlr_el1 >> 23) & 1)) extra |= HV_PSTATE_PAN;
+        extra &= ~(1ull << 12);
+        if ((cpu->sctlr_el1 >> 44) & 1) extra |= 1ull << 12;
+        cpu->pstate_extra = extra;
+        cpu->excl_addr = ~0ull;
+        cpu->pc = (cpu->vbar_el1 & ~0x7ffull) + offset;
+        cpu->exit_reason = HV_EXIT_EXCEPTION;
+    } else if (op == HV_OP_ERET) {
+        if (m->stats_interval) m->stats.helper[HV_OP_ERET]++;
+        uint32_t k = m->stats.nelchg++ & 15u;
+        m->stats.elchg[k].from = info->pc;
+        m->stats.elchg[k].to = cpu->elr_el1;
+        m->stats.elchg[k].spsr = cpu->spsr_el1;
+        m->stats.elchg[k].kind = 9;
+        m->stats.elchg[k].el = cpu->el;
+        uint64_t spsr = cpu->spsr_el1;
+        uint32_t mode = (uint32_t)(spsr & 0x1fu);
+        uint32_t el = (mode >> 2) & 3u;
+        if ((mode & 0x10u) || el > 1u) el = 1u;
+        cpu->pc = cpu->elr_el1;
+        cpu->nzcv = spsr & 0xf0000000ull;
+        cpu->daif = spsr & HV_PSTATE_DAIF;
+        cpu->pstate_extra = spsr & extra_mask;
+        if (cpu->el == 0 || cpu->spsel == 0) cpu->sp_el0 = cpu->sp;
+        else cpu->sp_el1 = cpu->sp;
+        cpu->el = el;
+        cpu->spsel = el ? (mode & 1u) : 0u;
+        cpu->sp = cpu->spsel ? cpu->sp_el1 : cpu->sp_el0;
+        cpu->excl_addr = ~0ull;
+        cpu->exit_reason = HV_EXIT_BRANCH;
+    } else {
+        return 0;
+    }
+    if (cpu->pc == m->stop_pc || cpu->pc == m->stop_pc2) {
+        if (m->stats_interval) m->stats.fr_fail[0]++;
+        return 2;
+    }
+    if (__atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED) || __atomic_load_n(&m->flush_pending, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&m->stw_active, __ATOMIC_RELAXED)) {
+        if (m->stats_interval) m->stats.fr_fail[1]++;
+        return 2;
+    }
+    if ((p->irq_line && !(cpu->daif & HV_PSTATE_I)) || (p->fiq_line && !(cpu->daif & HV_PSTATE_F))) {
+        if (m->stats_interval) m->stats.fr_fail[2]++;
+        return 2;
+    }
+    if (cpu->timer_due && (!(cpu->daif & HV_PSTATE_I) || !(cpu->daif & HV_PSTATE_F)) && fast_host_now() >= cpu->timer_due) {
+        if (m->stats_interval) m->stats.fr_fail[3]++;
+        return 2;
+    }
+    uint32_t flags = cpu->el ? HV_BLOCK_EL1 : 0u;
+    if (cpu->el && cpu->spsel) flags |= HV_BLOCK_SPX;
+    if (cpu->el && (cpu->pstate_extra & HV_PSTATE_PAN)) flags |= HV_BLOCK_PAN;
+    uint32_t fpen = (uint32_t)((cpu->cpacr_el1 >> 20) & 3u);
+    if (fpen == 0 || fpen == 2 || (fpen == 1 && cpu->el == 0)) flags |= HV_BLOCK_FPOFF;
+    int kernel = (flags & HV_BLOCK_EL1) != 0;
+    uint64_t va = cpu->pc;
+    if ((int)((va >> 55) & 1) != kernel || (va & 3u)) return 2;
+    uint64_t tag = va ^ cpu->ijc_salt[kernel];
+    uint64_t *ent = p->ijc + (size_t)(flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) + (size_t)hv_ijc_index(tag) * 2;
+    void *code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
+    if (!code) {
+        HvBlock *b = ijc_resolve_block(cpu, va, flags);
+        if (b) code = (void *)b->code;
+    }
+    if (code) {
+        uintptr_t target = (uintptr_t)code;
+        uint64_t pub = __atomic_load_n(&m->jit_pub_seq, __ATOMIC_ACQUIRE);
+        if (p->seen_pub_seq != pub) {
+            p->seen_pub_seq = pub;
+            target |= 1u;
+        }
+        cpu->exit_reason = HV_EXIT_BRANCH;
+        if (m->stats_interval) m->stats.fast_resumes++;
+        return (uint64_t)target;
+    }
+    if (m->stats_interval) m->stats.fr_fail[4]++;
+    return 2;
 }
 
 static HvBlock *ijc_resolve_block(HvCpu *cpu, uint64_t va, uint32_t flags) {
