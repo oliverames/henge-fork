@@ -48,6 +48,7 @@ enum HengeLog {
     /// without limit.
     private static let ringLimit = 4000
     private static var ring: [String] = []
+    private static var ringHead = 0
     private static let ringLock = NSLock()
 
     static var logFileURL: URL {
@@ -57,7 +58,23 @@ enum HengeLog {
 
     static func recentLines(_ n: Int = 400) -> [String] {
         ringLock.lock(); defer { ringLock.unlock() }
-        return Array(ring.suffix(n))
+        let total = ring.count
+        guard total > 0, n > 0 else { return [] }
+        let take = min(n, total)
+        if total < ringLimit {
+            return Array(ring.suffix(take))
+        }
+        // ring is full; oldest entry is at ringHead, newest is at (ringHead - 1 + ringLimit) % ringLimit.
+        var out: [String] = []
+        out.reserveCapacity(take)
+        let start = (ringHead + ringLimit - take) % ringLimit
+        if start + take <= ringLimit {
+            out.append(contentsOf: ring[start..<(start + take)])
+        } else {
+            out.append(contentsOf: ring[start..<ringLimit])
+            out.append(contentsOf: ring[0..<(take - (ringLimit - start))])
+        }
+        return out
     }
 
     // MARK: - Startup
@@ -172,6 +189,7 @@ enum HengeLog {
         let t = Thread {
             var pending = Data()
             var buf = [UInt8](repeating: 0, count: 16 * 1024)
+            var idleReads = 0
             while true {
                 let n = read(pipeReadFD, &buf, buf.count)
                 if n < 0 {
@@ -179,21 +197,30 @@ enum HengeLog {
                     break
                 }
                 // End of file, not end of stream: the writer is still open and
-                // more will arrive. A pipe blocked here; a file returns 0, so
-                // this is where the tail waits.
+                // more will arrive. Back off to 4 Hz when idle to avoid waking
+                // a core 25 times/s during silent sessions.
                 if n == 0 {
-                    usleep(40_000)
+                    idleReads = min(idleReads + 1, 8)
+                    usleep(idleReads >= 4 ? 250_000 : 40_000)
                     continue
                 }
+                idleReads = 0
                 pending.append(contentsOf: buf[0..<n])
 
-                // Emit complete lines only, so a partial write never splits a
-                // message across two log entries.
-                while let nl = pending.firstIndex(of: 0x0A) {
-                    let lineData = pending.subdata(in: pending.startIndex..<nl)
-                    pending.removeSubrange(pending.startIndex...nl)
+                // Scan with a cursor so a burst of lines does not shift Data O(N^2) times.
+                var cursor = pending.startIndex
+                while let nl = pending[cursor...].firstIndex(of: 0x0A) {
+                    let lineData = pending[cursor..<nl]
+                    cursor = pending.index(after: nl)
                     if let line = String(data: lineData, encoding: .utf8) {
                         emit(line, fromStream: true)
+                    }
+                }
+                if cursor != pending.startIndex {
+                    if cursor == pending.endIndex {
+                        pending.removeAll(keepingCapacity: true)
+                    } else {
+                        pending = Data(pending[cursor...])
                     }
                 }
             }
@@ -288,8 +315,12 @@ enum HengeLog {
     ///   meaning the C side already sent it to os_log itself.
     private static func emit(_ line: String, fromStream: Bool) {
         ringLock.lock()
-        ring.append(line)
-        if ring.count > ringLimit { ring.removeFirst(ring.count - ringLimit) }
+        if ring.count < ringLimit {
+            ring.append(line)
+        } else {
+            ring[ringHead] = line
+            ringHead = (ringHead + 1) % ringLimit
+        }
         ringLock.unlock()
 
         // The C side (henge-ios-jit.c, henge-display.c) writes to os_log itself as
