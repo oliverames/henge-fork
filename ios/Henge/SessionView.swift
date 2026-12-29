@@ -285,6 +285,14 @@ struct SessionView: View {
             VolumeClicks.shared.stop()
         }
         .modifier(ExternalMacDisplayModifier(presentation: MacPresentation(display: display, aspect: mac.aspect)))
+        .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
+            let heat = ProcessInfo.processInfo.thermalState
+            if heat.rawValue != thermalState.rawValue {
+                thermalState = heat
+                henge_vm_set_thermal(Int32(heat.rawValue))
+                HengeLog.log("session", "thermal state: \(Self.thermalLabel(heat))")
+            }
+        }
         .task(id: bootAttempt) { await run() }
         .task { await Sharing.followMacClipboard() }
     }
@@ -875,16 +883,24 @@ struct SessionView: View {
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 continue
             }
-            let nextCpusOn = henge_vm_cpus_on()
-            if nextCpusOn != cpusOn { cpusOn = nextCpusOn }
+            if cpusOn < cpus || showDetails {
+                let nextCpusOn = henge_vm_cpus_on()
+                if nextCpusOn != cpusOn { cpusOn = nextCpusOn }
+            }
             if !userCode && henge_vm_guest_el0() != 0 { userCode = true }
-            let now = Date(), blocks = henge_vm_blocks()
-            let bps = Double(blocks &- lastBlocks) / max(now.timeIntervalSince(lastTime), 0.001)
-            lastBlocks = blocks
-            lastTime = now
-            liveMetrics.blocksPerSecond = bps
-            let tx = henge_vm_net_frames(1)
-            let rx = henge_vm_net_frames(0)
+            let wantStats = showDetails || (tick + 1) % 10 == 0
+            var bps = liveMetrics.blocksPerSecond
+            var tx = framesOut
+            var rx = framesIn
+            if wantStats {
+                let now = Date(), blocks = henge_vm_blocks()
+                bps = Double(blocks &- lastBlocks) / max(now.timeIntervalSince(lastTime), 0.001)
+                lastBlocks = blocks
+                lastTime = now
+                liveMetrics.blocksPerSecond = bps
+                tx = henge_vm_net_frames(1)
+                rx = henge_vm_net_frames(0)
+            }
             if showDetails {
                 blocksPerSecond = bps
                 framesOut = tx

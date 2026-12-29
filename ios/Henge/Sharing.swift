@@ -31,11 +31,12 @@ enum Sharing {
     /// asks for permission whenever an app reads the clipboard on its own.
     static func followMacClipboard() async {
         while !Task.isCancelled {
-            if let text = henge_share_take_clipboard() {
+            let active = helperRunning
+            if active, let text = henge_share_take_clipboard() {
                 UIPasteboard.general.string = String(cString: text)
                 free(text)
             }
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            try? await Task.sleep(nanoseconds: active ? 500_000_000 : 2_500_000_000)
         }
     }
 
