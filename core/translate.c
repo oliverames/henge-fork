@@ -738,6 +738,8 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     e->site_direct = 0;
     uint32_t slot_index = ~0u;
     int same_page = (target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page;
+    uint32_t prep_gen = 0;
+    int prep_kind = same_page ? 0 : hv_xgen_prepare(hv_self, e->block_va, target, (e->flags & HV_BLOCK_EL1) != 0, &prep_gen);
     uint64_t xa = same_page ? 0 : cross_addend(e, target);
     /* Only an exit the block keeps a site for (nsite) gets a slot: placing records where its code is, which is how
        an eviction knows the slot is free again once that code is gone. */
@@ -771,21 +773,35 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
         to_exit = e->n;
         put(e, 0x35000000u | 15);                                         /* cbnz w15, slow (patched below) */
     }
-    uint32_t to_miss = ~0u, xcheck_at = 0, xkey_idx = 0;
+    uint32_t to_miss = ~0u, xcheck_at = 0, xkey_idx = 0, xgen = 0;
+    uint8_t xkind = 0;
     if (xa) {
-        /* The target page's fetch tag in the dedicated iTLB (table 3): its VA|el and addend,
-           against what they were. Entry `code` sits at x28 - (code + 1) * 16, tag at +0. */
-        uint64_t el = (e->flags & HV_BLOCK_EL1) ? 1ull : 0ull;
-        uint32_t code = hv_tlb_code((uint32_t)(target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 3);
-        uint32_t down = (((code + 1u) * 16u) + 4095u) & ~4095u;
-        uint32_t pos = down - (code + 1u) * 16u;
-        xcheck_at = e->n;
-        put(e, 0xd1400000u | (down >> 12) << 10 | 28 << 5 | 7);  /* sub x7, x28, #down */
-        put(e, LDR_X(7, 7, pos));
-        put_pool_lit(e, 15, hv_exec_key((target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | el, (int64_t)xa), 0, e->tpl_ok, &xkey_idx);
-        put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);            /* eor x7, x7, x15 */
-        to_miss = e->n;
-        put(e, CBNZ_X(7));                                      /* not mapped so now: refill iTLB / branch cache */
+        if (prep_kind && hv_xgen_still_valid(hv_self, prep_kind, prep_gen)) {
+            /* Fast L1d-hot generation check (3 words, 0 iTLB load, 0 cold literal pool entry). */
+            xkind = (uint8_t)prep_kind;
+            xgen = prep_gen;
+            xcheck_at = e->n;
+            uint32_t off = prep_kind == 2 ? HV_CPU_KERN_XGEN : HV_CPU_SHARED_XGEN;
+            put(e, 0xb9400000u | (off / 4u) << 10 | 28u << 5 | 7u); /* ldr w7, [x28, #kern/shared_xgen] */
+            put(e, 0x51000000u | (prep_gen << 10) | (7u << 5) | 7u); /* sub w7, w7, #g */
+            to_miss = e->n;
+            put(e, 0x35000000u | 7u);                               /* cbnz w7, miss */
+        } else {
+            /* The target page's fetch tag in the dedicated iTLB (table 3): its VA|el and addend,
+               against what they were. Entry `code` sits at x28 - (code + 1) * 16, tag at +0. */
+            xkind = 1;
+            uint64_t el = (e->flags & HV_BLOCK_EL1) ? 1ull : 0ull;
+            uint32_t code = hv_tlb_code((uint32_t)(target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 3);
+            uint32_t down = (((code + 1u) * 16u) + 4095u) & ~4095u;
+            uint32_t pos = down - (code + 1u) * 16u;
+            xcheck_at = e->n;
+            put(e, 0xd1400000u | (down >> 12) << 10 | 28 << 5 | 7);  /* sub x7, x28, #down */
+            put(e, LDR_X(7, 7, pos));
+            put_pool_lit(e, 15, hv_exec_key((target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | el, (int64_t)xa), 0, e->tpl_ok, &xkey_idx);
+            put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);            /* eor x7, x7, x15 */
+            to_miss = e->n;
+            put(e, CBNZ_X(7));                                      /* not mapped so now: refill iTLB / branch cache */
+        }
     }
     /* Chaining rewrites this B to go straight to the target block (one aligned
        B may be rewritten while other CPUs run it); until then, or when the
@@ -804,7 +820,8 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
         e->site[si].stub = e->n;
         e->site[si].has_cond = 0;
         e->site[si].xearly = 0;
-        e->site[si].is_cross = (uint8_t)(xa != 0);
+        e->site[si].is_cross = xkind;
+        e->site[si].xgen = xgen;
         e->site[si].xcheck_at = xcheck_at;
         e->site[si].xkey_idx = xkey_idx;
         e->site[si].slot_at = 0;
@@ -4858,12 +4875,31 @@ static int tpl_try_clone_inner(HvMachine *m, HvBlock *b, uint32_t max_hot, uint3
 
     uint64_t delta = b->va - hdr.va;
     uint64_t xas[64];
+    uint32_t xgens[64];
+    HvCpu *tcpu = hv_self;
     for (uint32_t k = 0; k < e->nsite; k++) {
+        xgens[k] = 0;
         if (!e->site[k].is_cross) {
             xas[k] = 0;
             continue;
         }
         uint64_t new_target = e->site[k].target + delta;
+        if (e->site[k].is_cross >= 2) {
+            uint32_t ng = 0;
+            int nk = hv_xgen_prepare(tcpu, b->va, new_target, (b->flags & HV_BLOCK_EL1) != 0, &ng);
+            if (nk != (int)e->site[k].is_cross) {
+                e->nsite = 0;
+                return 0;
+            }
+            uint64_t xa = cross_addend_cold(e, new_target, e->site[k].cold);
+            if (!xa || !hv_xgen_still_valid(tcpu, nk, ng)) {
+                e->nsite = 0;
+                return 0;
+            }
+            xas[k] = xa;
+            xgens[k] = ng;
+            continue;
+        }
         uint64_t xa = cross_addend_cold(e, new_target, e->site[k].cold);
         if (!xa) {
             e->nsite = 0;
@@ -4940,13 +4976,18 @@ static int tpl_try_clone_inner(HvMachine *m, HvBlock *b, uint32_t max_hot, uint3
         patch_small2(&sw[e->site[k].slot_at], 7, s);
         if (e->site[k].is_cross) {
             patch_small2(&sw[e->site[k].xslot_at], 7, s);
-            uint32_t code = hv_tlb_code((uint32_t)(new_target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 3);
-            uint32_t down = (((code + 1u) * 16u) + 4095u) & ~4095u;
-            uint32_t pos = down - (code + 1u) * 16u;
             uint32_t *xw = e->site[k].cold ? e->cold : e->hot;
-            xw[e->site[k].xcheck_at] = 0xd1400000u | (down >> 12) << 10 | (28u << 5) | 7u;
-            xw[e->site[k].xcheck_at + 1] = LDR_X(7, 7, pos);
-            e->pool[e->site[k].xkey_idx] = hv_exec_key((new_target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | el, (int64_t)xa);
+            if (e->site[k].is_cross >= 2) {
+                uint32_t ng = xgens[k];
+                xw[e->site[k].xcheck_at + 1] = 0x51000000u | (ng << 10) | (7u << 5) | 7u; /* sub w7, w7, #ng */
+            } else {
+                uint32_t code = hv_tlb_code((uint32_t)(new_target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 3);
+                uint32_t down = (((code + 1u) * 16u) + 4095u) & ~4095u;
+                uint32_t pos = down - (code + 1u) * 16u;
+                xw[e->site[k].xcheck_at] = 0xd1400000u | (down >> 12) << 10 | (28u << 5) | 7u;
+                xw[e->site[k].xcheck_at + 1] = LDR_X(7, 7, pos);
+                e->pool[e->site[k].xkey_idx] = hv_exec_key((new_target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | el, (int64_t)xa);
+            }
         }
         e->site[k].slot = s;
         e->site[k].target = new_target;

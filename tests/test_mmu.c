@@ -1172,6 +1172,27 @@ int main(void) {
                        (unsigned long long)eb1_ov->tag);
                 failures++;
             }
+            /* Wave 57: kern_xgen preserves gen on kernel data-page TLBI and bumps on targeted code-page TLBI. */
+            hv_tlb_flush(&cpu);
+            uint32_t kg0 = 0;
+            int kk0 = hv_xgen_prepare(&cpu, 0xffffffc080000000ull, 0xffffffc080004000ull, 1, &kg0);
+            hv_tlb_flush_va_page_leaf(&cpu, 0xffffffc080010000ull, -1, 1); /* untargeted kernel data page */
+            int still_ok = hv_xgen_still_valid(&cpu, kk0, kg0);
+            hv_tlb_flush_va_page_leaf(&cpu, 0xffffffc080004000ull, -1, 1); /* targeted kernel code page */
+            int bumped = !hv_xgen_still_valid(&cpu, kk0, kg0);
+            checks += 3;
+            if (kk0 != 2 || !kg0) {
+                printf("  FAIL kern_xgen_prepare returned k=%d g=%u\n", kk0, kg0);
+                failures++;
+            }
+            if (!still_ok) {
+                printf("  FAIL kern_xgen bumped on untargeted kernel data TLBI\n");
+                failures++;
+            }
+            if (!bumped) {
+                printf("  FAIL kern_xgen missed targeted kernel code TLBI\n");
+                failures++;
+            }
         }
 
         m.stats_interval = 0;

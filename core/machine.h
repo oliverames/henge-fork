@@ -338,6 +338,15 @@ typedef struct HvMachine {
     uint32_t *seg_slots[HV_JIT_MAX_SEGS];
     uint32_t seg_slots_len[HV_JIT_MAX_SEGS], seg_slots_cap[HV_JIT_MAX_SEGS];
     uint32_t slot_trash_head; /* lock-free singly linked list through slot_xnext for aborted/discarded translations */
+    /* Fast L1d-checked cross-page chaining generations for EL1 kernel (TTBR1) and EL0 dyld shared cache. */
+    _Atomic uint32_t xgen_lock;
+    uint32_t kern_xgen;             /* 1..4095 when active, 0 = disabled */
+    uint64_t kern_xgen_ttbr1, kern_xgen_tcr, kern_xgen_mair;
+    uint64_t kern_xpages[1024];     /* 65536-bit hash bitmap of kernel VA pages targeted by kern_xgen exits */
+    uint32_t sx_gen;                /* 1..4095 when canonical shared cache seeded, 0 = inactive */
+    uint64_t sx_attrs;
+    uint64_t sx_avail[4];           /* 256-bit mask of 32 MB chunks in [6 GB, 14 GB) verified across switches */
+    uint64_t sx_l2[256];            /* canonical L2 descriptors for sx_avail chunks */
     uint32_t nslots;         /* slots ever handed out since the last full flush (may run past max_slots) */
     /* Slots freed when a code-cache segment was taken back (their exits went with it), handed out again before new
        ones: slot_free[slot_take++] while slot_take < nslot_free. Only changed with every CPU stopped. */
