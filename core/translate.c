@@ -230,7 +230,7 @@ static void put(Emit *e, uint32_t w) {
 
 /* Code shared by all blocks, for what they seldom do. It is in the program, out of a B's reach, so each piece of
    the JIT region starts with a branch to each (chunk_take): a block's side of it is a B and a few words of data. */
-enum { ISLAND_SLOW, ISLAND_EXIT, ISLAND_CHAIN, ISLAND_XJUMP, ISLAND_IJC, ISLAND_RET, ISLAND_GREFILL, ISLANDS };
+enum { ISLAND_SLOW, ISLAND_EXIT, ISLAND_CHAIN, ISLAND_XJUMP, ISLAND_IJC, ISLAND_RET, ISLAND_GREFILL, ISLAND_PIC_MISS, ISLANDS };
 static const uint32_t islands[ISLANDS * 2] = {
     /* the register is one the site has no use for */
     [2 * ISLAND_SLOW] = LDR_X(7, 28, HV_CPU_SLOW_THUNK), BR_X(7),   /* x6 = the address, x15 = the data after the B */
@@ -240,6 +240,7 @@ static const uint32_t islands[ISLANDS * 2] = {
     [2 * ISLAND_IJC] = LDR_X(6, 28, HV_CPU_IJC_MISS), BR_X(6),      /* x15 = the branch cache's tag, x7 = the block's flags */
     [2 * ISLAND_RET] = LDR_X(6, 28, HV_CPU_RET_MISS), BR_X(6),      /* x15 = the VA, x7 = the block's flags */
     [2 * ISLAND_GREFILL] = LDR_X(15, 28, HV_CPU_REFILL_THUNK), BR_X(15), /* x6 = address, x7 = {rflags; b retry; b copy} */
+    [2 * ISLAND_PIC_MISS] = LDR_X(15, 28, HV_CPU_PIC_MISS), BR_X(15), /* x6 = VA, x7 = pic_off | flags, spill[0] = pic_tag */
 };
 
 static int compact(const Emit *e) {
@@ -494,6 +495,18 @@ static void put_pic_ijc_jump_reg(Emit *e, int check, int src, uint64_t pc) {
     link_here(e, to_miss2, p0);
     /* Save pic_tag BEFORE reading the 2-way IJC so any concurrent ret_salt bump invalidates the fill. */
     put(e, STR_X(15, 28, HV_CPU_SPILL(0)));
+    if (compact(e)) {
+        put(e, MOV_X(6, src));
+        put_small(e, 7, pic_off | (e->flags & 15u));
+        put_island(e, ISLAND_PIC_MISS);
+        if (check) {
+            link_here(e, to_exit, p0);
+            put(e, MOV_X(15, src));
+            put_island(e, ISLAND_EXIT);
+        }
+        if (!p0) cold_off(e);
+        return;
+    }
     uint32_t salt = HV_CPU_IJC_SALT + 8u * bank;
     uint32_t tab = HV_CPU_IJC_TAB + 8u * (e->flags & (HV_IJC_TABLES - 1));
     put(e, LDR_X(15, 28, salt));

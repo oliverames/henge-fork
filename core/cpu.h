@@ -151,7 +151,8 @@ typedef struct HvCpu {
     uint64_t ret_miss_thunk;   /* 0x5d0: hv_ret_miss_thunk */
     uint64_t refill_thunk;     /* 0x5d8: hv_refill_thunk */
     uint64_t commpage_tb;      /* 0x5e0: Darwin commpage timebase offset pointer (0xfffffc088) */
-    char exit_req_pad_pre[0x600 - 0x5e8];
+    uint64_t pic_miss_thunk;   /* 0x5e8: hv_pic_miss_thunk (compact BR/BLR PIC miss -> 2-way IJC -> PIC fill) */
+    char exit_req_pad_pre[0x600 - 0x5f0];
     uint32_t exit_req;         /* 0x600: set (by another thread too) to make chained blocks leave; isolated 128 B line */
     char exit_req_pad_post[0x680 - 0x604];
     uint64_t cntv_ctl;         /* 0x680: virtual timer control (ENABLE/IMASK), read inline by MRS CNTV_CTL_EL0 */
@@ -207,12 +208,13 @@ typedef struct HvCpu {
        its ASID a fresh id. Ids only grow until they run out, then the tables
        are cleared. */
     uint16_t asid_cid[65536];
+    uint16_t asid_ret_cid[65536]; /* per-ASID user ret_salt[0] tag so process switches keep ret_tab[0] and pic_tab[0] warm */
     uint16_t cid_asid[65536]; /* --stats: the ASID a user id was given to (to tell live tags from dead ones) */
     /* The translation table base asid_cid[ASID] was given under: an ASID back with another table (xnu gives one hardware
        ASID to more than one address space, and may follow a switch between them with a whole-TLB flush rather than one
        by ASID) gets a fresh id, as the TLB stashes are keyed by the whole TTBR0. */
     uint64_t asid_base[65536];
-    uint32_t next_cid, kernel_gen;
+    uint32_t next_cid, next_ret_cid, kernel_gen;
     uint64_t ttbr0_changed_at; /* --stats: host time of the last TTBR0 change */
 
     /* Generic timer: physical (virtual ctl/cval live above for inline MRS). Counter is host time at 24 MHz. */
@@ -298,6 +300,7 @@ typedef struct HvCpu {
 #define HV_CPU_IJC_MISS    0x5a0
 #define HV_CPU_RET_MISS    0x5d0
 #define HV_CPU_REFILL_THUNK 0x5d8
+#define HV_CPU_PIC_MISS    0x5e8
 
 /* Indirect-branch cache: one table per block-flags value, 64K entries of 16 bytes,
    indexed by ((va ^ va >> 16) >> 2) so code at the same offset in different pages spreads out. */
@@ -331,6 +334,7 @@ _Static_assert(offsetof(HvCpu, refill_thunk) - HV_CPU_BASE == HV_CPU_REFILL_THUN
 _Static_assert(offsetof(HvCpu, sp_tlb) - HV_CPU_BASE == HV_CPU_SP_TLB, "HvCpu layout");
 _Static_assert((HV_CPU_SP_TLB & 15) == 0, "sp_tlb 16-byte alignment");
 _Static_assert(offsetof(HvCpu, commpage_tb) - HV_CPU_BASE == HV_CPU_COMMPAGE_TB, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, pic_miss_thunk) - HV_CPU_BASE == HV_CPU_PIC_MISS, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_info) - HV_CPU_BASE == 0x5a8 && offsetof(HvCpu, helper_join) - HV_CPU_BASE == 0x5b8 &&
                offsetof(HvCpu, slot_info) - HV_CPU_BASE == 0x5c0 && offsetof(HvCpu, slots) - HV_CPU_BASE == 0x5c8, "HvCpu layout"); /* host/enter.S */
 _Static_assert(offsetof(HvCpu, ret_salt[0].v) - HV_CPU_BASE == HV_CPU_RET_SALT0, "HvCpu layout");

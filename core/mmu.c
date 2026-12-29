@@ -526,52 +526,99 @@ static uint16_t fresh_cid(HvCpu *cpu) {
     return (uint16_t)cpu->next_cid++;
 }
 
+static uint16_t fresh_ret_cid(HvCpu *cpu) {
+    uint32_t c = __atomic_fetch_add(&cpu->next_ret_cid, 1, __ATOMIC_RELAXED);
+    if (c == 0 || c >= 0xf000) {
+        hv_ret_clear(cpu); /* wipes ret_tab, pic_tab, and asid_ret_cid; resets next_ret_cid = 2 */
+        c = __atomic_fetch_add(&cpu->next_ret_cid, 1, __ATOMIC_RELAXED);
+    }
+    return (uint16_t)c;
+}
+
+static void clear_all_asid_ret(HvCpu *cpu) {
+    if (cpu->nasid_log <= HV_ASID_LOG)
+        for (uint32_t k = 0; k < cpu->nasid_log; k++) __atomic_store_n(&cpu->asid_ret_cid[cpu->asid_log[k]], 0, __ATOMIC_RELEASE);
+    else
+        memset(cpu->asid_ret_cid, 0, sizeof cpu->asid_ret_cid);
+}
+
 /* Empty a half of the return tables by giving it a new salt. From the CPU's own thread;
    the salts run out here, and it is the only one that may clear the tables. */
 static void ret_new(HvCpu *cpu, int kernel) {
-    if (cpu->ret_salt[kernel].v >> 48 >= 0xf000) {
-        hv_ret_clear(cpu); /* both halves: nothing is left under any salt */
+    if (kernel) {
+        if (cpu->ret_salt[1].v >> 48 >= 0xf000) {
+            hv_ret_clear(cpu); /* both halves: nothing is left under any salt */
+            return;
+        }
+        __atomic_add_fetch(&cpu->ret_salt[1].v, 1ull << 48, __ATOMIC_RELAXED);
         return;
     }
-    __atomic_add_fetch(&cpu->ret_salt[kernel].v, 1ull << 48, __ATOMIC_RELAXED);
+    uint16_t rcid = fresh_ret_cid(cpu);
+    int cur = current_asid(cpu);
+    if (cur >= 0) __atomic_store_n(&cpu->asid_ret_cid[cur], rcid, __ATOMIC_RELEASE);
+    __atomic_store_n(&cpu->ret_salt[0].v, (uint64_t)rcid << 48, __ATOMIC_RELEASE);
 }
 
 /* The same from another CPU's thread. 0 if it is too near running out to do it here. */
 static int ret_new_remote(HvCpu *cpu, int kernel) {
-    if (__atomic_load_n(&cpu->ret_salt[kernel].v, __ATOMIC_RELAXED) >> 48 >= 0xff00) return 0;
-    __atomic_add_fetch(&cpu->ret_salt[kernel].v, 1ull << 48, __ATOMIC_RELAXED);
+    if (kernel) {
+        if (__atomic_load_n(&cpu->ret_salt[1].v, __ATOMIC_RELAXED) >> 48 >= 0xff00) return 0;
+        __atomic_add_fetch(&cpu->ret_salt[1].v, 1ull << 48, __ATOMIC_RELAXED);
+        return 1;
+    }
+    if (__atomic_load_n(&cpu->next_ret_cid, __ATOMIC_RELAXED) >= 0xff00) return 0;
+    uint32_t c = __atomic_fetch_add(&cpu->next_ret_cid, 1, __ATOMIC_RELAXED);
+    if (c >= 0xff00) return 0;
+    __atomic_store_n(&cpu->ret_salt[0].v, (uint64_t)c << 48, __ATOMIC_RELEASE);
     return 1;
 }
 
+#define HV_WALK_ANY (~0ull)
+static void walk_begin(HvCpu *cpu, uint64_t va);
+static void walk_end(HvCpu *cpu);
+
 void hv_ijc_switch(HvCpu *cpu) {
     int asid = current_asid(cpu);
-    ret_new(cpu, 0); /* a switch forgets the old process's returns: its frames miss once at worst */
     if (asid < 0) { /* no ASIDs to tell processes apart: a switch forgets the old one */
+        ret_new(cpu, 0);
         cpu->ijc_salt[0] = (uint64_t)fresh_cid(cpu) << 48;
         return;
     }
+    /* Bracket with walk_begin(HV_WALK_ANY)/walk_end so concurrent remote TLBIs targeting this ASID detect
+       asid_ret_cid/asid_cid restoration and retry instead of leaving a stale salt live. */
+    walk_begin(cpu, HV_WALK_ANY);
     uint64_t base = cpu->ttbr0_el1 & OA_MASK & ~1ull;
     uint16_t cid = __atomic_load_n(&cpu->asid_cid[asid], __ATOMIC_ACQUIRE);
     if (!cid || cpu->asid_base[asid] != base) {
         cid = fresh_cid(cpu);
         __atomic_store_n(&cpu->asid_cid[asid], cid, __ATOMIC_RELEASE);
+        __atomic_store_n(&cpu->asid_ret_cid[asid], 0, __ATOMIC_RELEASE);
         cpu->asid_base[asid] = base;
         cpu->cid_asid[cid] = (uint16_t)asid;
         if (cpu->nasid_log < HV_ASID_LOG) cpu->asid_log[cpu->nasid_log] = (uint16_t)asid;
         if (cpu->nasid_log <= HV_ASID_LOG) cpu->nasid_log++;
     }
     cpu->ijc_salt[0] = (uint64_t)cid << 48;
+    uint16_t rcid = __atomic_load_n(&cpu->asid_ret_cid[asid], __ATOMIC_ACQUIRE);
+    if (!rcid) {
+        rcid = fresh_ret_cid(cpu);
+        __atomic_store_n(&cpu->asid_ret_cid[asid], rcid, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&cpu->ret_salt[0].v, (uint64_t)rcid << 48, __ATOMIC_RELEASE);
+    walk_end(cpu);
 }
 
 void hv_ijc_drop_asid(HvCpu *cpu, uint16_t asid) {
     if (cpu->m) cpu->m->stats.ijc_resets++;
     __atomic_store_n(&cpu->asid_cid[asid], 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&cpu->asid_ret_cid[asid], 0, __ATOMIC_RELEASE);
     int cur = current_asid(cpu);
     if (cur == asid || cur < 0) hv_ijc_switch(cpu); /* without ASIDs, any drop may be about the current process */
 }
 
 void hv_ijc_reset(HvCpu *cpu, int kernel) {
     if (cpu->m && cpu->m->stats_interval) cpu->m->stats.ijc_reset_kind[kernel ? 1 : 0]++;
+    if (!kernel) clear_all_asid_ret(cpu);
     ret_new(cpu, kernel);
     clear_last_fill(cpu->pc_state, 0);
     clear_last_fill(cpu->pc_state, 1);
@@ -783,25 +830,38 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
     HvMachine *m = cpu->m;
     HvPerCpu *p = cpu->pc_state;
     int ret_bumped = 0;
-    {   /* A return may lead into the page. For the kernel only if it is code the CPU has run;
-           xnu remaps data all the time and its code hardly ever. For a process only if it is the
-           one running: a switch forgets the returns of the others anyway. */
+    {   /* A return or PIC entry may lead into the page. For the kernel only if it is code the CPU has run.
+           For user space, per-ASID ret_salt[0] survives switches, so also clear asid_ret_cid[asid] for
+           non-current ASIDs when uexec_bloom indicates the page may hold user code. */
         uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
         uint32_t sl = (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
         const HvTlbEntry *ti = hv_tlb_ent(cpu, sl, 3);
         int some;
         if (kernel) {
             some = ti->tag == hv_exec_key(page | 1ull, ti->addend);
-        } else if (asid < 0 || asid == current_asid(cpu) || current_asid(cpu) < 0) {
+        } else {
             uint32_t ub = (uint32_t)(page >> HV_TLB_PAGE_BITS) & 32767u;
             some = !m || ((__atomic_load_n(&m->uexec_bloom[ub >> 6], __ATOMIC_RELAXED) >> (ub & 63u)) & 1u) != 0;
-        } else {
-            some = 0;
         }
         if (some) {
-            if (!remote) ret_new(cpu, kernel);
-            else if (!ret_new_remote(cpu, kernel)) return 0;
-            ret_bumped = 1;
+            if (kernel) {
+                if (!remote) ret_new(cpu, 1);
+                else if (!ret_new_remote(cpu, 1)) return 0;
+                ret_bumped = 1;
+            } else if (asid < 0) {
+                if (remote) return 0;
+                clear_all_asid_ret(cpu);
+                ret_new(cpu, 0);
+                ret_bumped = 1;
+            } else {
+                __atomic_store_n(&cpu->asid_ret_cid[asid], 0, __ATOMIC_RELEASE);
+                int cur = current_asid(cpu);
+                if (asid == cur || cur < 0) {
+                    if (!remote) ret_new(cpu, 0);
+                    else if (!ret_new_remote(cpu, 0)) return 0;
+                    ret_bumped = 1;
+                }
+            }
         }
     }
     if (m && p) {
@@ -819,8 +879,12 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
         if (drop) {
             if (remote && !kernel && asid < 0) return 0;
             if (!ret_bumped) {
-                if (!remote) ret_new(cpu, kernel);
-                else if (!ret_new_remote(cpu, kernel)) return 0;
+                if (!kernel && asid >= 0) __atomic_store_n(&cpu->asid_ret_cid[asid], 0, __ATOMIC_RELEASE);
+                if (kernel || asid < 0 || asid == current_asid(cpu) || current_asid(cpu) < 0) {
+                    if (!kernel && asid < 0) clear_all_asid_ret(cpu);
+                    if (!remote) ret_new(cpu, kernel);
+                    else if (!ret_new_remote(cpu, kernel)) return 0;
+                }
             }
             m->stats.reset_why[kernel ? 3 : 2]++;
             uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
@@ -921,6 +985,7 @@ void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
         hv_ijc_reset(cpu, 0);
         return;
     }
+    __atomic_store_n(&cpu->asid_ret_cid[asid], 0, __ATOMIC_RELEASE);
     if (asid == current_asid(cpu) || current_asid(cpu) < 0) ret_new(cpu, 0);
     uint64_t salt = current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48;
     uint32_t cid = (uint32_t)(salt >> 48);
@@ -1114,7 +1179,7 @@ static void prefill_l3_itlb_neighbors(HvCpu *cpu, uint64_t va, int el, const HvL
    fill from an old page table raced it (hv_tlbi_drop_remote_va).
    Each walk logs the page it may fill first (walk_page), so a TLBI of another page need not count it as a race.
    HV_WALK_ANY: a process switch, which saves and restores many entries and the stashes. */
-#define HV_WALK_ANY (~0ull)
+/* HV_WALK_ANY defined above. */
 #define WALK_LOG 8
 #define WALK_PAGE_BITS 0x00ffffffffffc000ull  /* by the low 56 bits, as drops compare tagged addresses */
 #define WALK_GROUP_BITS 0x00ffffffffff0000ull /* 64 KB aligned 4-page spatial prefill group */
@@ -1297,6 +1362,7 @@ int hv_tlbi_drop_remote_asid(HvCpu *target, uint16_t asid) {
     }
     stash_drop(p, (int)asid);
     __atomic_store_n(&target->asid_cid[asid], 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&target->asid_ret_cid[asid], 0, __ATOMIC_RELEASE);
     wc_bump_remote(target);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     uint32_t s2 = __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST);
@@ -1873,12 +1939,14 @@ static int ijc_note_page(const HvBlock *b) {
 
 void hv_ijc_drop_code_page(HvCpu *cpu, uint64_t v) {
     if (v == 1 || !cpu->pc_state) {
+        clear_all_asid_ret(cpu);
         ret_new(cpu, 0);
         ret_new(cpu, 1);
         return;
     }
     uint64_t page = v & ~(uint64_t)PAGE_MASK;
     int kernel = (page >> 55) & 1;
+    if (!kernel) clear_all_asid_ret(cpu);
     ret_new(cpu, kernel);
     if (kernel) {
         ijc_clear_page(cpu, page, 1, cpu->ijc_salt[1], 1);
@@ -2150,7 +2218,7 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
         if (reg != (3u << 14 | 0u << 11 | 2u << 7 | 0u << 3 | 0u)) return 0;
         if (hv_knob[HV_K_EL0WINDOW] || hv_knob[HV_K_SHAREDKEEP] >= 2 || hv_knob[HV_K_NOSTASH] ||
             current_asid(cpu) < 0 || m->watch_va || m->watch_pa ||
-            (cpu->ret_salt[0].v >> 48) >= 0xeff0u || cpu->next_cid >= 0xeff0u)
+            __atomic_load_n(&cpu->next_ret_cid, __ATOMIC_RELAXED) >= 0xeff0u || cpu->next_cid >= 0xeff0u)
             return 0;
         uint64_t v = xt;
         uint64_t old = cpu->ttbr0_el1;
@@ -2195,7 +2263,7 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             int kernel = (int)((va >> 55) & 1);
             /* If TLBI hits the page currently executing, or ret_salt is about to wrap (which calls memset), fall back. */
             if ((va & 0x00ffffffffffc000ull) == (info->pc & 0x00ffffffffffc000ull)) return 0;
-            if ((cpu->ret_salt[kernel].v >> 48) >= 0xeff0u) return 0;
+            if ((kernel ? (cpu->ret_salt[1].v >> 48) : __atomic_load_n(&cpu->next_ret_cid, __ATOMIC_RELAXED)) >= 0xeff0u) return 0;
             int asid = (int)(xt >> 48);
             int leaf = op2 == 5;
             if ((crm == 1 || crm == 3) && m->ncpus > 1) {
@@ -2227,7 +2295,7 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             uint64_t first = va & 0x00ffffffffffc000ull;
             uint64_t end = (va + len - 1) & 0x00ffffffffffc000ull;
             if (pc_page >= first && pc_page <= end) return 0;
-            if ((cpu->ret_salt[kernel].v >> 48) >= 0xeff0u) return 0;
+            if ((kernel ? (cpu->ret_salt[1].v >> 48) : __atomic_load_n(&cpu->next_ret_cid, __ATOMIC_RELAXED)) >= 0xeff0u) return 0;
             int asid = (int)(xt >> 48);
             int leaf = op2 == 5;
             uint64_t npages = (((va + len) - (va & ~PAGE_MASK)) + PAGE_MASK) >> HV_TLB_PAGE_BITS;

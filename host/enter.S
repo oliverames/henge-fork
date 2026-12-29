@@ -60,6 +60,7 @@
     .globl _hv_xjump_slot_thunk
     .globl _hv_ijc_miss_thunk
     .globl _hv_ret_miss_thunk
+    .globl _hv_pic_miss_thunk
     .globl _hv_refill_thunk
     .globl _hv_fp_enter
     .globl _hv_fp_leave
@@ -673,6 +674,40 @@ _hv_ijc_miss_thunk:
 1:  ldr x15, [x28, #0x130]
     str xzr, [x28, #CPU_MISS_SITE]
     b _hv_exit_thunk
+
+// hv_pic_miss_thunk: flagless compact PIC miss -> 2-way IJC lookup -> PIC refill.
+// Entry: x6 = target guest VA, x7 = pic_off (16-byte aligned) | flags (bits 3:0), spill[0] = pic_tag.
+_hv_pic_miss_thunk:
+    and x15, x7, #15              // flags (0..15), flagless
+    bic x7, x7, #15               // pic_off (0x1000..0x4ff0), flagless
+    str x7, [x28, #0x120]         // spill[1] = pic_off
+    str x15, [x28, #0x128]        // spill[2] = flags
+    and x7, x15, #1               // bank (0 user, 1 kernel)
+    add x7, x28, x7, lsl #3
+    ldr x7, [x7, #CPU_IJC_SALT]
+    eor x15, x6, x7               // x15 = ijc_tag = VA ^ ijc_salt[bank]
+    ldr x7, [x28, #0x128]         // flags
+    add x7, x28, x7, lsl #3
+    ldr x7, [x7, #CPU_IJC_TAB]
+    eor x6, x15, x15, lsr #16
+    eor x6, x6, x15, lsr #46
+    ubfx x6, x6, #2, #(IJC_BITS - 1)
+    add x6, x7, x6, lsl #5        // &set[0], kept intact across Way-0 miss
+    ldr x7, [x6]
+    eor x7, x7, x15
+    cbnz x7, 1f
+    ldr x6, [x6, #8]
+    b 2f
+1:  ldp x7, x6, [x6, #16]
+    eor x7, x7, x15
+    cbnz x7, 3f
+2:  ldr x15, [x28, #0x118]        // spill[0] = pic_tag (captured before IJC lookup)
+    ldr x7, [x28, #0x120]         // spill[1] = pic_off
+    add x7, x28, x7
+    stp x15, x6, [x7]
+    br x6
+3:  ldr x7, [x28, #0x128]         // flags
+    b _hv_ijc_miss_thunk
 
 // hv_refill_thunk: light TLB refill for a group check miss.
 // x6 = guest address, x7 = pointer to {.word rflags; b retry_hot; b copy_at}.

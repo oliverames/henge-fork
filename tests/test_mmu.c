@@ -865,6 +865,70 @@ int main(void) {
             }
         }
 
+        /* Wave 41b: per-ASID ret_salt[0] preservation across TTBR0 switches + full local/remote invalidation coherence. */
+        {
+            uint64_t tt_a = (10ull << 48) | r0a;
+            uint64_t tt_b = (11ull << 48) | r0b;
+            cpu.ttbr0_el1 = tt_a;
+            hv_ijc_switch(&cpu);
+            uint64_t rs_a0 = cpu.ret_salt[0].v;
+            cpu.ttbr0_el1 = tt_b;
+            hv_ijc_switch(&cpu);
+            uint64_t rs_b0 = cpu.ret_salt[0].v;
+            checks += 2;
+            if (rs_a0 == rs_b0) {
+                printf("  FAIL distinct ASIDs got identical ret_salt[0]: %llx\n", (unsigned long long)rs_a0);
+                failures++;
+            }
+            /* Switching B -> A must restore ASID 10's exact ret_salt[0] (keeping ret_tab[0] and pic_tab[0] warm). */
+            cpu.ttbr0_el1 = tt_a;
+            hv_ijc_switch(&cpu);
+            if (cpu.ret_salt[0].v != rs_a0) {
+                printf("  FAIL switching back to ASID 10 changed ret_salt[0]: got %llx want %llx\n",
+                       (unsigned long long)cpu.ret_salt[0].v, (unsigned long long)rs_a0);
+                failures++;
+            }
+            /* Remote ASID drop for non-current ASID 11 must invalidate ASID 11 without touching current ASID 10. */
+            int rda = hv_tlbi_drop_remote_asid(&cpu, 11);
+            checks += 3;
+            if (rda != 1 || cpu.ret_salt[0].v != rs_a0) {
+                printf("  FAIL remote ASID 11 drop affected current ASID 10: rda=%d rs=%llx\n", rda, (unsigned long long)cpu.ret_salt[0].v);
+                failures++;
+            }
+            cpu.ttbr0_el1 = tt_b;
+            hv_ijc_switch(&cpu);
+            uint64_t rs_b1 = cpu.ret_salt[0].v;
+            if (rs_b1 == rs_b0 || rs_b1 == rs_a0) {
+                printf("  FAIL ASID 11 reused old ret_salt[0] after remote ASID drop: %llx\n", (unsigned long long)rs_b1);
+                failures++;
+            }
+            /* Remote VA drop for non-current ASID 10 must clear asid_ret_cid[10] so returning to ASID 10 allocates a fresh salt. */
+            uint64_t uva = 0x100000ull;
+            uint32_t ub = (uint32_t)(uva >> HV_TLB_PAGE_BITS) & 32767u;
+            m.uexec_bloom[ub >> 6] |= 1ull << (ub & 63u);
+            int rdv = hv_tlbi_drop_remote_va_leaf(&cpu, uva, 10, 1);
+            if (rdv != 1 || cpu.ret_salt[0].v != rs_b1) {
+                printf("  FAIL remote VA drop for ASID 10 failed or touched ASID 11: rdv=%d rs=%llx\n", rdv, (unsigned long long)cpu.ret_salt[0].v);
+                failures++;
+            }
+            cpu.ttbr0_el1 = tt_a;
+            hv_ijc_switch(&cpu);
+            checks += 2;
+            if (cpu.ret_salt[0].v == rs_a0 || cpu.ret_salt[0].v == rs_b1) {
+                printf("  FAIL ASID 10 reused old ret_salt[0] after remote VA drop: %llx\n", (unsigned long long)cpu.ret_salt[0].v);
+                failures++;
+            }
+            /* Code-page SMC drop must invalidate ALL user ASIDs' ret_salt[0] (both current and non-current). */
+            uint64_t rs_a2 = cpu.ret_salt[0].v;
+            hv_ijc_drop_code_page(&cpu, uva | 2ull);
+            cpu.ttbr0_el1 = tt_b;
+            hv_ijc_switch(&cpu);
+            if (cpu.ret_salt[0].v == rs_b1 || cpu.ret_salt[0].v == rs_a2) {
+                printf("  FAIL ASID 11 reused old ret_salt[0] after hv_ijc_drop_code_page: %llx\n", (unsigned long long)cpu.ret_salt[0].v);
+                failures++;
+            }
+        }
+
         m.stats_interval = 0;
         hv_knob[HV_K_WALKCACHE] = saved_wc;
     }

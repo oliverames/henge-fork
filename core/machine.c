@@ -25,6 +25,7 @@ extern void hv_chain_slot_thunk(void);
 extern void hv_xjump_slot_thunk(void);
 extern void hv_ijc_miss_thunk(void);
 extern void hv_ret_miss_thunk(void);
+extern void hv_pic_miss_thunk(void);
 extern void hv_refill_thunk(void);
 
 static int init_rest(HvMachine *m);
@@ -396,8 +397,10 @@ void hv_cpu_kick(HvCpu *cpu) {
 void hv_ret_clear(HvCpu *cpu) {
     memset(cpu->pic_tab, 0, sizeof cpu->pic_tab);
     memset(cpu->ret_tab, 0, sizeof cpu->ret_tab);
+    memset(cpu->asid_ret_cid, 0, sizeof cpu->asid_ret_cid);
     for (int t = 0; t < HV_IJC_TABLES; t++) memcpy(cpu->ret_tab[t], &(uint64_t){4}, 8);
     cpu->ret_salt[0].v = cpu->ret_salt[1].v = 1ull << 48;
+    __atomic_store_n(&cpu->next_ret_cid, 2, __ATOMIC_RELEASE);
 }
 
 void hv_cpu_wake(HvCpu *cpu) {
@@ -829,6 +832,7 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->xjump_slot_thunk = (uint64_t)hv_xjump_slot_thunk;
     cpu->ijc_miss_thunk = (uint64_t)hv_ijc_miss_thunk;
     cpu->ret_miss_thunk = (uint64_t)hv_ret_miss_thunk;
+    cpu->pic_miss_thunk = (uint64_t)hv_pic_miss_thunk;
     cpu->refill_thunk = (uint64_t)hv_refill_thunk;
     cpu->commpage_tb = 0xfffffc088ull;
     cpu->slot_info = (uint64_t)(uintptr_t)m->slot_info;
