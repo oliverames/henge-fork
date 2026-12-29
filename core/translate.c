@@ -66,6 +66,7 @@ typedef struct {
     uint8_t cold;       /* emitted from the cold part (e.g. a group's fallback plain copy) */
     uint8_t retry_hot;  /* retry offset lives in hot even though o->cold is set (windowed Lfull_cold) */
     uint8_t reload_win; /* reload x7 = cpu->win_base in retry trampoline before jumping back to hot retry */
+    uint8_t sp_tlb;     /* access checked cpu->sp_tlb[el_idx]: pass HV_REFILL_SPTLB to hv_tlb_refill */
 } Ool;
 
 /* Loads and stores on one base register, close together in a block: the first
@@ -732,11 +733,12 @@ static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op);
 /* A memory slow path whose thunk may refill the TLB and resume at `retry`:
    the op word carries the refill flags (bits 18..8) and how far back retry is
    from where the helper would resume (bits 31..19, in words). */
-static void put_helper_refill(Emit *e, uint64_t pc, uint32_t insn, uint32_t rflags, uint32_t retry) {
+static void put_helper_refill(Emit *e, uint64_t pc, uint32_t insn, uint32_t rflags, uint32_t retry, int sp_tlb) {
     put_helper(e, pc, insn, HV_OP_MEM);
     uint32_t resume = e->n; /* where BLR returns (thunk already reloads x0) */
     uint32_t back = resume - retry;
-    if (back < (1u << 13) && rflags < (1u << 11)) e->pool[e->npool - 1] = (uint64_t)insn | (uint64_t)(HV_OP_MEM | rflags << 8 | back << 19) << 32;
+    if (back < (1u << 13) && rflags < (1u << 11))
+        e->pool[e->npool - 1] = (uint64_t)insn | (uint64_t)((HV_OP_MEM | (sp_tlb ? 0x80u : 0u)) | rflags << 8 | back << 19) << 32;
 }
 
 static int is_stolen(int reg);
@@ -1696,21 +1698,29 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 put(e, ADD_LSL(15, ch, 7, 0)); /* x15 = win_base + base_at_first + grp->lo */
                 e->pin_win = 1;
             } else {
-                int32_t gtlb = put_tlb_slot(e, 7, ch, g_el);
-                put(e, LDP_X_S(15, 7, 7, gtlb)); /* x15 = tag, x7 = addend */
+                int use_sptlb = hv_knob[HV_K_SPTLB] && op.rn == 31 && !e->in_cold && !e->flat;
                 uint32_t tbz_at = 0;
-                if (grp->store) {
+                if (use_sptlb) {
+                    put(e, 0x91000000u | (uint32_t)(HV_CPU_SP_TLB + g_el * 16) << 10 | 28u << 5 | 7u);
+                    put(e, LDP_X_S(15, 7, 7, 0)); /* x15 = tag, x7 = addend (L1d-hot, 0-dep on addr) */
                     tbz_at = e->n;
-                    put(e, TBZ_X(15, 0));
+                    put(e, TBZ_X(15, 0));         /* empty {0,0}, RO, or code-protected -> ool */
+                } else {
+                    int32_t gtlb = put_tlb_slot(e, 7, ch, g_el);
+                    put(e, LDP_X_S(15, 7, 7, gtlb)); /* x15 = tag, x7 = addend */
+                    if (grp->store) {
+                        tbz_at = e->n;
+                        put(e, TBZ_X(15, 0));
+                    }
                 }
                 put(e, SUB_X(15, ch, 15));
                 if (len > HV_TLB_ADJ + 1) put_add_imm(e, 15, 15, len - 1 - HV_TLB_ADJ);
                 put(e, UBFM_X(15, 15, HV_TLB_PAGE_BITS, 63));
                 put(e, CBNZ_X(15));
                 put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)gid, .nrestore = 3, .restore = {6, 7, 15},
-                                 .at2 = tbz_at, .has_at2 = (uint8_t)(grp->store != 0),
+                                 .at2 = tbz_at, .has_at2 = (uint8_t)(grp->store != 0 || use_sptlb),
                                  .addr = (uint8_t)ch, .retry = grp_retry,
-                                 .flags = (uint32_t)(grp->store ? 1 : 0) | (uint32_t)g_el << 1});
+                                 .flags = (uint32_t)(grp->store ? 1 : 0) | (uint32_t)g_el << 1 | (use_sptlb ? (1u << 11) : 0u)});
                 if (grp->need_slot) put(e, STR_X(7, 28, HV_CPU_GADDEND + 8 * grp->slot));
                 put(e, ADD_LSL(15, ch, 7, 0)); /* x15 = host address of base_at_first + grp->lo */
             }
@@ -2015,14 +2025,23 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         if (!win_reused) put(e, LDR_X(T, 28, HV_CPU_WIN_BASE));
         win_access = e->n;
     } else if (!role) {
-    int32_t tlb = put_tlb_slot(e, T, addr, el_idx);
-    put(e, LDP_X_S(U, T, T, tlb)); /* U = tag (+0), T = addend (+8) */
+    int can_refill = op.bytes <= 64 && !e->slow_mem;
+    int use_sptlb = hv_knob[HV_K_SPTLB] && sp_base && can_refill && !e->in_cold && !e->flat && !hv_knob[HV_K_TEST3];
     uint32_t tbz_at = 0;
-    if (op.store) {
+    if (use_sptlb) {
+        put(e, 0x91000000u | (uint32_t)(HV_CPU_SP_TLB + el_idx * 16) << 10 | 28u << 5 | (uint32_t)T);
+        put(e, LDP_X_S(U, T, T, 0)); /* U = tag (+0), T = addend (+8); 0-dep on addr, L1d-hot */
         tbz_at = e->n;
-        put(e, TBZ_X(U, 0)); /* bit 0 == 0 (RO, code-protected, or empty) -> slow */
-    } else if (op.align && op.bytes > 1) {
-        put(e, ORR_X_IMM1(U, U)); /* normalize RO tag (page_va - 16) to page_va - 15 before alignment subtract */
+        put(e, TBZ_X(U, 0)); /* bit 0 == 0 (empty {0,0}, RO, or code-protected) -> slow */
+    } else {
+        int32_t tlb = put_tlb_slot(e, T, addr, el_idx);
+        put(e, LDP_X_S(U, T, T, tlb)); /* U = tag (+0), T = addend (+8) */
+        if (op.store) {
+            tbz_at = e->n;
+            put(e, TBZ_X(U, 0)); /* bit 0 == 0 (RO, code-protected, or empty) -> slow */
+        } else if (op.align && op.bytes > 1) {
+            put(e, ORR_X_IMM1(U, U)); /* normalize RO tag (page_va - 16) to page_va - 15 before alignment subtract */
+        }
     }
     put(e, SUB_X(U, addr, U));
     if (op.align && op.bytes > 1) {
@@ -2038,18 +2057,18 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     put(e, CBNZ_X(U));
     /* No guest register (including writeback base) has been modified yet at the TLB check,
        so writeback, RMW, ordered, and vector forms can all use the light TLB refill and retry. */
-    int can_refill = op.bytes <= 64 && !e->slow_mem;
     uint32_t align_bit = (op.align && op.bytes > 1) ? (1u << 10) : 0;
     /* hv_tlb_refill's flags: bit 10 align, bit 9 set (refill enabled), bit 0 write, bits 2..1 table, 8..3 bytes - 1 */
     uint32_t rflags = can_refill ? (1u << 9) | align_bit | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
     uint32_t recheck_max = op.store ? HV_TLB_ADJ : HV_TLB_ADJ + 1;
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
-                     .at2 = tbz_at, .has_at2 = (uint8_t)(op.store != 0),
+                     .at2 = tbz_at, .has_at2 = (uint8_t)(op.store != 0 || use_sptlb),
                      /* Loads up to 16 bytes need exact recheck for RO pages (tag = page_va - 16 misses off = 0x3ff0); stores up to 15 bytes. */
-                     .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= recheck_max, .addr = (uint8_t)addr,
+                     .recheck = !use_sptlb && hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= recheck_max, .addr = (uint8_t)addr,
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
                      .retry = retry, .rflags = rflags,
-                     .flags = (can_refill ? (1u << 9) | align_bit : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3});
+                     .flags = (can_refill ? (1u << 9) | align_bit : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3,
+                     .sp_tlb = (uint8_t)use_sptlb});
     slow = e->nool - 1;
     }
     /* Single loads and stores take [addr, addend] directly (T holds addend); the rest want the host address in host. */
@@ -3201,7 +3220,7 @@ static int slow_stub(Emit *e, const Ool *o) {
     put(e, 0x10000000u | 2u << 5 | 15); /* adr x15, .+8 */
     put_island(e, ISLAND_SLOW);
     put(e, o->insn);
-    put(e, HV_OP_MEM | o->flags << 8 | (o->recheck ? 1u << 19 : 0) | after << 20 | retry << 25);
+    put(e, (HV_OP_MEM | (o->sp_tlb ? 0x80u : 0u)) | o->flags << 8 | (o->recheck ? 1u << 19 : 0) | after << 20 | retry << 25);
     put(e, (uint32_t)(o->pc >> 2));
     e->back[e->nback].at = e->n, e->back[e->nback].join = o->join, e->back[e->nback++].cold = o->cold;
     put(e, (uint32_t)(o->pc >> 34) & 0x3fff); /* and the distance, when it is known (hv_translate_place) */
@@ -3274,7 +3293,7 @@ static void emit_ool(Emit *e) {
                comes back to run the access again; else it is the usual helper. */
             put(e, MOV_X(7, o->addr));
             unspill(e, o->restore, o->nrestore);
-            put_helper_refill(e, o->pc, o->insn, o->rflags, retry);
+            put_helper_refill(e, o->pc, o->insn, o->rflags, retry, o->sp_tlb);
             put(e, B_OP);
             plink(e, e->n - 1, 1, o->join, o->cold);
             continue;

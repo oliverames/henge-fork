@@ -775,6 +775,96 @@ int main(void) {
             pt_ram->code_pages[code_pg] = 0;
         }
 
+        /* sp_tlb[3] coherence: fresh fill, fast promotion from main TLB, remote VA/range TLBI drops,
+           code-page protection, user process switch, and RO-page non-retry guard. */
+        {
+            const uint32_t SPTLB = 1u << 11;
+            uint64_t usp_va = 0x100040000ull; /* EL0 RW page mapped above */
+            cpu.ttbr0_el1 = (1ull << 48) | r0b;
+            cpu.pstate_extra = HV_PSTATE_PAN;
+            hv_tlb_flush(&cpu);
+            int rc0 = hv_tlb_refill(&cpu, usp_va, SPTLB | (1u << 9) | (0u << 1) | (7u << 3) | 1u);
+            int rc2 = hv_tlb_refill(&cpu, kva, SPTLB | (1u << 9) | (2u << 1) | (7u << 3) | 1u);
+            checks += 2;
+            if (rc0 != 0 || !hv_tlb_is_rw(cpu.sp_tlb[0].tag) || hv_tlb_tag_va(cpu.sp_tlb[0].tag) != usp_va) {
+                printf("  FAIL sp_tlb[0] fresh fill: rc=%d tag=%llx\n", rc0, (unsigned long long)cpu.sp_tlb[0].tag);
+                failures++;
+            }
+            if (rc2 != 0 || !hv_tlb_is_rw(cpu.sp_tlb[2].tag) || hv_tlb_tag_va(cpu.sp_tlb[2].tag) != kva) {
+                printf("  FAIL sp_tlb[2] fresh fill: rc=%d tag=%llx\n", rc2, (unsigned long long)cpu.sp_tlb[2].tag);
+                failures++;
+            }
+            /* Remote single-VA leaf TLBI on kernel stack must clear sp_tlb[2] while keeping sp_tlb[0]. */
+            int rdrop = hv_tlbi_drop_remote_va_leaf(&cpu, kva, -1, 1);
+            checks += 2;
+            if (rdrop != 1 || cpu.sp_tlb[2].tag != 0) {
+                printf("  FAIL remote VA TLBI left sp_tlb[2] live: r=%d tag=%llx\n", rdrop, (unsigned long long)cpu.sp_tlb[2].tag);
+                failures++;
+            }
+            if (hv_tlb_tag_va(cpu.sp_tlb[0].tag) != usp_va) {
+                printf("  FAIL kernel remote VA TLBI cleared user sp_tlb[0]\n");
+                failures++;
+            }
+            /* Fast promotion from main TLB: fill main TLB only, then promote into sp_tlb[2] with 0 extra refills. */
+            hv_tlb_refill(&cpu, kva, (1u << 9) | (2u << 1) | (7u << 3) | 1u);
+            uint64_t refills_before = m.stats.refills;
+            int rprom = hv_tlb_refill(&cpu, kva, SPTLB | (1u << 9) | (2u << 1) | (7u << 3));
+            checks += 2;
+            if (rprom != 0 || hv_tlb_tag_va(cpu.sp_tlb[2].tag) != kva) {
+                printf("  FAIL sp_tlb[2] fast promotion: rc=%d tag=%llx\n", rprom, (unsigned long long)cpu.sp_tlb[2].tag);
+                failures++;
+            }
+            if (m.stats.refills != refills_before) {
+                printf("  FAIL sp_tlb[2] fast promotion walked page tables unexpectedly\n");
+                failures++;
+            }
+            /* Remote range TLBI: non-overlapping preserves sp_tlb[2], overlapping clears sp_tlb[2]. */
+            hv_tlbi_drop_remote_range_leaf(&cpu, kva + 0x8000, 2, -1, 1);
+            checks++;
+            if (hv_tlb_tag_va(cpu.sp_tlb[2].tag) != kva) {
+                printf("  FAIL non-overlapping remote range TLBI cleared sp_tlb[2]\n");
+                failures++;
+            }
+            hv_tlbi_drop_remote_range_leaf(&cpu, kva - 0x4000, 3, -1, 1);
+            checks++;
+            if (cpu.sp_tlb[2].tag != 0) {
+                printf("  FAIL overlapping remote range TLBI left sp_tlb[2] live: %llx\n", (unsigned long long)cpu.sp_tlb[2].tag);
+                failures++;
+            }
+            /* Code-page protection must clear sp_tlb[2]. */
+            hv_tlb_refill(&cpu, kva, SPTLB | (1u << 9) | (2u << 1) | (7u << 3) | 1u);
+            pt_ram->code_pages[pt_pg] = 1;
+            hv_tlb_protect_code_page(&cpu, pt_ram, pt_pg);
+            checks++;
+            if (cpu.sp_tlb[2].tag != 0) {
+                printf("  FAIL hv_tlb_protect_code_page left sp_tlb[2] live: %llx\n", (unsigned long long)cpu.sp_tlb[2].tag);
+                failures++;
+            }
+            pt_ram->code_pages[pt_pg] = 0;
+            /* User TTBR0 switch must clear sp_tlb[0] while preserving kernel sp_tlb[2]. */
+            hv_tlb_refill(&cpu, kva, SPTLB | (1u << 9) | (2u << 1) | (7u << 3) | 1u);
+            hv_tlb_refill(&cpu, usp_va, SPTLB | (1u << 9) | (0u << 1) | (7u << 3) | 1u);
+            hv_tlb_switch_user(&cpu, (1ull << 48) | r0b, (2ull << 48) | r0a);
+            checks += 2;
+            if (cpu.sp_tlb[0].tag != 0) {
+                printf("  FAIL hv_tlb_switch_user left user sp_tlb[0] live: %llx\n", (unsigned long long)cpu.sp_tlb[0].tag);
+                failures++;
+            }
+            if (hv_tlb_tag_va(cpu.sp_tlb[2].tag) != kva) {
+                printf("  FAIL hv_tlb_switch_user cleared kernel sp_tlb[2]\n");
+                failures++;
+            }
+            /* RO page with HV_REFILL_SPTLB must NOT populate sp_tlb[1] and must return non-zero (no retry loop). */
+            cpu.pstate_extra = 0;
+            hv_tlb_flush(&cpu);
+            int rro = hv_tlb_refill(&cpu, ro_va, SPTLB | (1u << 9) | (1u << 1) | (7u << 3));
+            checks++;
+            if (rro == 0 || cpu.sp_tlb[1].tag != 0) {
+                printf("  FAIL RO sp_tlb refill must reject retry and keep sp_tlb empty: rc=%d tag=%llx\n", rro, (unsigned long long)cpu.sp_tlb[1].tag);
+                failures++;
+            }
+        }
+
         m.stats_interval = 0;
         hv_knob[HV_K_WALKCACHE] = saved_wc;
     }

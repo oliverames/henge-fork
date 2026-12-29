@@ -696,7 +696,7 @@ uint32_t hv_helper(HvCpu *cpu, const HvHelperInfo *info_in) {
 
 static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     HvHelperInfo info_copy = *info_in;
-    info_copy.op &= 0xff; /* the rest: hv_helper_thunk's refill flags */
+    info_copy.op &= 0x7f; /* bit 7: HV_REFILL_SPTLB flag; bits 31..8: refill flags */
     const HvHelperInfo *info = &info_copy;
     if (info->op < 12 && cpu->m->stats_interval) cpu->m->stats.helper[info->op]++;
     if (cpu->m->stats_interval && (info->op == HV_OP_MRS || info->op == HV_OP_MSR || info->op == HV_OP_SYS))

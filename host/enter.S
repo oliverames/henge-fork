@@ -334,6 +334,10 @@ _hv_helper_thunk:
     str x6, [x28, #0x130]         // spill[3]: free in a slow path, its registers are back
     BEFORE_C_NO_X30
     mov x1, x7
+    ldr w2, [x6, #12]
+    tbz w2, #7, Lht_sptlb_done
+    orr w15, w15, #(1 << 11)
+Lht_sptlb_done:
     mov w2, w15
     bl _hv_tlb_refill
     cbnz x0, Lht_refill_fail
@@ -531,6 +535,9 @@ _hv_slow_thunk:
     BEFORE_C
     mov x1, x6
     ubfx w2, w7, #8, #11
+    tbz w7, #7, Lslow_refill_call
+    orr w2, w2, #(1 << 11)
+Lslow_refill_call:
     bl _hv_tlb_refill
     cbz x0, Lslow_refill_ok
     cmp x0, #2

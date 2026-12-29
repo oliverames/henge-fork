@@ -30,7 +30,7 @@ extern void hv_refill_thunk(void);
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_SHARED_KEEP", "HV_EL0_WINDOW", "HV_WALK_CACHE", "HV_REGCACHE", "HV_COMPACT", "HV_NO_STASH", "HV_NO_PIC"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_SHARED_KEEP", "HV_EL0_WINDOW", "HV_WALK_CACHE", "HV_REGCACHE", "HV_COMPACT", "HV_NO_STASH", "HV_NO_PIC", "HV_SP_TLB"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -119,6 +119,7 @@ static int init_rest(HvMachine *m) {
     if (getenv("HV_JIT_SEGMENTS")) hv_knob[HV_K_JITSEGS] = atoi(getenv("HV_JIT_SEGMENTS"));
     if (getenv("HV_SHARED_KEEP")) hv_knob[HV_K_SHAREDKEEP] = atoi(getenv("HV_SHARED_KEEP"));
     if (getenv("HV_EL0_WINDOW")) hv_knob[HV_K_EL0WINDOW] = atoi(getenv("HV_EL0_WINDOW"));
+    if (getenv("HV_SP_TLB")) hv_knob[HV_K_SPTLB] = atoi(getenv("HV_SP_TLB"));
     /* Sleep on TLBI ack waits via __ulock_wait instead of spinning: on a thermal-throttled iPhone,
        iOS deschedules vCPUs and spinning burned 18-27% of a CPU waiting for an off-core vCPU.
        HV_SYNC_WAIT=0 restores spinning for A/B tests. */

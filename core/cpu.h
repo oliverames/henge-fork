@@ -157,9 +157,11 @@ typedef struct HvCpu {
     uint32_t exit_req;         /* 0x600: set (by another thread too) to make chained blocks leave; isolated 128 B line */
     char exit_req_pad_post[0x680 - 0x604];
     uint64_t cntv_ctl;         /* 0x680: virtual timer control (ENABLE/IMASK), read inline by MRS CNTV_CTL_EL0 */
+    uint64_t sp_tlb_pad;       /* 0x688: align sp_tlb to 16 bytes for single-copy atomic 16-byte LDP (FEAT_LSE2) */
+    HvTlbEntry sp_tlb[3];      /* 0x690: 1-entry L1d-hot stack TLB per data table (0 EL0, 1 EL1, 2 EL1+PAN); tag==0 empty */
     /* Per-site L1d indirect-branch PIC (0x1000..0x4fff): bank 0 = EL0 normal (flags 0), bank 1 = EL1+SPX+PAN (flags 7).
        Tags are VA ^ ret_salt[bank]; empty entries hold {0, 0}. */
-    char ret_pad[HV_CPU_PIC_TAB - 0x688];
+    char ret_pad[HV_CPU_PIC_TAB - 0x6c0];
     uint64_t pic_tab[2][1u << HV_PIC_BITS][2];
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from x28, as the
@@ -248,6 +250,7 @@ typedef struct HvCpu {
 #define HV_CPU_FAR_EL1     0x3b8
 #define HV_CPU_EXIT_REQ    0x600
 #define HV_CPU_CNTV_CTL    0x680
+#define HV_CPU_SP_TLB      0x690
 #define HV_CPU_COMMPAGE_TB 0x5e0
 #define HV_CPU_EL0_CNT     0x3c4
 #define HV_CPU_LAST_STUB   0x3c8
@@ -322,6 +325,8 @@ _Static_assert(offsetof(HvCpu, xjump_slot_thunk) - HV_CPU_BASE == HV_CPU_XJUMP_S
 _Static_assert(offsetof(HvCpu, ijc_miss_thunk) - HV_CPU_BASE == HV_CPU_IJC_MISS, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_miss_thunk) - HV_CPU_BASE == HV_CPU_RET_MISS, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, refill_thunk) - HV_CPU_BASE == HV_CPU_REFILL_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, sp_tlb) - HV_CPU_BASE == HV_CPU_SP_TLB, "HvCpu layout");
+_Static_assert((HV_CPU_SP_TLB & 15) == 0, "sp_tlb 16-byte alignment");
 _Static_assert(offsetof(HvCpu, commpage_tb) - HV_CPU_BASE == HV_CPU_COMMPAGE_TB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_info) - HV_CPU_BASE == 0x5a8 && offsetof(HvCpu, helper_join) - HV_CPU_BASE == 0x5b8 &&
                offsetof(HvCpu, slot_info) - HV_CPU_BASE == 0x5c0 && offsetof(HvCpu, slots) - HV_CPU_BASE == 0x5c8, "HvCpu layout"); /* host/enter.S */
