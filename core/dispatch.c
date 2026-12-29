@@ -803,7 +803,7 @@ static void *fast_resume(HvCpu *cpu) {
     if ((int)((va >> 55) & 1) != kernel || (va & 3)) return NULL;
     uint64_t *tab = p->ijc + (size_t)(flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
     void *code = NULL;
-    if (!kernel && cpu->ijc_shared_salt) {
+    if (!kernel && cpu->ijc_shared_salt && (va - 0x180000000ull) < (8ull << 30)) {
         uint64_t stag = va ^ cpu->ijc_shared_salt;
         uint64_t *sent = tab + (size_t)hv_ijc_index(stag) * 2;
         if (sent[0] == stag) code = (void *)(uintptr_t)sent[1];

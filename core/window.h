@@ -24,6 +24,7 @@ struct HvPerCpu;
 int hv_window_enabled(void);                  /* mode, or 0 */
 int hv_window_win2_shift(void);               /* secondary heap window log2 size (30..36), or 0 */
 int hv_kwindow_shift(void);                   /* HV_EL1_WINDOW log2 size (30..36), or 0 */
+uint64_t hv_kwindow_latched_tag(const struct HvMachine *m); /* latched kwin tag (lo >> shift), or ~0ull */
 HV_PRESERVE_MOST void hv_window_note_hi_refill(HvCpu *cpu, uint64_t va); /* latch win2 on hot >=64GB UXN=1 heap */
 HV_PRESERVE_MOST void hv_kwindow_note_refill(HvCpu *cpu, uint64_t va);   /* latch global TTBR1 kernel window */
 HV_PRESERVE_MOST void hv_swin_note_refill(HvCpu *cpu, uint64_t va, int writable); /* discover pure-RO shared-dyld chunks */

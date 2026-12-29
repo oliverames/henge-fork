@@ -1340,6 +1340,13 @@ HV_PRESERVE_MOST void hv_kwindow_note_refill(HvCpu *cpu, uint64_t va) {
     spin_unlock(&kw->lock);
 }
 
+uint64_t hv_kwindow_latched_tag(const HvMachine *m) {
+    const HvKernelWindow *kw = m ? m->kwin : NULL;
+    if (!kw || !kw->shift) return ~0ull;
+    uint64_t lo = __atomic_load_n(&kw->lo, __ATOMIC_RELAXED);
+    return lo == ~0ull ? ~0ull : (lo >> kw->shift);
+}
+
 int hv_kwindow_try_drop_fast(HvCpu *cpu, uint64_t va, uint64_t len) {
     HvKernelWindow *kw = (cpu && cpu->m) ? cpu->m->kwin : NULL;
     if (!kw || !len) return 1;
@@ -2249,6 +2256,31 @@ static int swin_signal(HvMachine *m, HvCpu *cpu, HvSharedWindow *sw, uint64_t ad
                             if (sw_map_run_locked(m, sw, va, host0, run) == 0) {
                                 done = 1;
                                 mapped_pages = run;
+                                /* Bounded 64 KB non-contiguous L3 neighbor prefault (now 1-syscall RO vm_map):
+                                   XNU demand-paged frames are rarely physically contiguous; pre-mapping up to 3
+                                   neighboring valid RO pages in the same 64 KB cluster cuts SIGBUS traps 3-4x. */
+                                if (run < 4u && sw->n + 8u < MAXPAGES) {
+                                    uint64_t l2_lo = va & ~(L2_REGION_BYTES - 1);
+                                    uint64_t cl_lo = va & ~(4ull * WPAGE - 1);
+                                    uint64_t cl_hi = cl_lo + 4ull * WPAGE;
+                                    if (cl_lo < l2_lo) cl_lo = l2_lo;
+                                    if (cl_lo < sw->va_lo) cl_lo = sw->va_lo;
+                                    if (cl_hi > run_lim) cl_hi = run_lim;
+                                    uint64_t run_end = va + (uint64_t)run * WPAGE;
+                                    for (uint64_t va_k = cl_lo; va_k < cl_hi; va_k += WPAGE) {
+                                        if (va_k >= va && va_k < run_end) continue;
+                                        if (sw_find(sw, va_k) >= 0) continue;
+                                        uint32_t idx_k = (uint32_t)((va_k >> HV_TLB_PAGE_BITS) & 2047u);
+                                        uint64_t dk = __atomic_load_n(&l3_host[idx_k], __ATOMIC_RELAXED);
+                                        if ((dk & 0x403ull) != 0x403ull) continue;
+                                        int apk = (int)((dk >> 6) & 3u);
+                                        if (!((apk & 1) && !(ap_table & 1)) || !((apk & 2) || (ap_table & 2))) continue;
+                                        uint64_t pa_k = dk & oa_mask & ~(WPAGE - 1);
+                                        if (pa_k < ram->pa || pa_k + WPAGE - ram->pa > ram->size) continue;
+                                        if (sw_map_run_locked(m, sw, va_k, ram->host + (pa_k - ram->pa), 1) == 0)
+                                            mapped_pages++;
+                                    }
+                                }
                             }
                         }
                     }
@@ -2484,6 +2516,32 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                 if (map_run_locked(m, w, run_va, run_host, run, rw) == 0) {
                     done = 1;
                     mapped_pages = run;
+                    /* Bounded 64 KB non-contiguous L3 neighbor prefault: XNU demand-paged frames are rarely
+                       physically contiguous, and RO neighbors now use 1-syscall vm_map (zero mprotect/IPIs). */
+                    if (l3_host && run < 4u && w->n + 8u < MAXPAGES) {
+                        uint64_t cl_lo = va & ~(4ull * WPAGE - 1);
+                        uint64_t cl_hi = cl_lo + 4ull * WPAGE;
+                        if (cl_lo < run_lo_lim) cl_lo = run_lo_lim;
+                        if (cl_hi > run_lim) cl_hi = run_lim;
+                        uint64_t run_end = run_va + (uint64_t)run * WPAGE;
+                        for (uint64_t va_k = cl_lo; va_k < cl_hi; va_k += WPAGE) {
+                            if (va_k >= run_va && va_k < run_end) continue;
+                            if (find(w, va_k) >= 0) continue;
+                            uint32_t idx_k = (uint32_t)((va_k >> HV_TLB_PAGE_BITS) & 2047u);
+                            uint64_t dk = __atomic_load_n(&l3_host[idx_k], __ATOMIC_RELAXED);
+                            if ((dk & 0x403ull) != 0x403ull) continue;
+                            if (is_win2 && !(((dk >> 54) & 1u) | (uint64_t)uxn_table)) continue;
+                            int apk = (int)((dk >> 6) & 3u);
+                            if (!((apk & 1) && !(ap_table & 1))) continue;
+                            int wk_w = !((apk & 2) || (ap_table & 2));
+                            uint64_t pa_k = dk & oa_mask & ~(WPAGE - 1);
+                            if (pa_k < ram->pa || pa_k + WPAGE - ram->pa > ram->size) continue;
+                            uint64_t pg_k = (pa_k - ram->pa) >> HV_TLB_PAGE_BITS;
+                            int rw_k = wk_w && !ram->readonly && !__atomic_load_n(&ram->code_pages[pg_k], __ATOMIC_SEQ_CST);
+                            if (map_run_locked(m, w, va_k, ram->host + (pa_k - ram->pa), 1, rw_k) == 0)
+                                mapped_pages++;
+                        }
+                    }
                     if (!is_win2 && va >= WIN_SHARED_LO && ((va - WIN_SHARED_LO) >> 25) < WIN_SHARED_CHUNKS) {
                         uint32_t ch = (uint32_t)((va - WIN_SHARED_LO) >> 25);
                         if (!((w->shared_mask[ch >> 6] >> (ch & 63)) & 1u)) {

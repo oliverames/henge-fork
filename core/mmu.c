@@ -3190,7 +3190,7 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
         if (m->stats_interval) m->stats.fr_fail[2]++;
         return 2;
     }
-    if (cpu->timer_due && (!(cpu->daif & HV_PSTATE_I) || !(cpu->daif & HV_PSTATE_F)) && fast_host_now() >= cpu->timer_due) {
+    if (cpu->timer_due && ((cpu->cntv_ctl & 3) == 1) && (!(cpu->daif & HV_PSTATE_I) || !(cpu->daif & HV_PSTATE_F)) && fast_host_now() >= cpu->timer_due) {
         /* Force run_loop to service m->tick immediately instead of waiting for since_tick == 64. */
         __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_RELAXED);
         if (m->stats_interval) m->stats.fr_fail[3]++;
@@ -3206,7 +3206,7 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
     if ((int)((va >> 55) & 1) != kernel || (va & 3u)) return 2;
     uint64_t *tab = p->ijc + (size_t)(flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
     void *code = NULL;
-    if (!kernel && cpu->ijc_shared_salt) {
+    if (!kernel && cpu->ijc_shared_salt && (va - 0x180000000ull) < (8ull << 30)) {
         uint64_t stag = va ^ cpu->ijc_shared_salt;
         uint64_t *sent = tab + (size_t)hv_ijc_index(stag) * 2;
         if (sent[0] == stag) code = (void *)(uintptr_t)sent[1];
@@ -3278,7 +3278,7 @@ static HvBlock *ijc_resolve_block(HvCpu *cpu, uint64_t va, uint32_t flags) {
     if (m->stats_interval) { /* what the fill replaces, as the dispatcher counts it */
         uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
         uint64_t salt = cpu->ijc_salt[kernel];
-        if (!kernel && cpu->ijc_shared_salt) {
+        if (!kernel && cpu->ijc_shared_salt && (va - 0x180000000ull) < (8ull << 30)) {
             uint64_t c = ((b->va & 0x00ffffffffffffffull) - SHARED_LO) >> 25;
             if (c < SHARED_CHUNKS && ((pcs->shared_ijc_avail[c >> 6] >> (c & 63)) & 1u)) salt = cpu->ijc_shared_salt;
         }
