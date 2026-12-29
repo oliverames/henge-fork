@@ -37,6 +37,7 @@ void hv_tlb_flush(HvCpu *cpu);
 void hv_tlb_flush_va(HvCpu *cpu, uint64_t va);
 void hv_tlb_flush_user(HvCpu *cpu);
 void hv_tlb_flush_user_all(HvCpu *cpu);
+void hv_tlb_flush_user_switch(HvCpu *cpu);
 int hv_tlb_check_kernel(HvCpu *cpu);
 void hv_kva_hist_dump(FILE *f); /* HV_KVA_HIST, see mmu.c */
 /* A big range of kernel VAs: its kernel entries and cached branch targets, not every process's entries. */

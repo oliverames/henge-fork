@@ -703,6 +703,8 @@ int hv_window_switch_fast(HvCpu *cpu, uint64_t new_ttbr0, int new_is_real) {
     return 1;
 }
 
+static int range_hits_shared_mask(const HvWindow *w, uint64_t va_masked, uint64_t end);
+
 int hv_window_try_drop_fast(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
     HvWindowPool *pool = (cpu && cpu->m) ? cpu->m->win_pool : NULL;
     if (!pool || !len) return 1;
@@ -710,23 +712,46 @@ int hv_window_try_drop_fast(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
     uint64_t w1_hi = pool->va_lo + pool->size;
     int in_w1 = lo < w1_hi && (len >= w1_hi - lo ? w1_hi : lo + len) > pool->va_lo;
     if (!in_w1 && !pool->win2_shift) return 1;
-    if (in_w1 && len > WPAGE) return 0; /* multi-page range inside primary window: let full helper handle mmap unmaps */
+    if (len > 16u * WPAGE) return 0; /* large range: let full helper handle bulk mmap unmaps */
     if (asid >= 0 && ((cpu->tcr_el1 >> 22) & 1)) asid = -1;
-    uint64_t pg = lo & ~(WPAGE - 1);
+    uint64_t w1_end = in_w1 ? (len >= w1_hi - lo ? w1_hi : lo + len) : 0;
+    uint64_t first = lo & ~(WPAGE - 1);
+    uint64_t last_end = (lo + len + WPAGE - 1) & ~(WPAGE - 1);
     for (int i = 0; i < pool->nwin; i++) {
         HvWindow *w = pool->win[i];
         win_lock(w);
         int w2_hit = !in_w1 && range_overlaps_win2(w, lo, len);
-        int asid_match = asid < 0 || !w->ttbr0 || (int)(w->ttbr0 >> 48) == asid;
+        uint64_t wt = __atomic_load_n(&w->ttbr0, __ATOMIC_RELAXED);
+        int asid_match = asid < 0 || !wt || (int)(wt >> 48) == asid ||
+                         (in_w1 && range_hits_shared_mask(w, lo, w1_end));
         int hit = 0;
-        if (w->n && asid_match) {
-            if (w2_hit && len > WPAGE) hit = 1;
-            else if ((in_w1 || w2_hit) && find(w, pg) >= 0) hit = 1;
+        if (w->n && asid_match && (in_w1 || w2_hit)) {
+            for (uint64_t pg = first; pg < last_end; pg += WPAGE) {
+                if (find(w, pg) >= 0) {
+                    hit = 1;
+                    break;
+                }
+            }
         }
         win_unlock(w);
         if (hit) return 0;
     }
     return 1;
+}
+
+int hv_window_has_stale_asid_fast(HvCpu *cpu, int asid, uint64_t keep_ttbr0) {
+    HvWindowPool *pool = (cpu && cpu->m) ? cpu->m->win_pool : NULL;
+    if (!pool) return 0;
+    if (asid < 0 || ((cpu->tcr_el1 >> 22) & 1)) return 1;
+    for (int i = 0; i < pool->nwin; i++) {
+        HvWindow *w = pool->win[i];
+        win_lock(w);
+        uint64_t wt = __atomic_load_n(&w->ttbr0, __ATOMIC_RELAXED);
+        int stale = w->n != 0 && (!wt || ((int)(wt >> 48) == asid && wt != keep_ttbr0));
+        win_unlock(w);
+        if (stale) return 1;
+    }
+    return 0;
 }
 
 void hv_window_switch(HvCpu *cpu, uint64_t old_ttbr0, uint64_t new_ttbr0, int new_is_real,
@@ -844,6 +869,30 @@ void hv_window_drop_asid(HvCpu *cpu, int asid) {
     for (int i = 0; i < pool->nwin; i++) {
         HvWindow *w = pool->win[i];
         if (asid < 0 || !w->ttbr0 || (int)(w->ttbr0 >> 48) == asid) {
+            win_lock(w);
+            drop_all_locked(w);
+            if (w->refcount == 0) {
+                reset_win2_locked(w);
+                __atomic_store_n(&w->ttbr0, 0, __ATOMIC_RELEASE);
+            }
+            win_unlock(w);
+        }
+    }
+    pool_unlock(pool);
+}
+
+void hv_window_drop_stale_asid(HvCpu *cpu, int asid, uint64_t keep_ttbr0) {
+    HvWindowPool *pool = (cpu && cpu->m) ? cpu->m->win_pool : NULL;
+    if (!pool) return;
+    if (asid < 0 || ((cpu->tcr_el1 >> 22) & 1)) {
+        hv_window_drop_all(cpu);
+        return;
+    }
+    pool_lock(pool);
+    for (int i = 0; i < pool->nwin; i++) {
+        HvWindow *w = pool->win[i];
+        uint64_t wt = w->ttbr0;
+        if (!wt || ((int)(wt >> 48) == asid && wt != keep_ttbr0)) {
             win_lock(w);
             drop_all_locked(w);
             if (w->refcount == 0) {

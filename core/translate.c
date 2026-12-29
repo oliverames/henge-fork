@@ -519,16 +519,19 @@ static void put_ijc_jump(Emit *e, int check) {
     put_ijc_jump_reg(e, check, 15);
 }
 
-/* L1d-resident per-site monomorphic PIC in front of the 4 MiB IJC for BR/BLR (flags 0 or EL1+SPX+PAN).
+/* L1d-resident per-site 2-way PIC in front of the 4 MiB IJC for BR/BLR (flags 0 or EL1+SPX+PAN).
+   Hot path checks Way 0 directly off x28 (0 extra hot words); cold path checks Way 1 on the same
+   cache line before falling through to the 2-way IJC and demoting Way 0 -> Way 1 on refill.
    Tags use ret_salt[bank], saved to spill[0] before the cold IJC lookup so concurrent remote TLBIs that
    bump ret_salt can never race a stale target into pic_tab. */
 static void put_pic_ijc_jump_reg(Emit *e, int check, int src, uint64_t pc) {
     int p0 = e->in_cold;
     uint32_t bank = (e->flags & HV_BLOCK_EL1) ? 1u : 0u;
     uint64_t site_pa = e->block_pa + (pc - e->block_va);
-    uint32_t pic_id = (uint32_t)(((site_pa >> 2) ^ (site_pa >> 11)) & ((1u << HV_PIC_BITS) - 1u));
-    uint32_t pic_off = HV_CPU_PIC_TAB + bank * HV_PIC_TAB_BYTES + pic_id * 16u;
-    _Static_assert(HV_CPU_PIC_TAB + 2u * HV_PIC_TAB_BYTES <= 32768u, "pic_tab fits in direct LDR_X/STR_X imm12");
+    uint32_t bits = bank ? HV_PIC_EL1_BITS : HV_PIC_EL0_BITS;
+    uint32_t pic_id = (uint32_t)(((site_pa >> 2) ^ (site_pa >> 11)) & ((1u << bits) - 1u));
+    uint32_t pic_off = HV_CPU_PIC_TAB + (bank ? HV_PIC_EL0_BYTES : 0u) + pic_id * 32u;
+    _Static_assert(HV_CPU_PIC_TAB + HV_PIC_EL0_BYTES + HV_PIC_EL1_BYTES <= 32768u, "pic_tab fits in direct LDR_X/STR_X imm12");
     uint32_t to_exit = 0;
     if (check) {
         put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 6); /* ldr w6, [x28, #exit_req] */
@@ -539,19 +542,19 @@ static void put_pic_ijc_jump_reg(Emit *e, int check, int src, uint64_t pc) {
     if (src == 15) {
         /* Keep exact VA in x15 across the check so a concurrent ret_salt bump can never corrupt the miss VA. */
         put(e, LDR_X(6, 28, HV_CPU_RET_SALT(bank)));
-        put(e, LDR_X(7, 28, pic_off));                                   /* direct x28-indexed PIC tag (0 ALU dep) */
+        put(e, LDR_X(7, 28, pic_off));                                   /* Way 0 direct x28-indexed PIC tag (0 ALU dep) */
         put(e, 0xca000000u | 6u << 16 | 15u << 5 | 6u);                  /* eor x6, x15, ret_salt = pic_tag */
         put(e, 0xca000000u | 6u << 16 | 7u << 5 | 7u);                   /* eor x7, x7, x6 */
         to_miss1 = e->n;
         put(e, CBNZ_X(7));
-        put(e, LDR_X(7, 28, pic_off + 8u));                              /* direct x28-indexed PIC target (x6 still = pic_tag) */
+        put(e, LDR_X(7, 28, pic_off + 8u));                              /* Way 0 target (x6 still = pic_tag) */
         to_miss2 = e->n;
         put(e, CBZ_X(7));                                                /* guard empty {0, 0} if VA == ret_salt */
         put(e, BR_X(7));
     } else {
         put(e, LDR_X(15, 28, HV_CPU_RET_SALT(bank)));
         put(e, 0xca000000u | 15u << 16 | (uint32_t)src << 5 | 15u);      /* eor x15, src, ret_salt */
-        put(e, LDR_X(7, 28, pic_off));                                   /* direct x28-indexed PIC tag + target (0 ALU dep) */
+        put(e, LDR_X(7, 28, pic_off));                                   /* Way 0 tag + target (0 ALU dep) */
         put(e, LDR_X(6, 28, pic_off + 8u));
         put(e, 0xca000000u | 15u << 16 | 7u << 5 | 7u);                  /* eor x7, x7, x15 */
         to_miss1 = e->n;
@@ -563,8 +566,20 @@ static void put_pic_ijc_jump_reg(Emit *e, int check, int src, uint64_t pc) {
     if (!p0) cold_on(e);
     link_here(e, to_miss1, p0);
     link_here(e, to_miss2, p0);
+    /* Way 1 check (cold, same L1d cache line): catches bimorphic C++ vtables and JSC inline caches. */
+    uint32_t tag_reg = src == 15 ? 6u : 15u;
+    put(e, LDR_X(7, 28, pic_off + 16u));
+    put(e, 0xca000000u | tag_reg << 16 | 7u << 5 | 7u);                  /* eor x7, x7, pic_tag */
+    uint32_t to_w1_miss1 = e->n;
+    put(e, CBNZ_X(7));
+    put(e, LDR_X(7, 28, pic_off + 24u));
+    uint32_t to_w1_miss2 = e->n;
+    put(e, CBZ_X(7));
+    put(e, BR_X(7));
+    patch_branch(&e->w[to_w1_miss1], (int64_t)e->n - to_w1_miss1);
+    patch_branch(&e->w[to_w1_miss2], (int64_t)e->n - to_w1_miss2);
     /* Save pic_tag BEFORE reading the 2-way IJC so any concurrent ret_salt bump invalidates the fill. */
-    put(e, STR_X(src == 15 ? 6 : 15, 28, HV_CPU_SPILL(0)));
+    put(e, STR_X(tag_reg, 28, HV_CPU_SPILL(0)));
     if (compact(e)) {
         put(e, MOV_X(6, src));
         put_small(e, 7, pic_off | (e->flags & 15u));
@@ -600,8 +615,12 @@ static void put_pic_ijc_jump_reg(Emit *e, int check, int src, uint64_t pc) {
     put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);
     uint32_t to_ijc_miss = e->n;
     put(e, CBNZ_X(7));
-    /* IJC hit (way 0 or way 1): populate PIC slot and branch to x6. */
+    /* IJC hit (way 0 or way 1): demote Way 0 -> Way 1, install Way 0, and branch to x6. */
     patch_branch(&e->w[hit0], (int64_t)e->n - hit0);
+    put(e, LDR_X(7, 28, pic_off));
+    put(e, LDR_X(15, 28, pic_off + 8u));
+    put(e, STR_X(7, 28, pic_off + 16u));
+    put(e, STR_X(15, 28, pic_off + 24u));
     put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
     put(e, STR_X(15, 28, pic_off));
     put(e, STR_X(6, 28, pic_off + 8u));
@@ -1317,8 +1336,8 @@ static void translate_pac(Emit *e, uint32_t insn) {
         put_strip(e, 17);
         return;
     }
-    if (rd < 31) e->val_kind[rd] = 0;
     if (eff == 4) { /* PACGA: a fixed code keeps sign/verify pairs consistent */
+        if (rd < 31) e->val_kind[rd] = 0;
         if (rd == 31) return;
         if (is_stolen(rd)) {
             rc_clobber_guest(e, rd);
@@ -1328,6 +1347,9 @@ static void translate_pac(Emit *e, uint32_t insn) {
         }
         return;
     }
+    /* AUTIA/AUTIB/XPACI strip bits 54..48 without changing canonical pointers; preserve GOT val_kind==2
+       so arm64e ADRP + LDR + AUTIA + BR/BLR stubs still hit got_direct_target's guarded direct chain. */
+    if (rd < 31 && e->val_kind[rd] != 2) e->val_kind[rd] = 0;
     put_strip(e, rd);
 }
 
@@ -1369,16 +1391,17 @@ static int use_ras(const Emit *e) {
     return !hv_knob[HV_K_NO_RAS] && !e->no_ijc; /* HV_NO_RAS: every return through the indirect-branch cache */
 }
 
-/* Branchless call return-table push: ADR loads the deferred return trampoline H
-   placed immediately after the call's target exit, eliminating a taken BL + host RSB push
-   (and MOV x15, x30 on STP calls) on every BL/BLR while remaining 100% PA-template relative. */
-static uint32_t put_call_begin(Emit *e, uint64_t ret, int x15_live) {
+/* Push the host return trampoline onto the CPU's hardware RSB via BL L so put_return's RET x6
+   predicts accurately on Apple Silicon, and record {ret ^ ret_salt, H} in ret_tab. */
+static void put_call(Emit *e, uint64_t ret, int x15_live) {
     uint32_t off = HV_CPU_RET_TAB + (e->flags & (HV_IJC_TABLES - 1)) * HV_RET_TAB_BYTES + (((uint32_t)ret >> 2) & ((1u << HV_RET_BITS) - 1)) * 16;
+    uint32_t to_l = e->n;
+    put(e, 0x94000000u); /* bl L: pushes H onto hardware RSB and sets x30 = H */
+    put_branch_exit(e, ret, 1);
+    patch_branch(&e->w[to_l], (int64_t)e->n - to_l);
     uint32_t hi = off >> 12, lo = off & 0xfffu;
     int use_stp = !x15_live && (lo <= 496 || lo >= 3584);
     uint8_t plus1 = (uint8_t)(use_stp && lo >= 3584);
-    uint32_t adr_at = e->n;
-    put(e, 0x10000000u | (uint32_t)(use_stp ? 15u : 6u));                 /* adr x15/x6, H (patched by put_call_end) */
     if (e->ncall_hi < 64) {
         e->call_hi[e->ncall_hi].at = e->n;
         e->call_hi[e->ncall_hi].ret = ret;
@@ -1391,24 +1414,19 @@ static uint32_t put_call_begin(Emit *e, uint64_t ret, int x15_live) {
     if (use_stp) {
         int32_t soff = lo <= 496 ? (int32_t)lo : (int32_t)lo - 4096;
         put(e, 0x91400000u | (hi + plus1) << 10 | 28 << 5 | 7);           /* add x7, x28, #hi, lsl #12 */
+        put(e, MOV_X(15, 30));                                            /* x15 = H */
         put_va_lit(e, 30, ret);
         put(e, LDR_X(6, 28, HV_CPU_RET_SALT(e->flags & HV_BLOCK_EL1)));
         put(e, 0xca000000u | 30 << 16 | 6 << 5 | 6);                      /* eor x6, x6, x30 */
         put(e, STP_X_S(6, 15, 7, soff));
     } else {
         put(e, 0x91400000u | hi << 10 | 28 << 5 | 7);                     /* add x7, x28, #off, lsl #12 */
-        put(e, STR_X(6, 7, lo + 8));
+        put(e, STR_X(30, 7, lo + 8));
         put_va_lit(e, 30, ret);
         put(e, LDR_X(6, 28, HV_CPU_RET_SALT(e->flags & HV_BLOCK_EL1)));
         put(e, 0xca000000u | 30 << 16 | 6 << 5 | 6);                      /* eor x6, x6, x30 */
         put(e, STR_X(6, 7, lo));
     }
-    return adr_at;
-}
-
-static void put_call_end(Emit *e, uint32_t adr_at, uint64_t ret) {
-    patch_branch(&e->w[adr_at], (int64_t)e->n - adr_at);
-    put_branch_exit(e, ret, 1);
 }
 
 /* The other half: a return. A miss goes through the indirect-branch cache. */
@@ -1524,6 +1542,7 @@ static int try_inline_fwd_branch(Emit *e, uint32_t bare, uint64_t target, uint64
 
 static int translate_one(Emit *e, uint32_t insn, uint64_t pc);
 static int is_fp_insn(uint32_t insn);
+static int is_group_safe_sysreg(uint32_t insn, uint32_t flags, int log);
 
 /* Scan a short straight-line same-page leaf callee (0..16 non-branching insns ending in RET/RETAA/RETAB,
    none modifying x30). Used by snapshot/merge/group planners and try_inline_leaf_call. */
@@ -1558,6 +1577,9 @@ static int scan_inline_leaf(const HvMachine *m, const uint32_t *page_host, uint6
         } else if (ck == HV_INSN_BARRIER) {
             uint32_t op2 = (ci >> 5) & 7u;
             if (op2 != 2 && op2 != 4 && op2 != 5 && op2 != 7) return 0;
+        } else if (ck == HV_INSN_SYSREG) {
+            if (!is_group_safe_sysreg(ci, flags, m->log)) return 0;
+            if (((ci >> 21) & 1u) && (ci & 31u) == 30u) return 0; /* MRS x30 clobbers LR */
         } else if (ck == HV_INSN_MEMORY) {
             HvMemOp cop;
             if (hv_mem_decode(ci, &cop) != 0) return 0;
@@ -1639,13 +1661,11 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         rc_reset(e);
         e->pin_grp = -1;
         e->pin_grp2 = -1;
-        uint32_t call_adr = ~0u;
         if (insn >> 31) {
-            if (use_ras(e)) call_adr = put_call_begin(e, pc + 4, 0);
+            if (use_ras(e)) put_call(e, pc + 4, 0);
             else put_va_const_to(e, 30, pc + 4);
         }
         put_branch_exit(e, target, 1);
-        if (call_adr != ~0u) put_call_end(e, call_adr, pc + 4);
         if (!(insn >> 31) && !e->in_cold && e->cur_i < 64 && ((e->dead_after_mask >> e->cur_i) & 1ull)) {
             e->pin_win = 0;
             memset(e->val_kind, 0, sizeof e->val_kind);
@@ -1802,9 +1822,8 @@ static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
     rc_reset(e);
     e->pin_grp = -1;
     e->pin_grp2 = -1;
-    uint32_t call_adr = ~0u;
     if (opc == 1) { /* BLR: after reading Rn */
-        if (use_ras(e)) call_adr = put_call_begin(e, pc + 4, src == 15);
+        if (use_ras(e)) put_call(e, pc + 4, src == 15);
         else put_va_lit(e, 30, pc + 4);
     }
     /* Dyld / GOT stubs (ADRP + [ADD] + LDR + BR/BLR): guard runtime target == expected and jump via
@@ -1821,18 +1840,15 @@ static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
         link_here(e, to_miss, 0);
         put_ijc_jump_reg(e, 1, src);
         cold_off(e);
-        if (call_adr != ~0u) put_call_end(e, call_adr, pc + 4);
         return;
     }
     if ((opc == 0 || opc == 1) && !e->no_ijc && !hv_knob[HV_K_NOPIC] && !hv_knob[HV_K_TEST3] &&
         (src != 15 || compact(e)) &&
         (e->flags == 0 || e->flags == (HV_BLOCK_EL1 | HV_BLOCK_SPX | HV_BLOCK_PAN))) {
         put_pic_ijc_jump_reg(e, 1, src, pc);
-        if (call_adr != ~0u) put_call_end(e, call_adr, pc + 4);
         return;
     }
     put_ijc_jump_reg(e, 1, src);
-    if (call_adr != ~0u) put_call_end(e, call_adr, pc + 4);
 }
 
 /* Loads and stores. A, T and U are borrowed host registers: A holds the guest
@@ -2002,15 +2018,27 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             int gwin = win_bits && !e->in_cold && !e->flat && g_el == 0;
             grp->win = (uint8_t)gwin;
             if (gwin) {
-                /* Windowed group: ch inside window guarantees ch + [0..GROUP_SPAN) stays inside window + 16 KB guard. */
-                put_win_check(e, 15, ch, win_bits);
-                put(e, CBNZ_X(15));
-                uint32_t go = e->nool;
-                put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)gid, .nrestore = 3, .restore = {6, 7, 15},
-                                 .addr = (uint8_t)ch});
+                /* Windowed group: ch inside window guarantees ch + [0..WIN_GROUP_SPAN) stays inside window + 32 KB guard. */
+                int gwin_const_in = 0;
+                if (!hv_knob[HV_K_TEST3] && op.rn < 31 && e->val_kind[op.rn] == 1) {
+                    uint64_t gcva = e->val_addr[op.rn] + (uint64_t)lo;
+                    if (va_in_win_safe(gcva, win_bits)) {
+                        gwin_const_in = 1;
+                        if (gcva < e->win_cva_min) e->win_cva_min = gcva;
+                        if (gcva > e->win_cva_max) e->win_cva_max = gcva;
+                    }
+                }
+                uint32_t go = ~0u;
+                if (!gwin_const_in) {
+                    put_win_check(e, 15, ch, win_bits);
+                    put(e, CBNZ_X(15));
+                    go = e->nool;
+                    put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)gid, .nrestore = 3, .restore = {6, 7, 15},
+                                     .addr = (uint8_t)ch});
+                }
                 if (!had_win) put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
                 put(e, ADD_LSL(15, ch, 7, 0)); /* x15 = win_base + base_at_first + grp->lo */
-                e->ool[go].join = e->n;
+                if (go != ~0u) e->ool[go].join = e->n;
                 e->pin_win = 1;
             } else {
                 int use_sptlb = hv_knob[HV_K_SPTLB] && op.rn == 31 && !e->in_cold && !e->flat;
@@ -2766,8 +2794,31 @@ static void translate_dc_zva(Emit *e, uint32_t insn, uint64_t pc) {
         put(e, 0x1000001fu); /* adr xzr, cold_sys */
         uint32_t join_hot = e->n;
         cold_on(e);
+        int w2s = hv_window_win2_shift();
+        uint32_t w2_miss = ~0u, w2_adr = ~0u;
+        if (w2s) {
+            uint32_t cold_win2 = e->n;
+            plink(e, win_cbnz, 0, cold_win2, 1);
+            put(e, LDR_X(6, 28, HV_CPU_WIN2_TAG));
+            put(e, EOR_LSR(6, 6, 15, w2s));
+            w2_miss = e->n;
+            put(e, CBNZ_X(6));
+            put(e, LDR_X(7, 28, HV_CPU_WIN2_BASE));
+            put(e, ADD_LSL(15, 15, 7, 0));
+            put(e, 0xd50b7420u | 15u); /* dc zva, x15 */
+            w2_adr = e->n;
+            put(e, 0x1000001fu); /* adr xzr, cold_sys */
+            put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
+            put(e, B_OP);
+            plink(e, e->n - 1, 1, join_hot, 0);
+        }
         uint32_t cold_at = e->n;
-        plink(e, win_cbnz, 0, cold_at, 1);
+        if (w2s) {
+            plink(e, w2_miss, 1, cold_at, 1);
+            plink(e, w2_adr, 1, cold_at, 1);
+        } else {
+            plink(e, win_cbnz, 0, cold_at, 1);
+        }
         plink(e, win_adr, 0, cold_at, 1);
         put_helper(e, pc, insn, HV_OP_SYS);
         put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
@@ -3462,8 +3513,13 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         }
         return 0;
     case HV_INSN_SYSREG:
+        if (translate_sysreg_inline(e, insn, pc)) {
+            int read = (insn >> 21) & 1;
+            int rt = insn & 31;
+            if (read && rt < 31) e->val_kind[rt] = 0;
+            return 0;
+        }
         memset(e->val_kind, 0, sizeof e->val_kind);
-        if (translate_sysreg_inline(e, insn, pc)) return 0;
         rc_flush_all(e);
         if (((insn >> 21) & 1) && ((insn >> 19) & 3)) { /* MRS */
             put_helper(e, pc, insn, HV_OP_MRS);
@@ -3554,6 +3610,11 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
             return 0;
         }
         if (crn == 7 && op1 == 3 && crm == 5 && op2 == 1 && !hv_ic_ivau_drops()) return 0; /* IC IVAU: nothing to do, see there */
+        if (crn == 7 && op1 == 0 && (crm == 1 || crm == 5) && op2 == 0 && (e->flags & HV_BLOCK_EL1)) {
+            static int ic_flush = -1;
+            if (ic_flush < 0) ic_flush = getenv("HV_IC_FLUSH") != NULL;
+            if (!ic_flush) return 0; /* EL1 IC IALLU/IALLUIS: coherent by write-tracking (unless HV_IC_FLUSH) */
+        }
         if (crn == 7 && op1 == 3 && crm == 5 && op2 == 1 && (e->flags & HV_BLOCK_EL1) && !e->slow_mem && e->m->main_ram) {
             translate_ic_ivau(e, insn, pc);
             return 0;

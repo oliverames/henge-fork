@@ -59,10 +59,15 @@ _Static_assert(HV_TLB_BITS >= 8 && HV_TLB_BITS <= 14, "a table's offset is added
 #endif
 _Static_assert(HV_RET_BITS >= 8 && HV_RET_BITS <= 14, "return table size");
 #define HV_RET_TAB_BYTES ((1u << HV_RET_BITS) * 16)
-#define HV_PIC_BITS 9 /* 512 entries x 16 B = 8 KB per bank (2 banks = 16 KB L1d-resident BR/BLR PIC) */
-#define HV_PIC_TAB_BYTES ((1u << HV_PIC_BITS) * 16u)
+#define HV_PIC_EL0_BITS 9 /* 512 sets x 2 ways x 16 B = 16 KB L1d-resident EL0 BR/BLR PIC */
+#define HV_PIC_EL1_BITS 8 /* 256 sets x 2 ways x 16 B =  8 KB L1d-resident EL1 BR/BLR PIC */
+#define HV_PIC_EL0_SETS (1u << HV_PIC_EL0_BITS)
+#define HV_PIC_EL1_SETS (1u << HV_PIC_EL1_BITS)
+#define HV_PIC_EL0_BYTES (HV_PIC_EL0_SETS * 32u)
+#define HV_PIC_EL1_BYTES (HV_PIC_EL1_SETS * 32u)
+#define HV_PIC_TOTAL_SETS (HV_PIC_EL0_SETS + HV_PIC_EL1_SETS)
 #define HV_CPU_PIC_TAB 0x1000 /* 4 KB past x28 */
-#define HV_CPU_RET_TAB (HV_CPU_PIC_TAB + 2u * HV_PIC_TAB_BYTES) /* 20 KB past x28, multiple of 4 KB */
+#define HV_CPU_RET_TAB (HV_CPU_PIC_TAB + HV_PIC_EL0_BYTES + HV_PIC_EL1_BYTES) /* 28 KB past x28, multiple of 4 KB */
 
 /* Guest CPU state. While a translated block runs, host x28 points at &cpu->x[0]
    (offset HV_CPU_BASE inside HvCpu), so the software TLB sits at negative
@@ -163,10 +168,10 @@ typedef struct HvCpu {
     char ret_salt_pad_pre[0x700 - 0x6c0];
     /* 0x700 (user) and 0x780 (kernel): separate 128 B cache lines so remote ret_salt bumps never bounce win_base/sysregs. */
     struct { uint64_t v; uint64_t pad[15]; } ret_salt[2];
-    /* Per-site L1d indirect-branch PIC (0x1000..0x4fff): bank 0 = EL0 normal (flags 0), bank 1 = EL1+SPX+PAN (flags 7).
+    /* Per-site L1d 2-way indirect-branch PIC (0x1000..0x6fff): 512 sets EL0 (flags 0) + 256 sets EL1+SPX+PAN (flags 7).
        Tags are VA ^ ret_salt[bank].v; empty entries hold {0, 0}. */
     char ret_pad[HV_CPU_PIC_TAB - 0x800];
-    uint64_t pic_tab[2][1u << HV_PIC_BITS][2];
+    uint64_t pic_tab[HV_PIC_TOTAL_SETS][2][2];
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from x28, as the
        translated code adds it with one ADD. */
@@ -175,6 +180,7 @@ typedef struct HvCpu {
     /* The rest is only touched by C. */
     struct HvMachine *m;
     uint32_t el;
+    uint8_t last_tlbi_user_only;
 
     /* The exclusive monitor is excl_addr, excl_size and excl_val above: STXR is a
        compare-and-swap against the value the LDXR saw, the way QEMU does it, so

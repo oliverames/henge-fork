@@ -810,10 +810,14 @@ Lpic_pw1:
     eor x7, x7, x15
     cbnz x7, Lpic_miss
 Lpic_hit:
-    ldr x15, [x28, #0x118]        // spill[0] = pic_tag (captured before IJC lookup)
-    ldr x7, [x28, #0x120]         // spill[1] = pic_off
-    add x7, x28, x7
-    stp x15, x6, [x7]
+    str x6, [x28, #0x130]         // spill[3] = new target
+    ldr x7, [x28, #0x120]         // spill[1] = pic_off (32-byte aligned)
+    add x7, x28, x7               // &pic_tab[set][0]
+    ldp x15, x6, [x7]             // old Way 0
+    stp x15, x6, [x7, #16]        // demote old Way 0 -> Way 1
+    ldr x15, [x28, #0x118]        // spill[0] = new pic_tag (captured before IJC lookup)
+    ldr x6, [x28, #0x130]         // restore new target
+    stp x15, x6, [x7]             // install new Way 0
     br x6
 Lpic_miss:
     ldr x7, [x28, #0x128]         // flags (spill[3] already holds target VA)
@@ -873,38 +877,70 @@ _hv_get_qreg:
     add x2, x2, x0, lsl #3
     br x2
 Lget_q_tbl:
-    str q0, [x1]; ret
-    str q1, [x1]; ret
-    str q2, [x1]; ret
-    str q3, [x1]; ret
-    str q4, [x1]; ret
-    str q5, [x1]; ret
-    str q6, [x1]; ret
-    str q7, [x1]; ret
-    str q8, [x1]; ret
-    str q9, [x1]; ret
-    str q10, [x1]; ret
-    str q11, [x1]; ret
-    str q12, [x1]; ret
-    str q13, [x1]; ret
-    str q14, [x1]; ret
-    str q15, [x1]; ret
-    str q16, [x1]; ret
-    str q17, [x1]; ret
-    str q18, [x1]; ret
-    str q19, [x1]; ret
-    str q20, [x1]; ret
-    str q21, [x1]; ret
-    str q22, [x1]; ret
-    str q23, [x1]; ret
-    str q24, [x1]; ret
-    str q25, [x1]; ret
-    str q26, [x1]; ret
-    str q27, [x1]; ret
-    str q28, [x1]; ret
-    str q29, [x1]; ret
-    str q30, [x1]; ret
-    str q31, [x1]; ret
+    str q0, [x1]
+    ret
+    str q1, [x1]
+    ret
+    str q2, [x1]
+    ret
+    str q3, [x1]
+    ret
+    str q4, [x1]
+    ret
+    str q5, [x1]
+    ret
+    str q6, [x1]
+    ret
+    str q7, [x1]
+    ret
+    str q8, [x1]
+    ret
+    str q9, [x1]
+    ret
+    str q10, [x1]
+    ret
+    str q11, [x1]
+    ret
+    str q12, [x1]
+    ret
+    str q13, [x1]
+    ret
+    str q14, [x1]
+    ret
+    str q15, [x1]
+    ret
+    str q16, [x1]
+    ret
+    str q17, [x1]
+    ret
+    str q18, [x1]
+    ret
+    str q19, [x1]
+    ret
+    str q20, [x1]
+    ret
+    str q21, [x1]
+    ret
+    str q22, [x1]
+    ret
+    str q23, [x1]
+    ret
+    str q24, [x1]
+    ret
+    str q25, [x1]
+    ret
+    str q26, [x1]
+    ret
+    str q27, [x1]
+    ret
+    str q28, [x1]
+    ret
+    str q29, [x1]
+    ret
+    str q30, [x1]
+    ret
+    str q31, [x1]
+    ret
 
 // hv_set_qreg(int reg, const void *src): write one live host q[reg] from *src without touching other SIMD regs.
 _hv_set_qreg:
@@ -913,35 +949,67 @@ _hv_set_qreg:
     add x2, x2, x0, lsl #3
     br x2
 Lset_q_tbl:
-    ldr q0, [x1]; ret
-    ldr q1, [x1]; ret
-    ldr q2, [x1]; ret
-    ldr q3, [x1]; ret
-    ldr q4, [x1]; ret
-    ldr q5, [x1]; ret
-    ldr q6, [x1]; ret
-    ldr q7, [x1]; ret
-    ldr q8, [x1]; ret
-    ldr q9, [x1]; ret
-    ldr q10, [x1]; ret
-    ldr q11, [x1]; ret
-    ldr q12, [x1]; ret
-    ldr q13, [x1]; ret
-    ldr q14, [x1]; ret
-    ldr q15, [x1]; ret
-    ldr q16, [x1]; ret
-    ldr q17, [x1]; ret
-    ldr q18, [x1]; ret
-    ldr q19, [x1]; ret
-    ldr q20, [x1]; ret
-    ldr q21, [x1]; ret
-    ldr q22, [x1]; ret
-    ldr q23, [x1]; ret
-    ldr q24, [x1]; ret
-    ldr q25, [x1]; ret
-    ldr q26, [x1]; ret
-    ldr q27, [x1]; ret
-    ldr q28, [x1]; ret
-    ldr q29, [x1]; ret
-    ldr q30, [x1]; ret
-    ldr q31, [x1]; ret
+    ldr q0, [x1]
+    ret
+    ldr q1, [x1]
+    ret
+    ldr q2, [x1]
+    ret
+    ldr q3, [x1]
+    ret
+    ldr q4, [x1]
+    ret
+    ldr q5, [x1]
+    ret
+    ldr q6, [x1]
+    ret
+    ldr q7, [x1]
+    ret
+    ldr q8, [x1]
+    ret
+    ldr q9, [x1]
+    ret
+    ldr q10, [x1]
+    ret
+    ldr q11, [x1]
+    ret
+    ldr q12, [x1]
+    ret
+    ldr q13, [x1]
+    ret
+    ldr q14, [x1]
+    ret
+    ldr q15, [x1]
+    ret
+    ldr q16, [x1]
+    ret
+    ldr q17, [x1]
+    ret
+    ldr q18, [x1]
+    ret
+    ldr q19, [x1]
+    ret
+    ldr q20, [x1]
+    ret
+    ldr q21, [x1]
+    ret
+    ldr q22, [x1]
+    ret
+    ldr q23, [x1]
+    ret
+    ldr q24, [x1]
+    ret
+    ldr q25, [x1]
+    ret
+    ldr q26, [x1]
+    ret
+    ldr q27, [x1]
+    ret
+    ldr q28, [x1]
+    ret
+    ldr q29, [x1]
+    ret
+    ldr q30, [x1]
+    ret
+    ldr q31, [x1]
+    ret

@@ -521,12 +521,12 @@ void hv_ijc_drop_code_range(HvCpu *cpu, const void *lo, const void *hi) {
             }
         }
     }
-    for (int b = 0; b < 2; b++) {
-        for (size_t i = 0; i < (1u << HV_PIC_BITS); i++) {
-            uintptr_t code = (uintptr_t)cpu->pic_tab[b][i][1];
+    for (size_t s = 0; s < HV_PIC_TOTAL_SETS; s++) {
+        for (int w = 0; w < 2; w++) {
+            uintptr_t code = (uintptr_t)cpu->pic_tab[s][w][1];
             if (code >= lo_a && code < hi_a) {
-                cpu->pic_tab[b][i][0] = 0;
-                cpu->pic_tab[b][i][1] = 0;
+                cpu->pic_tab[s][w][0] = 0;
+                cpu->pic_tab[s][w][1] = 0;
             }
         }
     }
@@ -767,15 +767,15 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
 
 /* TTBR0 changed or an ASID was dropped: only user-half (TTBR0) translations go;
    the kernel's TTBR1 entries stay. */
-static void tlb_flush_user_slots(HvCpu *cpu) {
+static void tlb_flush_user_slots_impl(HvCpu *cpu, int keep_shared_ijc) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     wc_clear_half(cpu->pc_state, 0);
     sp_tlb_clear_half(cpu, 0);
-    cpu->ijc_shared_salt = 0;
-    if (cpu->pc_state) {
-        cpu->pc_state->shared_ttbr0 = 0;
-        cpu->pc_state->shared_ijc_seed_ttbr0 = 0;
+    if (!keep_shared_ijc) {
+        cpu->ijc_shared_salt = 0;
+        if (cpu->pc_state) cpu->pc_state->shared_ijc_seed_ttbr0 = 0;
     }
+    if (cpu->pc_state) cpu->pc_state->shared_ttbr0 = 0;
     uint32_t n = cpu->nuser_fills, ns = cpu->nshared_fills;
     cpu->nuser_fills = 0;
     cpu->nshared_fills = 0;
@@ -801,6 +801,10 @@ static void tlb_flush_user_slots(HvCpu *cpu) {
         }
 }
 
+static void tlb_flush_user_slots(HvCpu *cpu) {
+    tlb_flush_user_slots_impl(cpu, 0);
+}
+
 void hv_tlb_flush_user(HvCpu *cpu) {
     hv_window_drop_all(cpu);
     tlb_flush_user_slots(cpu);
@@ -810,6 +814,19 @@ void hv_tlb_flush_user_all(HvCpu *cpu) {
     hv_tlb_flush_user(cpu);
     hv_tlb_stash_drop(cpu, -1);
     hv_ijc_reset(cpu, 0);
+}
+
+/* Post-TTBR0 local TLBI VMALLE1 (HV_SWITCH_FLUSH >= 4): flush this CPU's active user SW-TLB
+   and any stale-ASID pool window (same ASID, different TTBR0), keeping other warm process
+   windows, stashes, and ASID-tagged user IJC/RAS/PIC intact. */
+void hv_tlb_flush_user_switch(HvCpu *cpu) {
+    int asid = current_asid(cpu);
+    if (asid < 0) {
+        hv_tlb_flush_user_all(cpu);
+        return;
+    }
+    hv_window_drop_stale_asid(cpu, asid, cpu->ttbr0_el1);
+    tlb_flush_user_slots_impl(cpu, 1);
 }
 
 /* A TLBI for a big user range: only the user entries filled since the last
@@ -2658,7 +2675,8 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             if (now == ~0ull) return 0;
             uint64_t new_cval = reg == (3u << 14 | 3u << 11 | 14u << 7 | 3u << 3 | 0u)
                               ? (now - cpu->cntvoff + (uint64_t)(int64_t)(int32_t)xt) : xt;
-            if (!(cpu->cntv_ctl & 1u)) {
+            if (!(cpu->cntv_ctl & 1u) ||
+                ((cpu->cntv_ctl & 2u) && (!p->vtimer_level || !__atomic_load_n(p->vtimer_level, __ATOMIC_RELAXED)))) {
                 cpu->cntv_cval = new_cval;
                 if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
                 return cpu->helper_ret;
@@ -2691,6 +2709,41 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
                     }
                     hv_gic_cpu_unlock(k);
                 }
+            }
+            return 0;
+        }
+        /* CNTV_CTL_EL0 (S3_3_C14_C3_1): zero-NEON fast path when disabling/masking or arming in the future. */
+        if (reg == (3u << 14 | 3u << 11 | 14u << 7 | 3u << 3 | 1u)) {
+            if (cpu->el == 0 && !((cpu->cntkctl_el1 >> 8) & 1u)) return 0;
+            uint64_t now = fast_host_now();
+            if (now == ~0ull || (cpu->cntp_ctl & 1u) || !p->vtimer_level) return 0;
+            uint64_t nv = xt & 3u;
+            int want_level = (nv & 1u) && !(nv & 2u) && (now - cpu->cntvoff) >= cpu->cntv_cval;
+            if (want_level) return 0; /* asserting timer IRQ: let full helper run */
+            uint64_t due = ((nv & 1u) && !(nv & 2u)) ? (cpu->cntv_cval + cpu->cntvoff) : 0;
+            if (!__atomic_load_n(p->vtimer_level, __ATOMIC_RELAXED)) {
+                cpu->cntv_ctl = nv;
+                cpu->timer_due = due;
+                if (due && due < __atomic_load_n(&m->kicker_next_wake, __ATOMIC_RELAXED)) hv_kicker_wake(m);
+                if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
+                return cpu->helper_ret;
+            }
+            HvGic *g = m->gic;
+            if (g && cpu->index < HV_MAX_CPUS) {
+                int c = (int)cpu->index;
+                HvGicCpu *k = &g->cpu[c];
+                hv_gic_cpu_lock(k);
+                if (atomic_load_explicit(&k->spi_pending_cnt, memory_order_acquire) == 0) {
+                    k->level[27] = 0; /* HV_PPI_VTIMER */
+                    fast_gic_update_local_self(g, cpu, c);
+                    hv_gic_cpu_unlock(k);
+                    cpu->cntv_ctl = nv;
+                    cpu->timer_due = due;
+                    if (due && due < __atomic_load_n(&m->kicker_next_wake, __ATOMIC_RELAXED)) hv_kicker_wake(m);
+                    if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
+                    return cpu->helper_ret;
+                }
+                hv_gic_cpu_unlock(k);
             }
             return 0;
         }
@@ -2915,6 +2968,41 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             m->stats.tlb_flushes++;
             if (m->stats_interval) m->stats.helper[HV_OP_SYS]++;
             return cpu->helper_ret;
+        }
+        /* Fast post-TTBR0 local TLBI VMALLE1 (HV_SWITCH_FLUSH >= 4) when executing in kernel EL1:
+           zero-NEON, zero-syscall, zero-dispatcher-exit user SW-TLB flush while preserving kernel state
+           and all warm EL0 process windows (1-in-64 falls through to hv_tlb_check_kernel). */
+        if (crn == 8 && op1 == 0 && crm == 7 && op2 == 0 && hv_knob[HV_K_SWITCHFLUSH] >= 4 &&
+            ((info->pc >> 55) & 1) && cpu->nuser_fills <= HV_USER_FILLS && cpu->nshared_fills <= HV_SHARED_FILLS) {
+            int asid = current_asid(cpu);
+            uint64_t now = fast_host_now();
+            if (asid >= 0 && now != ~0ull) {
+                uint64_t since_switch = now - cpu->ttbr0_changed_at;
+                int late = 0;
+                if (since_switch >= 480 && since_switch < 4800) {
+                    for (int i = 0; i < 4; i++)
+                        if (__atomic_load_n(&m->switch_flush_pc[i], __ATOMIC_RELAXED) == info->pc) late = 1;
+                }
+                if (since_switch < 480 || late) {
+                    if (since_switch < 480) {
+                        int known = 0;
+                        for (int i = 0; i < 4 && !known; i++) {
+                            uint64_t have = __atomic_load_n(&m->switch_flush_pc[i], __ATOMIC_RELAXED), zero = 0;
+                            if (have == info->pc) known = 1;
+                            else if (!have && __atomic_compare_exchange_n(&m->switch_flush_pc[i], &zero, info->pc, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) known = 1;
+                        }
+                    }
+                    static _Thread_local uint32_t fast_sw_nth;
+                    if ((hv_knob[HV_K_SWITCHFLUSH] < 5 || (fast_sw_nth++ & 63) != 0) &&
+                        (!hv_knob[HV_K_EL0WINDOW] || !hv_window_has_stale_asid_fast(cpu, asid, cpu->ttbr0_el1))) {
+                        m->stats.flush_why[0]++;
+                        if (m->stats_interval) m->stats.flush_skipped++, m->stats.flush_skipped_late += (uint64_t)late;
+                        tlb_flush_user_slots_impl(cpu, 1);
+                        if (m->stats_interval) m->stats.helper[HV_OP_SYS]++;
+                        return cpu->helper_ret;
+                    }
+                }
+            }
         }
         return 0;
     }

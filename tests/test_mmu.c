@@ -1341,6 +1341,93 @@ int main(void) {
                     failures++;
                 }
 
+                /* Wave 65: hv_tlb_flush_user_switch preserves warm other-ASID windows (tt_a) and
+                   drops stale-ASID windows (same ASID, different TTBR0); multi-page try_drop_fast. */
+                {
+                    wcpu.ttbr0_el1 = tt_b;
+                    /* Re-map hi_base+0x4000 in tt_a is still live; switch-flush under tt_b (ASID 8) must keep tt_a (ASID 7) warm. */
+                    hv_tlb_flush_user_switch(&wcpu);
+                    checks += 3;
+                    if (hv_window_try_drop_fast(&wcpu, hi_base + 0x4000ull, 4 * 16384, 7) != 0) {
+                        printf("  FAIL hv_tlb_flush_user_switch dropped warm other-ASID window tt_a\n");
+                        failures++;
+                    }
+                    /* Unmapped 4-page range inside primary window must pass try_drop_fast (returns 1). */
+                    if (hv_window_try_drop_fast(&wcpu, 0x100400000ull, 4 * 16384, 7) != 1) {
+                        printf("  FAIL hv_window_try_drop_fast rejected unmapped 4-page range in win1\n");
+                        failures++;
+                    }
+                    /* Stale ASID reuse: same ASID 7 with a new root must drop tt_a's window. */
+                    wcpu.ttbr0_el1 = (7ull << 48) | r0_other;
+                    hv_tlb_flush_user_switch(&wcpu);
+                    if (hv_window_try_drop_fast(&wcpu, hi_base + 0x4000ull, 16384, 7) != 1) {
+                        printf("  FAIL hv_tlb_flush_user_switch did not drop stale-ASID window\n");
+                        failures++;
+                    }
+                    wcpu.ttbr0_el1 = tt_a;
+                    hv_window_switch(&wcpu, 0, tt_a, 1, 0, 0, NULL, 0);
+                }
+
+                /* Wave 65: 2-way L1d PIC + leaf inlining with MRS TPIDRRO_EL0 + DC ZVA in win2. */
+                {
+                    uint64_t pcode_pa = PT_PA + (1u << 20) + 0x60000ull;
+                    uint64_t pcode_va = 0x100040000ull;
+                    map(r0, 14, 48, pcode_va, 3, pcode_pa | PAGE | AF | AP(1), 0);
+                    /* Leaf at +0x40: mrs x0, tpidrro_el0; add x0, x0, #1; ret
+                       Callee A at +0x50: add x10, x10, #3; ret
+                       Callee B at +0x58: add x10, x10, #7; ret
+                       Caller at +0x00:
+                         bl +0x40 (leaf with MRS TPIDRRO_EL0)
+                         blr x11 (bimorphic PIC target A/B)
+                         blr x12 (bimorphic PIC target B/A)
+                         dc zva, x13 (in win2)
+                         nop (stop_pc) */
+                    uint32_t pcode[32] = {0};
+                    pcode[0] = 0x94000010u; /* bl +0x40 */
+                    pcode[1] = 0xd63f0160u; /* blr x11 */
+                    pcode[2] = 0xd63f0180u; /* blr x12 */
+                    pcode[3] = 0xd50b742du; /* dc zva, x13 */
+                    pcode[4] = 0xd503201fu; /* nop */
+                    pcode[16] = 0xd53bd060u; /* mrs x0, tpidrro_el0 */
+                    pcode[17] = 0x91000400u; /* add x0, x0, #1 */
+                    pcode[18] = 0xd65f03c0u; /* ret */
+                    pcode[20] = 0x91000d4au; /* add x10, x10, #3 */
+                    pcode[21] = 0xd65f03c0u; /* ret */
+                    pcode[22] = 0x91001d4au; /* add x10, x10, #7 */
+                    pcode[23] = 0xd65f03c0u; /* ret */
+                    memcpy(wmem + (pcode_pa - PT_PA), pcode, sizeof pcode);
+                    /* Pre-fill target 64-byte line with 0xff to confirm dc zva zeroes it. */
+                    memset(wmem + (data_pa - PT_PA) + 0x8000, 0xff, 64);
+                    wcpu.sctlr_el1 |= 1ull << 14; /* SCTLR.DZE = 1 for EL0 DC ZVA */
+                    wcpu.tpidrro_el0 = 0x42420000ull;
+                    wcpu.el = 0;
+                    wcpu.x[10] = 0;
+                    wm.stop_pc = pcode_va + 4 * 4;
+                    /* Run twice with swapped x11/x12 so the same BLR site exercises both PIC ways. */
+                    for (int iter = 0; iter < 2; iter++) {
+                        wcpu.pc = pcode_va;
+                        wcpu.x[11] = pcode_va + (iter == 0 ? 20 * 4 : 22 * 4);
+                        wcpu.x[12] = pcode_va + (iter == 0 ? 22 * 4 : 20 * 4);
+                        wcpu.x[13] = hi_base + 0x8000ull;
+                        hv_run(&wcpu);
+                    }
+                    checks += 3;
+                    if (wcpu.x[0] != 0x42420001ull) {
+                        printf("  FAIL leaf-inlined MRS TPIDRRO_EL0 got x0=%llx\n", (unsigned long long)wcpu.x[0]);
+                        failures++;
+                    }
+                    if (wcpu.x[10] != 20) {
+                        printf("  FAIL 2-way PIC + BL/RET RSB got x10=%llu want 20\n", (unsigned long long)wcpu.x[10]);
+                        failures++;
+                    }
+                    uint64_t zchk = 0;
+                    memcpy(&zchk, wmem + (data_pa - PT_PA) + 0x8000, 8);
+                    if (zchk != 0) {
+                        printf("  FAIL win2 DC ZVA did not zero target line (%llx)\n", (unsigned long long)zchk);
+                        failures++;
+                    }
+                }
+
                 /* Zero-NEON-save SIMD hv_fast_slow_mem: page-crossing STP/LDP Q and code-page non-code-chunk STR/LDR Q
                    must complete without falling back to hv_mem_emulate (stat_slow_mem == 0) and preserve other Q regs. */
                 {

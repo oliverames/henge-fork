@@ -435,10 +435,11 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
         }
         if (crm == 7 && hv_knob[HV_K_SWITCHFLUSH] >= 4 && (since_switch < 480 || late) &&
             (hv_knob[HV_K_SWITCHFLUSH] < 5 || (nth++ & 63) || !hv_tlb_check_kernel(cpu))) {
-            /* User-only switch flush: flush all user TLB, stashes, EL0 window, and user IJC/RAS,
-               while preserving kernel (TTBR1) TLB, WalkCache, and kernel IJC/RAS. */
+            /* User-only switch flush: flush current CPU's user SW-TLB and any stale-ASID pool window,
+               while preserving kernel (TTBR1) TLB/WalkCache/IJC and other warm process windows/IJC. */
             if (cpu->m->stats_interval) cpu->m->stats.flush_skipped++, cpu->m->stats.flush_skipped_late += (uint64_t)late;
-            hv_tlb_flush_user_all(cpu);
+            hv_tlb_flush_user_switch(cpu);
+            cpu->last_tlbi_user_only = 1;
             return;
         }
         if (crm == 7 && hv_knob[HV_K_SWITCHFLUSH] && hv_knob[HV_K_SWITCHFLUSH] < 4 && (since_switch < 480 || late) &&

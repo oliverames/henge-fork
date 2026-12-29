@@ -37,8 +37,10 @@ void hv_window_switch(HvCpu *cpu, uint64_t old_ttbr0, uint64_t new_ttbr0, int ne
    Return 1 if handled without syscalls, 0 if caller must fall back to full helper. */
 int hv_window_switch_fast(HvCpu *cpu, uint64_t new_ttbr0, int new_is_real);
 int hv_window_try_drop_fast(HvCpu *cpu, uint64_t va, uint64_t len, int asid);
+int hv_window_has_stale_asid_fast(HvCpu *cpu, int asid, uint64_t keep_ttbr0);
 void hv_window_drop_all(HvCpu *cpu);
 void hv_window_drop_asid(HvCpu *cpu, int asid); /* asid < 0: all windows */
+void hv_window_drop_stale_asid(HvCpu *cpu, int asid, uint64_t keep_ttbr0);
 /* Every page but those in the 32 MB chunks set in keep (bit c: lo + c * 32 MB), as a process switch keeps them. */
 void hv_window_drop_except(HvCpu *cpu, uint64_t lo, const uint64_t *keep, uint32_t nchunks);
 void hv_window_drop_range(HvCpu *cpu, uint64_t va, uint64_t len); /* all windows in pool */
