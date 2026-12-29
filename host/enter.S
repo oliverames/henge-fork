@@ -349,6 +349,7 @@ Lfast_el:
     str x6, [x28, #0x130]
     BEFORE_C_NO_X30
     mov x1, x6
+    mov x2, x7
     bl _hv_fast_el_helper
     cbz x0, Lfast_el_fallback
     lsr x1, x0, #2

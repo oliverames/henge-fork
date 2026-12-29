@@ -81,6 +81,8 @@ typedef struct HvL3Ctx {
     const uint64_t *l3_host;
     uint32_t l3_idx;
     int ap_table;
+    int pxn_table;
+    int uxn_table;
 } HvL3Ctx;
 
 static void mmu_walk_ctx(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out, int use_cache, HvL3Ctx *l3ctx) {
@@ -246,6 +248,8 @@ static void mmu_walk_ctx(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *
             l3ctx->l3_host = l3_tbl;
             l3ctx->l3_idx = (uint32_t)idx;
             l3ctx->ap_table = ap_table;
+            l3ctx->pxn_table = pxn_table;
+            l3ctx->uxn_table = uxn_table;
         }
         return;
     }
@@ -769,7 +773,7 @@ void hv_tlb_flush_va_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid, int 
     uint64_t npages = ((end - first) + PAGE_MASK) >> HV_TLB_PAGE_BITS;
     if (!kernel && cpu->pc_state) {
         stash_drop_range(cpu->pc_state, first, npages, asid);
-        hv_window_drop_range_asid(cpu, first, npages << HV_TLB_PAGE_BITS, asid);
+        if (hv_knob[HV_K_EL0WINDOW]) hv_window_drop_range_asid(cpu, first, npages << HV_TLB_PAGE_BITS, asid);
     }
     for (uint64_t p = first; p < end; p += 1ull << HV_TLB_PAGE_BITS) {
         if (!leaf) wc_drop_va(cpu, p);
@@ -937,6 +941,49 @@ static void itlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
     int64_t addend = (int64_t)((uint64_t)(uintptr_t)(ram->host + (page_pa - ram->pa)) - page_va);
     __atomic_store_n(&e->addend, addend, __ATOMIC_RELAXED);
     __atomic_store_n(&e->tag, hv_exec_key(page_va | (uint64_t)(el != 0), addend), __ATOMIC_RELEASE);
+}
+
+/* Prefill up to 3 neighbor executable 16 KB pages in the same 64 KB aligned L3 sub-line into
+   EMPTY table-3 (iTLB) slots only. Runs inside walk_begin_group .. walk_end. */
+static void prefill_l3_itlb_neighbors(HvCpu *cpu, uint64_t va, int el, const HvL3Ctx *ctx) {
+    if (cpu->m->watch_va || cpu->m->watch_pa) return;
+    int is_kern = ((va >> 55) & 1) != 0;
+    if (!is_kern) {
+        if (cpu->nuser_fills + 4 >= HV_USER_FILLS) return;
+    } else {
+        if (cpu->nkernel_fills + 4 >= HV_KERNEL_FILLS) return;
+    }
+    uint32_t base_idx = ctx->l3_idx & ~3u;
+    uint64_t base_va = va & ~(uint64_t)0xffffull;
+    int ap_table = ctx->ap_table, pxn_table = ctx->pxn_table, uxn_table = ctx->uxn_table;
+    int wxn = (int)((cpu->sctlr_el1 >> 19) & 1u);
+    for (uint32_t k = 0; k < 4; k++) {
+        uint32_t idx_k = base_idx + k;
+        if (idx_k == ctx->l3_idx) continue;
+        uint64_t va_k = base_va + ((uint64_t)k << HV_TLB_PAGE_BITS);
+        uint32_t slot_k = (uint32_t)(va_k >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+        HvTlbEntry *ek = hv_tlb_ent(cpu, slot_k, 3);
+        if (!hv_tlb_is_none(ek->tag)) continue; /* never evict an existing iTLB entry */
+        uint64_t desc = __atomic_load_n(&ctx->l3_host[idx_k], __ATOMIC_RELAXED);
+        if ((desc & 0x403ull) != 0x403ull) continue; /* valid 16 KB L3 leaf with AF=1 */
+        int ap = (int)((desc >> 6) & 3u);
+        int uxn = (int)((desc >> 54) & 1u) | uxn_table;
+        int pxn = (int)((desc >> 53) & 1u) | pxn_table;
+        int el0_access = (ap & 1) && !(ap_table & 1);
+        int read_only = (ap & 2) || (ap_table & 2);
+        int x_k = el == 0 ? !uxn : (!pxn && !(el0_access && !read_only));
+        if (wxn && !read_only && (el == 0 ? el0_access : 1)) x_k = 0;
+        if (!x_k) continue;
+        uint64_t pa_k = desc & OA_MASK & ~PAGE_MASK;
+        HvRam *rk = ram_of(cpu->m, pa_k);
+        if (!rk || pa_k < rk->pa || pa_k + PAGE_MASK + 1 - rk->pa > rk->size) continue;
+        if (is_kern) kva_note(va_k);
+        if (!is_kern) cpu->user_fills[cpu->nuser_fills++] = (uint16_t)hv_tlb_code(slot_k, 3);
+        else cpu->kernel_fills[cpu->nkernel_fills++] = (uint16_t)hv_tlb_code(slot_k, 3);
+        int64_t addend_k = (int64_t)((uint64_t)(uintptr_t)(rk->host + (pa_k - rk->pa)) - va_k);
+        __atomic_store_n(&ek->addend, addend_k, __ATOMIC_RELAXED);
+        __atomic_store_n(&ek->tag, hv_exec_key(va_k | (uint64_t)(el != 0), addend_k), __ATOMIC_RELEASE);
+    }
 }
 
 /* Walks that may fill the TLB are bracketed by the CPU's walk_seq (odd while
@@ -1204,10 +1251,14 @@ const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *av
         }
     }
     HvWalk w;
+    HvL3Ctx l3ctx;
     cpu->m->stats.fetch_walks++;
-    walk_begin(cpu, va);
-    hv_mmu_walk(cpu, va, HV_ACC_EXEC, cpu->el, &w);
-    if (!w.fsc) itlb_fill(cpu, va, cpu->el, &w);
+    walk_begin_group(cpu, va);
+    mmu_walk_ctx(cpu, va, HV_ACC_EXEC, cpu->el, &w, hv_knob[HV_K_WALKCACHE], &l3ctx);
+    if (!w.fsc) {
+        itlb_fill(cpu, va, cpu->el, &w);
+        if (l3ctx.l3_host) prefill_l3_itlb_neighbors(cpu, va, cpu->el, &l3ctx);
+    }
     walk_end(cpu);
     if (w.fsc) {
         hv_raise_abort(cpu, 1, va, w.fsc, 0, w.s1ptw, va);
@@ -1489,9 +1540,13 @@ HV_PRESERVE_MOST void *hv_xjump_refill(HvCpu *cpu, uint32_t slot_idx) {
     HvTlbEntry *e = hv_tlb_ent(cpu, (uint32_t)(target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 3);
     if (e->tag != hv_exec_key(ekey_va, e->addend)) {
         HvWalk w;
-        walk_begin(cpu, target);
-        mmu_walk(cpu, target, HV_ACC_EXEC, kernel, &w, hv_knob[HV_K_WALKCACHE]);
-        if (!w.fsc) itlb_fill(cpu, target, kernel, &w);
+        HvL3Ctx l3ctx;
+        walk_begin_group(cpu, target);
+        mmu_walk_ctx(cpu, target, HV_ACC_EXEC, kernel, &w, hv_knob[HV_K_WALKCACHE], &l3ctx);
+        if (!w.fsc) {
+            itlb_fill(cpu, target, kernel, &w);
+            if (l3ctx.l3_host) prefill_l3_itlb_neighbors(cpu, target, kernel, &l3ctx);
+        }
         walk_end(cpu);
         if (w.fsc) return NULL;
         if (m->stats_interval) m->stats.light_walks++;
@@ -1533,13 +1588,13 @@ static inline uint64_t fast_host_now(void) {
 #endif
 }
 
-/* Zero-NEON fast path for MSR TTBR0_EL1, SVC, ERET, AT S1E*, and single-page TLBI VAE1(IS)/VALE1(IS)
-   (compiled with -mgeneral-regs-only, zero libc calls).
+/* Zero-NEON fast path for MSR TTBR0_EL1, SVC, ERET, DC ZVA, AT S1E*, and single/range TLBI
+   (compiled with -mgeneral-regs-only, zero libc calls). Guest Xt is passed in x2 by put_helper.
    Returns:
      0   : not handled (caller falls back to full hv_helper)
      2   : exception/ERET taken, fast resume refused (caller saves remaining regs and exits to dispatcher)
      >=4 : resume directly into target block or cpu->helper_ret (bit 0 = caller must run ISB) */
-HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr) {
+HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, uint64_t xt) {
     const HvHelperInfo *info = (const HvHelperInfo *)info_ptr;
     HvMachine *m = cpu->m;
     HvPerCpu *p = cpu->pc_state;
@@ -1552,13 +1607,11 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr) {
         uint32_t reg = (insn >> 5) & 0xffffu;
         /* TTBR0_EL1 (S3_0_C2_C0_0): process switch without saving/restoring NEON q0..q31. */
         if (reg != (3u << 14 | 0u << 11 | 2u << 7 | 0u << 3 | 0u)) return 0;
-        uint32_t rt = insn & 0x1fu;
-        if (!((0x500781ffu >> rt) & 1u) && rt != 31u) return 0;
         if (hv_knob[HV_K_EL0WINDOW] || hv_knob[HV_K_SHAREDKEEP] >= 2 || hv_knob[HV_K_NOSTASH] ||
             current_asid(cpu) < 0 || m->watch_va || m->watch_pa ||
             (cpu->ret_salt[0] >> 48) >= 0xfffdu || cpu->next_cid >= 0xfffdu)
             return 0;
-        uint64_t v = rt == 31u ? 0 : cpu->x[rt];
+        uint64_t v = xt;
         uint64_t old = cpu->ttbr0_el1;
         if (old != v) {
             uint64_t now = fast_host_now();
@@ -1570,13 +1623,23 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr) {
         return cpu->helper_ret;
     }
     if (op == HV_OP_SYS) {
-        if (cpu->el == 0) return 0;
         uint32_t insn = info->insn;
-        uint32_t rt = insn & 0x1fu;
-        /* BEFORE_C_NO_X30 only saves x0..x5, x8, x16, x17 (and x6, x7, x15, x18, x28, x30 are already in HvCpu). */
-        if (!((0x500781ffu >> rt) & 1u) && rt != 31u) return 0;
-        uint64_t xt = rt == 31u ? 0 : cpu->x[rt];
         uint32_t op1 = (insn >> 16) & 7u, crn = (insn >> 12) & 0xfu, crm = (insn >> 8) & 0xfu, op2 = (insn >> 5) & 7u;
+        /* DC ZVA (S1_3_C7_C4_1): refill writable TLB entry and execute host dc zva without NEON save. */
+        if (crn == 7 && crm == 4 && op1 == 3 && op2 == 1) {
+            if (cpu->el == 0 && !((cpu->sctlr_el1 >> 14) & 1u)) return 0; /* SCTLR.DZE */
+            if (m->watch_va || m->watch_pa) return 0;
+            uint64_t va = xt & ~63ull;
+            uint32_t table = (uint32_t)hv_tlb_table(cpu, (int)cpu->el);
+            if (hv_tlb_refill(cpu, va, 1u | (table << 1) | (63u << 3) | (1u << 10)) != 0) return 0;
+            HvTlbEntry *e = hv_tlb_ent(cpu, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), (int)table);
+            if (!hv_tlb_is_rw(e->tag) || ((va - e->tag) >> HV_TLB_PAGE_BITS) != 0) return 0;
+            void *host = (void *)(uintptr_t)(va + (uint64_t)e->addend);
+            __asm__ volatile("dc zva, %0" : : "r"(host) : "memory");
+            if (m->stats_interval) m->stats.helper[HV_OP_SYS]++;
+            return cpu->helper_ret;
+        }
+        if (cpu->el == 0) return 0;
         if (crn == 7 && crm == 8 && op1 == 0 && op2 <= 3) { /* AT S1E1R, S1E1W, S1E0R, S1E0W */
             HvWalk w;
             mmu_walk(cpu, xt, (op2 & 1) ? HV_ACC_WRITE : HV_ACC_READ, op2 >= 2 ? 0 : 1, &w, hv_knob[HV_K_WALKCACHE]);
@@ -1605,6 +1668,39 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr) {
                 }
             }
             hv_tlb_flush_va_page_leaf(cpu, va, asid, leaf);
+            m->stats.tlb_flushes++;
+            if (m->stats_interval) m->stats.helper[HV_OP_SYS]++;
+            return cpu->helper_ret;
+        }
+        /* Fast range TLBI RVAE1/RVALE1/RVAE1IS/RVALE1IS (up to 256 pages, asid >= 0). */
+        if (crn == 8 && op1 == 0 && (crm == 2 || crm == 5 || crm == 6) && (op2 == 1 || op2 == 5) && !hv_knob[HV_K_EL0WINDOW]) {
+            uint32_t tg = (uint32_t)((xt >> 46) & 3u);
+            int shift = tg == 1 ? 12 : tg == 2 ? 14 : tg == 3 ? 16 : 0;
+            if (!shift) return 0;
+            uint64_t pages = (((xt >> 39) & 31u) + 1u) << (5u * ((xt >> 44) & 3u) + 1u);
+            uint64_t len = pages << shift;
+            if (len > (256ull << HV_TLB_PAGE_BITS)) return 0;
+            uint64_t va = (uint64_t)((int64_t)((xt & 0x1fffffffffull) << (64 - 37)) >> (64 - 37 - shift));
+            int kernel = (int)((va >> 55) & 1);
+            uint64_t pc_page = info->pc & 0x00ffffffffffc000ull;
+            uint64_t first = va & 0x00ffffffffffc000ull;
+            uint64_t end = (va + len - 1) & 0x00ffffffffffc000ull;
+            if (pc_page >= first && pc_page <= end) return 0;
+            if ((cpu->ret_salt[kernel] >> 48) >= 0xfffdu) return 0;
+            int asid = (int)(xt >> 48);
+            int leaf = op2 == 5;
+            uint64_t npages = (((va + len) - (va & ~PAGE_MASK)) + PAGE_MASK) >> HV_TLB_PAGE_BITS;
+            if ((crm == 2 || crm == 5) && m->ncpus > 1) {
+                for (int i = 0; i < m->ncpus; i++) {
+                    HvCpu *c = m->cpus[i];
+                    if (!c || c == cpu) continue;
+                    int r = 0;
+                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_range_leaf(c, va & ~PAGE_MASK, npages, asid, leaf)) == 0; t++)
+                        for (int s = 0; s < 64; s++) __asm__ volatile("yield");
+                    if (r != 1) return 0;
+                }
+            }
+            hv_tlb_flush_va_range(cpu, va, len, asid, leaf);
             m->stats.tlb_flushes++;
             if (m->stats_interval) m->stats.helper[HV_OP_SYS]++;
             return cpu->helper_ret;
@@ -1734,9 +1830,13 @@ static HvBlock *ijc_resolve_block(HvCpu *cpu, uint64_t va, uint32_t flags) {
            walk for it here, as hv_tlb_refill does for data. A fault is for the
            dispatcher to take. */
         HvWalk w;
-        walk_begin(cpu, va);
-        hv_mmu_walk(cpu, va, HV_ACC_EXEC, kernel, &w);
-        if (!w.fsc) itlb_fill(cpu, va, kernel, &w);
+        HvL3Ctx l3ctx;
+        walk_begin_group(cpu, va);
+        mmu_walk_ctx(cpu, va, HV_ACC_EXEC, kernel, &w, hv_knob[HV_K_WALKCACHE], &l3ctx);
+        if (!w.fsc) {
+            itlb_fill(cpu, va, kernel, &w);
+            if (l3ctx.l3_host) prefill_l3_itlb_neighbors(cpu, va, kernel, &l3ctx);
+        }
         walk_end(cpu);
         if (w.fsc || e->tag != hv_exec_key(ekey_va, e->addend)) FAIL(2);
         if (m->stats_interval) m->stats.light_walks++;

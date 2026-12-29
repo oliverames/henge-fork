@@ -84,8 +84,8 @@ int hv_ijc_fill_checked(HvCpu *cpu, struct HvBlock *b); /* only if the TLB still
 void *hv_ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags);
 HV_PRESERVE_MOST void *hv_ijc_resolve_asm(HvCpu *cpu, uint64_t va, uint32_t flags); /* bit 0 set if caller must run ISB */
 HV_PRESERVE_MOST void *hv_xjump_refill(HvCpu *cpu, uint32_t slot_idx);              /* refill iTLB on cross-page exec_tag miss */
-/* Zero-NEON fast SVC/ERET handler (see mmu.c): 0 = fall back to hv_helper, 2 = exit to dispatcher, >=4 = resume code (bit 0 = ISB). */
-HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info);
+/* Zero-NEON fast MSR/SYS/SVC/ERET handler (see mmu.c): 0 = fall back to hv_helper, 2 = exit to dispatcher, >=4 = resume code (bit 0 = ISB). */
+HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info, uint64_t xt);
 /* Another CPU's TLBI of one page: drop target's entries for it from here. 1 if
    that is enough (no page walk of target's raced it), 0 if target must do it
    itself and be waited for. Its branch cache is still target's own business. */

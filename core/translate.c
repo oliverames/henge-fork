@@ -632,6 +632,9 @@ static void put_helper_refill(Emit *e, uint64_t pc, uint32_t insn, uint32_t rfla
     if (back < (1u << 13) && rflags < (1u << 11)) e->pool[e->npool - 1] = (uint64_t)insn | (uint64_t)(HV_OP_MEM | rflags << 8 | back << 19) << 32;
 }
 
+static int is_stolen(int reg);
+static uint32_t slot_of(int reg);
+
 /* The return address is where it goes back to, so the thunk's RET goes where the CPU expects
    and leaves its stack of return addresses as it was. The HvHelperInfo is in the pool. */
 static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op) {
@@ -639,6 +642,13 @@ static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op) {
     e->pool[info] = pc;
     e->pool[info + 1] = (uint64_t)insn | (uint64_t)op << 32;
     e->npool += 2;
+    /* Pass guest Xt in free scratch x7 so hv_fast_el_helper handles all 32 registers (x0..x31) without NEON save. */
+    if ((op == HV_OP_SYS || op == HV_OP_MSR) && ((insn >> 19) & 3u)) {
+        int rt = insn & 0x1f;
+        if (rt == 31) put(e, 0xd2800007u); /* movz x7, #0 */
+        else if (is_stolen(rt)) put(e, LDR_X(7, 28, slot_of(rt)));
+        else put(e, MOV_X(7, rt));
+    }
     put(e, STR_X(30, 28, HV_CPU_X(30)));
     put(e, LDR_X(15, 28, HV_CPU_HELPER_THUNK));
     e->fix[e->nfix++] = (LitFix){e->n, FIX_ADR, info, (uint8_t)(e->in_cold && !e->flat)};
