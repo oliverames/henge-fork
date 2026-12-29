@@ -731,14 +731,26 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
                     (unsigned long long)m->watch_pa, (unsigned long long)v, len, (unsigned long long)pa,
                     (unsigned long long)m->access_pc);
         }
-        memcpy(r->host + off, buf, len);
         uint64_t first = off >> HV_TLB_PAGE_BITS, last = (off + len - 1) >> HV_TLB_PAGE_BITS;
+        if (first == last && !__atomic_load_n(&r->code_pages[first], __ATOMIC_ACQUIRE)) {
+            memcpy(r->host + off, buf, len);
+            return 0;
+        }
+        const uint8_t *src = buf;
         for (uint64_t pg = first; pg <= last; pg++) {
-            if (!__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) continue;
             uint64_t pg_lo = pg << HV_TLB_PAGE_BITS, pg_hi = pg_lo + (1ull << HV_TLB_PAGE_BITS);
             uint64_t seg_lo = off > pg_lo ? off : pg_lo;
             uint64_t seg_hi = off + len < pg_hi ? off + len : pg_hi;
-            uint64_t smask = code_sub_mask(seg_lo, seg_hi - seg_lo);
+            size_t seg_len = (size_t)(seg_hi - seg_lo);
+            const uint8_t *seg_src = src + (seg_lo - off);
+            if (!__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) {
+                memcpy(r->host + seg_lo, seg_src, seg_len);
+                continue;
+            }
+            /* Skip code invalidation when the written bytes are identical to existing guest RAM. */
+            if (memcmp(r->host + seg_lo, seg_src, seg_len) == 0) continue;
+            memcpy(r->host + seg_lo, seg_src, seg_len);
+            uint64_t smask = code_sub_mask(seg_lo, seg_len);
             __atomic_add_fetch(&r->write_seq[pg], 1, __ATOMIC_SEQ_CST);
             if (__atomic_load_n(&r->code_sub[pg], __ATOMIC_SEQ_CST) & smask)
                 hv_invalidate_code(m, r->pa + pg_lo); /* overlaps a 256-byte chunk holding translated code */

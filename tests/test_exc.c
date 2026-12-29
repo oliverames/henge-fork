@@ -327,6 +327,46 @@ int main(void) {
         m.stats_interval = 0;
     }
 
+    /* Wave 28: byte-identical hv_phys_write skips SMC invalidation; repeated SMC retranslations prune stale hash nodes. */
+    {
+        static const uint32_t smc_prog[] = {
+            0xd2800020u, /* movz x0, #1 */
+            0xd503201fu, /* nop (stop) */
+        };
+        memcpy(code, smc_prog, sizeof smc_prog);
+        hv_invalidate_code(&m, ADDR(code));
+        hv_cpu_reset(&c, &m);
+        c.pc = ADDR(code);
+        m.stop_pc = ADDR(code) + 4;
+        hv_run(&c);
+        check("smc_prune", "initial x0 == 1", c.x[0], 1);
+
+        HvRam *ram = hv_ram_lookup(&m, ADDR(code));
+        uint64_t pg = (ADDR(code) - ram->pa) >> HV_TLB_PAGE_BITS;
+        uint32_t gen0 = ram->page_gen[pg];
+        uint64_t smc0 = m.stats.flush_smc;
+        /* Byte-identical write must not invalidate the page. */
+        uint32_t same_insn = smc_prog[0];
+        hv_phys_write(&m, ADDR(code), &same_insn, 4);
+        check("smc_prune", "noop write keeps page_gen", ram->page_gen[pg], gen0);
+        check("smc_prune", "noop write keeps flush_smc", m.stats.flush_smc, smc0);
+
+        /* 10 real SMC mutations must update executed value and prune stale entries in m->hash[h]. */
+        for (uint32_t v = 2; v <= 11; v++) {
+            uint32_t insn = 0xd2800000u | (v << 5); /* movz x0, #v */
+            hv_phys_write(&m, ADDR(code), &insn, 4);
+            c.pc = ADDR(code);
+            hv_run(&c);
+            check("smc_prune", "mutated x0 matches", c.x[0], v);
+        }
+        check("smc_prune", "page_gen bumped 10 times", ram->page_gen[pg] - gen0, 10);
+        uint32_t h = hv_block_hash(ADDR(code), ADDR(code), HV_BLOCK_EL1 | HV_BLOCK_SPX);
+        int stale_in_bucket = 0;
+        for (HvBlock *b = m.hash[h]; b; b = b->next)
+            if (b->va == ADDR(code) && b->pa == ADDR(code) && b->gen != ram->page_gen[pg]) stale_in_bucket++;
+        check("smc_prune", "zero stale blocks left in hash bucket", stale_in_bucket, 0);
+    }
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

@@ -148,7 +148,7 @@ void hv_evict_blocks(HvMachine *m) {
                 HvBlock **pp = &m->hash[h];
                 while (*pp) {
                     HvBlock *cur = *pp;
-                    if (GONE(cur->code)) *pp = cur->next;
+                    if (GONE(cur->code) || (cur->ram && cur->ram->page_gen[cur->pg] != cur->gen)) *pp = cur->next;
                     else pp = &cur->next;
                 }
             }
@@ -185,20 +185,14 @@ void hv_evict_blocks(HvMachine *m) {
     m->slot_trash_head = 0;
     uint32_t *ss = m->seg_slots[seg];
     uint32_t nss = m->seg_slots_len[seg];
-    uint8_t self_tseg = (uint8_t)(seg + 1u);
     for (uint32_t i = 0; i < nss; i++) {
-        if (i + 8 < nss) {
-            uint32_t pf = ss[i + 8];
-            __builtin_prefetch(&m->slot_tseg[pf], 1, 0);
-            __builtin_prefetch(&m->slot_xpa[pf], 0, 0);
-            __builtin_prefetch(&m->slots[pf], 1, 0);
-        }
+        if (i + 12 < nss) __builtin_prefetch(&m->slots[ss[i + 12]], 0, 0);
         uint32_t idx = ss[i];
-        uint8_t ts = m->slot_tseg[idx];
-        /* Self-segment chains live on tseg_head[seg], which is drained immediately below; skip unlinking them here. */
-        if (ts && ts != self_tseg) hv_slot_tlist_unlink(m, idx);
-        if (m->slot_xpa[idx]) hv_slot_xlist_unlink(m, idx);
-        m->slots[idx] = 0;
+        if (m->slots[idx]) {
+            if (m->slot_tseg[idx]) hv_slot_tlist_unlink(m, idx);
+            if (m->slot_xpa[idx]) hv_slot_xlist_unlink(m, idx);
+            m->slots[idx] = 0;
+        }
         m->slot_free[nfree++] = idx;
     }
     m->seg_slots_len[seg] = 0;
@@ -371,6 +365,26 @@ static HvBlock *alloc_block_in_seg(HvMachine *m, uint32_t seg) {
     return &m->blocks[(size_t)c * m->block_chunk + m->chunk_len[c]++];
 }
 
+static HvBlock *find_and_prune(HvMachine *m, uint32_t h, uint64_t va, uint64_t pa, uint32_t flags, uint32_t gen) {
+    /* Runs under tr_mu. Bypassing stale blocks without mutating their ->next pointer is safe for
+       concurrent lock-free readers because HvBlock chunks are never reclaimed until STW eviction. */
+    HvBlock *found = NULL;
+    HvBlock **pp = &m->hash[h];
+    HvBlock *cur = *pp;
+    while (cur) {
+        HvBlock *next = cur->next;
+        if (cur->ram && __atomic_load_n(&cur->ram->page_gen[cur->pg], __ATOMIC_ACQUIRE) != cur->gen) {
+            __atomic_store_n(pp, next, __ATOMIC_RELEASE);
+            cur = next;
+            continue;
+        }
+        if (!found && cur->va == va && cur->pa == pa && cur->flags == flags && cur->gen == gen) found = cur;
+        pp = &cur->next;
+        cur = next;
+    }
+    return found;
+}
+
 static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, const uint32_t *code, uint32_t avail) {
     HvMachine *m = cpu->m;
     int failed = 0;
@@ -441,7 +455,7 @@ retry_translate:
     block_dump(&nb, code);
     /* ...then take the lock only to publish it. */
     tr_lock(m);
-    b = find(m, h, va, pa, flags, gen); /* another CPU may have just made it: ours is dropped (its space stays used until its segment is taken back) */
+    b = find_and_prune(m, h, va, pa, flags, gen); /* another CPU may have just made it; also unlink stale SMC blocks in bucket h */
     if (b) {
         hv_translate_discard_slots(m);
         pthread_mutex_unlock(&m->tr_mu);
@@ -1112,8 +1126,9 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         pthread_mutex_unlock(&m->tr_mu);
         return;
     }
+    uint32_t sseg = hv_jit_seg_of(m, site ? site : hv_slot_dec(m, m->slot_stub[idx]));
     uint32_t tseg = hv_jit_seg_of(m, b->code);
-    hv_slot_tlist_insert(m, tseg, idx);
+    if (tseg != sseg) hv_slot_tlist_insert(m, tseg, idx);
     if (xa) {
         m->slot_xpa[idx] = page_pa | 1;
         hv_slot_xlist_insert(m, b->ram, b->pg, idx); /* on the target page's list (hv_invalidate_code) */

@@ -3862,7 +3862,7 @@ int hv_translate_commit_slots(HvMachine *m) {
                 if (m->stats_interval) m->stats.xchained++;
             }
             uint32_t tseg = hv_jit_seg_of(m, (const uint32_t *)(uintptr_t)m->slots[idx]);
-            hv_slot_tlist_insert(m, tseg, idx);
+            if (tseg != seg) hv_slot_tlist_insert(m, tseg, idx);
         }
     }
     e->nsite = 0;
