@@ -3683,6 +3683,10 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                     need = 1;
             }
             if (i == g->first) continue;
+            if (e->is_merge[i]) {
+                need = 1;
+                break;
+            }
             HvInsnKind kind = (HvInsnKind)e->kind[i];
             if (kind == HV_INSN_MEMORY) {
                 if (e->gid[i] != (int)k) need = 1;
@@ -3719,7 +3723,16 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                         }
                 }
             } else if (kind == HV_INSN_BRANCH) {
-                /* Stolen-reg CBZ/TBZ picks s = 6 when pin_grp >= 0, preserving x15 across forward branches. */
+                /* Stolen-reg forward CBZ/TBZ picks s = 6 when pin_grp >= 0, preserving x15 across
+                   forward conditional branches; inline B and backward hoisted branches clobber x15. */
+                if ((insn & 0x7c000000u) == 0x14000000u) {
+                    need = 1;
+                } else {
+                    int64_t boff = (insn & 0xff000000u) == 0x54000000u ? (sext((insn >> 5) & 0x7ffff, 19) << 2)
+                                 : (insn & 0x7e000000u) == 0x36000000u ? (sext((insn >> 5) & 0x3fff, 14) << 2)
+                                                                       : (sext((insn >> 5) & 0x7ffff, 19) << 2);
+                    if (boff <= 0) need = 1;
+                }
             } else if (kind != HV_INSN_PREFETCH && kind != HV_INSN_BARRIER) {
                 need = 1;
             }
@@ -3889,15 +3902,16 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         e->cur_pc = pc;
         e->cur_i = i;
         if (e->is_merge[i]) {
-            rc_flush_all(e);
+            int fall_pin1 = e->pin_grp, fall_pin2 = e->pin_grp2;
+            rc_flush(e, 7u, 1);
             rc_reset(e);
             if (i < 64 && !e->merge_pin_kill[i] && e->merge_pin_seen[i]) {
                 if (prev_inline_b) {
                     e->pin_grp = e->merge_pin1[i];
                     e->pin_grp2 = e->merge_pin2[i];
                 } else {
-                    if (e->pin_grp != e->merge_pin1[i]) e->pin_grp = -1;
-                    if (e->pin_grp2 != e->merge_pin2[i]) e->pin_grp2 = -1;
+                    e->pin_grp = (fall_pin1 == e->merge_pin1[i]) ? fall_pin1 : -1;
+                    e->pin_grp2 = (fall_pin2 == e->merge_pin2[i]) ? fall_pin2 : -1;
                 }
             } else {
                 e->pin_grp = -1;

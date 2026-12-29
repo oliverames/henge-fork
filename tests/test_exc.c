@@ -554,6 +554,7 @@ int main(void) {
         hv_knob[HV_K_GROUPS] = 1;
         hv_flush_blocks(&m);
         hv_cpu_reset(&c, &m);
+        for (int g = 0; g < 4; g++) c.gaddend[g] = 0xdeadbeef0000ull;
         uint64_t *slot_mem = (uint64_t *)(stack + 4096);
         slot_mem[0] = 10;
         slot_mem[1] = 0;
@@ -566,6 +567,38 @@ int main(void) {
         /* Iter x1=6(even):10, 5(odd):11, 4(even):10, 3(odd):11, 2(even):10, 1(odd):11 => sum = 63 */
         check("group_diamond_meet", "sum across conditional diamond == 63", c.x[0], 63);
         check("group_diamond_meet", "final stored slot_mem[1] == 11", slot_mem[1], 11);
+
+        /* Also verify a merge where one branch arm clobbers x15 (via a second memory op) still
+           reloads a valid cpu->gaddend[slot] rather than stale/uninitialized gaddend. */
+        uint32_t grp_diamond_clobber[] = {
+            0xf9400043u, /* ldr  x3, [x2]        (role 1, group 0) */
+            0x36000061u, /* tbz  w1, #0, +12     (skip arm to ldr x4, [x2, #8]) */
+            0xf94000a6u, /* ldr  x6, [x5]        (different base -> clobbers x15) */
+            0x91000463u, /* add  x3, x3, #1 */
+            0xf9000443u, /* str  x3, [x2, #8]    (merge + role 2: must use valid gaddend[0]!) */
+            0x8b030000u, /* add  x0, x0, x3 */
+            0xd1000421u, /* sub  x1, x1, #1 */
+            0xb5ffff21u, /* cbnz x1, -28 */
+            0xd503201fu, /* nop (stop) */
+        };
+        memcpy(code, grp_diamond_clobber, sizeof grp_diamond_clobber);
+        hv_invalidate_code(&m, ADDR(code));
+        hv_flush_blocks(&m);
+        hv_cpu_reset(&c, &m);
+        for (int g = 0; g < 4; g++) c.gaddend[g] = 0xdeadbeef0000ull;
+        uint64_t *other_mem = (uint64_t *)(stack + 4224);
+        other_mem[0] = 0x55;
+        slot_mem[0] = 10;
+        slot_mem[1] = 0;
+        c.x[0] = 0;
+        c.x[1] = 4;
+        c.x[2] = ADDR(slot_mem);
+        c.x[5] = ADDR(other_mem);
+        c.pc = ADDR(code);
+        m.stop_pc = ADDR(code) + 32;
+        hv_run(&c);
+        check("group_diamond_clobber", "sum with poisoned gaddend == 42", c.x[0], 42);
+        check("group_diamond_clobber", "final stored slot_mem[1] == 11", slot_mem[1], 11);
         hv_knob[HV_K_GROUPS] = prev_grp;
 
         hv_knob[HV_K_SUPERBLOCKS] = prev_sb;
