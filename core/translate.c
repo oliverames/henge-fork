@@ -135,6 +135,10 @@ typedef struct {
     uint8_t insn_clean[HV_MAX_BLOCK_INSNS]; /* 1 if instruction i starts with no live pin_grp/pin_win/rc/group assumption */
     uint8_t is_merge[HV_MAX_BLOCK_INSNS];   /* 1 if an earlier inlined forward branch targets guest instruction i */
     uint8_t kind[HV_MAX_BLOCK_INSNS];       /* cached hv_classify(code[i]) for the current block */
+    uint8_t in_grp[HV_MAX_BLOCK_INSNS];     /* 1 if instruction i lies inside (g->first, g->last] of a live group */
+    uint8_t memop_state[HV_MAX_BLOCK_INSNS]; /* 0: undecoded, 1: valid HvMemOp, 2: invalid */
+    uint32_t memop_insn[HV_MAX_BLOCK_INSNS];
+    HvMemOp memop[HV_MAX_BLOCK_INSNS];
     struct { uint32_t at, ti; } fwd[MAX_OOL]; /* inlined forward conditional branches patched once insn_off[ti] is known */
     uint32_t nfwd;
     uint32_t sb_safe_end;                   /* exclusive upper bound of guest indices reachable for forward inlining */
@@ -152,6 +156,23 @@ typedef struct {
 } Emit;
 
 static __thread Emit E; /* each CPU translates on its own thread, outside the translation lock */
+
+static inline int get_memop(Emit *e, uint32_t i, uint32_t insn, HvMemOp *out) {
+    if (i < HV_MAX_BLOCK_INSNS && e->memop_state[i] && e->memop_insn[i] == insn) {
+        if (e->memop_state[i] == 1) {
+            *out = e->memop[i];
+            return 0;
+        }
+        return -1;
+    }
+    int r = hv_mem_decode(insn, out);
+    if (i < HV_MAX_BLOCK_INSNS && !e->memop_state[i]) {
+        e->memop_insn[i] = insn;
+        e->memop_state[i] = (uint8_t)(r == 0 ? 1 : 2);
+        if (r == 0) e->memop[i] = *out;
+    }
+    return r;
+}
 
 /* ---- encodings ---- */
 
@@ -592,18 +613,7 @@ static uint64_t cross_addend(Emit *e, uint64_t target) {
     if (off < 0) off = getenv("HV_NO_XCHAIN") != NULL;
     HvCpu *cpu = hv_self;
     if (off || !cpu || e->no_ijc || !e->m->chain) return 0;
-    /* Dedicated iTLB (table 3) first: an entry there is the mapping now. */
-    uint64_t el = (e->flags & HV_BLOCK_EL1) ? 1ull : 0ull;
-    const HvTlbEntry *te = hv_tlb_ent(cpu, (target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 3);
-    uint64_t tpage = target & ~((1ull << HV_TLB_PAGE_BITS) - 1);
-    if (te->tag == hv_exec_key(tpage | el, te->addend)) return (uint64_t)te->addend;
-    HvWalk w;
-    hv_mmu_walk(cpu, target, HV_ACC_EXEC, (e->flags & HV_BLOCK_EL1) ? 1 : 0, &w);
-    if (w.fsc || w.block_size < (1ull << HV_TLB_PAGE_BITS)) return 0;
-    uint64_t page_pa = w.pa & ~((1ull << HV_TLB_PAGE_BITS) - 1);
-    HvRam *ram = hv_ram_lookup(e->m, page_pa);
-    if (!ram || page_pa + (1ull << HV_TLB_PAGE_BITS) - ram->pa > ram->size) return 0;
-    return (uint64_t)(uintptr_t)(ram->host + (page_pa - ram->pa)) - (target & ~((1ull << HV_TLB_PAGE_BITS) - 1));
+    return hv_itlb_lookup_or_fill(cpu, target, (e->flags & HV_BLOCK_EL1) ? 1 : 0);
 }
 
 static int use_xjump(void) {
@@ -1424,7 +1434,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     if (cached >= 0 && !(hoist && rc_host[cached] == 15)) {
         s = rc_host[cached];
     } else {
-        s = hoist ? 6 : 15;
+        s = (hoist || e->pin_grp >= 0) ? 6 : 15;
         e->rc_guest[s == 6 ? 0 : 2] = -1;
         if (s == 15) e->pin_grp = -1;
         put(e, LDR_X(s, 28, slot_of(rt)));
@@ -1464,10 +1474,17 @@ static int got_direct_target(Emit *e, uint64_t got_va, uint64_t *out) {
     if (__atomic_load_n(&m->slot_take, __ATOMIC_RELAXED) >= m->nslot_free &&
         __atomic_load_n(&m->nslots, __ATOMIC_RELAXED) >= m->max_slots) return 0;
     int el = (e->flags & HV_BLOCK_EL1) ? 1 : 0;
-    HvWalk w;
-    hv_mmu_walk(cpu, got_va, HV_ACC_READ, el, &w);
-    if (w.fsc || !w.r) return 0;
-    const void *p = hv_phys_ptr(m, w.pa, 8);
+    const void *p = NULL;
+    const HvTlbEntry *de = hv_tlb_ent(cpu, (uint32_t)(got_va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), hv_tlb_table(cpu, el));
+    uint64_t dtag = de->tag;
+    if (hv_tlb_is_r(dtag) && hv_tlb_tag_va(dtag) == (got_va & ~((1ull << HV_TLB_PAGE_BITS) - 1))) {
+        p = (const void *)(uintptr_t)(got_va + (uint64_t)de->addend);
+    } else {
+        HvWalk w;
+        hv_mmu_walk(cpu, got_va, HV_ACC_READ, el, &w);
+        if (w.fsc || !w.r) return 0;
+        p = hv_phys_ptr(m, w.pa, 8);
+    }
     if (!p) return 0; /* RAM-only: never trigger an MMIO read during translation */
     uint64_t target = __atomic_load_n((const uint64_t *)p, __ATOMIC_RELAXED);
     if ((target & 3) || (int)((target >> 55) & 1) != el || target == m->stop_pc || target == m->stop_pc2) return 0;
@@ -1620,7 +1637,7 @@ static void put_win_check(Emit *e, int dst, int addr, int win_bits) {
 
 static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     HvMemOp op;
-    if (hv_mem_decode(insn, &op) != 0) {
+    if (get_memop(e, e->cur_i, insn, &op) != 0) {
         rc_flush_all(e);
         put_helper(e, pc, insn, HV_OP_UNDEF);
         return;
@@ -2962,9 +2979,9 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
     case HV_INSN_LOAD_LITERAL:
     case HV_INSN_MEMORY:
         translate_mem(e, insn, pc);
-        {
+        if (!e->in_cold) {
             HvMemOp op;
-            if (hv_mem_decode(insn, &op) == 0) {
+            if (get_memop(e, e->cur_i, insn, &op) == 0) {
                 uint8_t nk = 0;
                 uint64_t na = 0;
                 if (op.kind == HV_MEM_LITERAL && !op.vec && op.size == 3 && !op.sign && op.rt < 31) {
@@ -3344,13 +3361,19 @@ static int group_op(const HvMemOp *op) {
     return (op->mode == HV_ADDR_PRE || op->mode == HV_ADDR_POST) && (op->rn == 31 || !is_stolen(op->rn));
 }
 
-/* 1 if `insn` is an inline MRS of TPIDR_EL0/TPIDRRO_EL0 (or TPIDR_EL1 at EL1), which touches only Rt. */
-static int is_tpidr_mrs(uint32_t insn, uint32_t flags, int log) {
-    if (log >= 3 || ((insn >> 19) & 3) == 0 || !((insn >> 21) & 1)) return 0;
+/* 1 if `insn` is a plain single-register inline MRS/MSR that never traps or clobbers pin_grp when !is_stolen(rt). */
+static int is_group_safe_sysreg(uint32_t insn, uint32_t flags, int log) {
+    if (log >= 3 || ((insn >> 19) & 3) == 0) return 0;
+    int read = (insn >> 21) & 1;
     uint32_t reg = (insn >> 5) & 0xffff;
-    if (reg == (3u << 14 | 3u << 11 | 13u << 7 | 0u << 3 | 2u)) return 1; /* TPIDR_EL0 */
-    if (reg == (3u << 14 | 3u << 11 | 13u << 7 | 0u << 3 | 3u)) return 1; /* TPIDRRO_EL0 */
-    if ((flags & HV_BLOCK_EL1) && reg == (3u << 14 | 0u << 11 | 13u << 7 | 0u << 3 | 4u)) return 1; /* TPIDR_EL1 */
+    int el1 = (flags & HV_BLOCK_EL1) != 0;
+    int fp_ok = !(flags & HV_BLOCK_FPOFF);
+    if (reg == (3u << 14 | 3u << 11 | 13u << 7 | 0u << 3 | 2u)) return 1;            /* TPIDR_EL0 */
+    if (reg == (3u << 14 | 3u << 11 | 13u << 7 | 0u << 3 | 3u)) return read || el1;  /* TPIDRRO_EL0 */
+    if (el1 && reg == (3u << 14 | 0u << 11 | 13u << 7 | 0u << 3 | 4u)) return 1;     /* TPIDR_EL1 */
+    if (reg == (3u << 14 | 3u << 11 | 4u << 7 | 2u << 3 | 0u)) return 1;             /* NZCV */
+    if (fp_ok && reg == (3u << 14 | 3u << 11 | 4u << 7 | 4u << 3 | 1u)) return 1;    /* FPSR */
+    if (fp_ok && read && reg == (3u << 14 | 3u << 11 | 4u << 7 | 4u << 3 | 0u)) return 1; /* MRS FPCR */
     return 0;
 }
 
@@ -3431,6 +3454,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
     uint32_t clear_n = max < HV_MAX_BLOCK_INSNS ? max : HV_MAX_BLOCK_INSNS;
     memset(e->gid, -1, clear_n * sizeof e->gid[0]);
     memset(e->is_gend, 0, clear_n * sizeof e->is_gend[0]);
+    memset(e->in_grp, 0, clear_n * sizeof e->in_grp[0]);
     if (e->nogroup || e->slow_mem) return;
     /* HV_WINDOW_NOGROUP: user blocks leave every access to the window (an A/B against grouping's one TLB check). */
     static int win_nogroup = -1;
@@ -3520,14 +3544,15 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
             if (op2 == 4 || op2 == 5 || op2 == 7) continue; /* DSB, DMB, SB: 1 host word, no GPR writes */
             break;
         }
-        if (kind == HV_INSN_SYSREG && is_tpidr_mrs(insn, e->flags, e->m->log)) {
+        if (kind == HV_INSN_SYSREG && is_group_safe_sysreg(insn, e->flags, e->m->log)) {
+            int read = (insn >> 21) & 1;
             int rt = insn & 31;
-            if (rt < 31) KILL(rt);
+            if (read && rt < 31) KILL(rt);
             continue;
         }
         if (kind != HV_INSN_MEMORY) break;
         HvMemOp op;
-        if (hv_mem_decode(insn, &op) != 0) break;
+        if (get_memop(e, i, insn, &op) != 0) break;
         if (group_op(&op)) {
             int b = op.rn;
             int64_t off = delta[b] + (op.mode == HV_ADDR_POST ? 0 : op.imm);
@@ -3580,7 +3605,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
             uint32_t insn = code[i];
             if (i < g->last && e->gid[i] == (int)k) {
                 HvMemOp op;
-                if (hv_mem_decode(insn, &op) == 0 && op.kind == HV_MEM_PAIR && !op.vec &&
+                if (get_memop(e, i, insn, &op) == 0 && op.kind == HV_MEM_PAIR && !op.vec &&
                     is_stolen(op.rt) && is_stolen(op.rt2) && op.rt != op.rt2)
                     need = 1;
             }
@@ -3656,6 +3681,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
         }
         g->end = end;
         e->is_gend[end] = 1;
+        for (uint32_t m = (uint32_t)g->first + 1u; m <= g->last && m < clear_n; m++) e->in_grp[m] = 1;
     }
 }
 
@@ -3742,8 +3768,8 @@ int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *guest, uint32_t 
             break;
         }
     }
-    /* HV_GROUPS=1: group accesses (off by default: measured no faster, and the
-       plain copies make the code about 15% bigger, so the JIT region fills sooner). */
+    if (max) memset(E.memop_state, 0, max);
+    /* HV_GROUPS=1: group accesses (pinned host base + cold-only fallback copies). */
     if (hv_knob[HV_K_GROUPS]) {
         if (translate_emit(m, b, code, max, 0) == 0) return 0;
         hv_translate_discard_slots(m);
@@ -3792,15 +3818,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
             e->pin_win = 0;
             memset(e->val_kind, 0, sizeof e->val_kind);
         }
-        int in_grp = 0;
-        if (!e->nogroup) {
-            for (uint32_t g = 0; g < e->ngrp; g++) {
-                if (i > e->grp[g].first && i <= e->grp[g].last) {
-                    in_grp = 1;
-                    break;
-                }
-            }
-        }
+        int in_grp = !e->nogroup && e->in_grp[i];
         e->insn_off[i] = e->n;
         e->insn_clean[i] = (uint8_t)(!e->in_cold && !in_grp && !e->pin_win && e->pin_grp < 0 && e->pin_grp2 < 0 &&
                                      e->rc_guest[0] < 0 && e->rc_guest[1] < 0 && e->rc_guest[2] < 0);

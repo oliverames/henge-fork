@@ -110,6 +110,10 @@ void hv_tlb_protect_code_page(HvCpu *cpu, struct HvRam *ram, uint64_t pg); /* th
    fault status code. */
 uint32_t hv_mmu_access(HvCpu *cpu, uint64_t va, HvAccess acc, int el, uint64_t *pa);
 
+/* For cross-page chaining: look up va in table 3 (iTLB), or walk+fill it (plus empty 64 KB
+   neighbors) inside walk_begin_group..walk_end. Returns host addend, or 0 if not executable RAM. */
+uint64_t hv_itlb_lookup_or_fill(HvCpu *cpu, uint64_t va, int el);
+
 /* For the dispatcher: host pointer to the guest instructions at va and how many
    can be read before the page ends. On a fault, the instruction abort is taken
    and NULL is returned. */

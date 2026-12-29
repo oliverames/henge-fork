@@ -1360,6 +1360,27 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
     return hv_tlbi_drop_remote_range_leaf(target, va, npages, asid, 0);
 }
 
+uint64_t hv_itlb_lookup_or_fill(HvCpu *cpu, uint64_t va, int el) {
+    uint64_t ekey_va = (va & ~PAGE_MASK) | (uint64_t)(el != 0);
+    HvTlbEntry *te = hv_tlb_ent(cpu, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 3);
+    if (te->tag == hv_exec_key(ekey_va, te->addend)) return (uint64_t)te->addend;
+    HvWalk w;
+    HvL3Ctx l3ctx;
+    walk_begin_group(cpu, va);
+    mmu_walk_ctx(cpu, va, HV_ACC_EXEC, el, &w, hv_knob[HV_K_WALKCACHE], &l3ctx);
+    if (!w.fsc && w.block_size >= (1ull << HV_TLB_PAGE_BITS)) {
+        itlb_fill(cpu, va, el, &w);
+        if (l3ctx.l3_host) prefill_l3_itlb_neighbors(cpu, va, el, &l3ctx);
+    }
+    walk_end(cpu);
+    if (w.fsc || w.block_size < (1ull << HV_TLB_PAGE_BITS)) return 0;
+    if (te->tag == hv_exec_key(ekey_va, te->addend)) return (uint64_t)te->addend;
+    uint64_t page_pa = w.pa & ~PAGE_MASK;
+    HvRam *ram = ram_of(cpu->m, page_pa);
+    if (!ram || page_pa < ram->pa || page_pa + PAGE_MASK + 1 - ram->pa > ram->size) return 0;
+    return (uint64_t)(uintptr_t)(ram->host + (page_pa - ram->pa)) - (va & ~PAGE_MASK);
+}
+
 const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *avail) {
     if (va & 3) {
         hv_raise_sync(cpu, HV_EC_PC_ALIGN, 0, va, va);

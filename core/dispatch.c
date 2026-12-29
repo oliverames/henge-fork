@@ -482,7 +482,8 @@ retry_translate:
         uint32_t hi = (uint32_t)(((pa + (uint64_t)(nb.ninsns ? nb.ninsns : 1) * 4 - 1) & ((1u << HV_TLB_PAGE_BITS) - 1)) >> 8);
         uint64_t smask = ~0ull << lo;
         if (hi < 63) smask &= (1ull << (hi + 1)) - 1;
-        __atomic_fetch_or(&ram->code_sub[pg], smask, __ATOMIC_SEQ_CST);
+        if ((__atomic_load_n(&ram->code_sub[pg], __ATOMIC_ACQUIRE) & smask) != smask)
+            __atomic_fetch_or(&ram->code_sub[pg], smask, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&ram->write_seq[pg], __ATOMIC_SEQ_CST) != wseq ||
             __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) != gen ||
             !__atomic_load_n(&ram->code_pages[pg], __ATOMIC_SEQ_CST)) {
