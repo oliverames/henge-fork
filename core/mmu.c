@@ -39,8 +39,8 @@ static int read_desc(HvMachine *m, uint64_t pa, uint64_t *out) {
     return 0;
 }
 
-/* Per-vCPU 128-entry (64 sets x 2 ways) L2 page-walk cache (HV_WALK_CACHE). Caches valid L2->L3
-   host pointers (each covers 32 MiB on macOS's 16 KB granule) keyed by (region, hi, granule,
+/* Per-vCPU 256-entry (128 sets x 2 ways) L2 page-walk cache (HV_WALK_CACHE). Caches valid L2->L3
+   host pointers (each covers 32 MiB on macOS's 16 KB granule, 8 GiB total) keyed by (region, hi, granule,
    ttbr_base) so entries survive user process switches and hits read L3 descriptors directly without
    ram_of. Two ways per set fit inside one 128-byte Apple Silicon cache line. Uses plain loops with
    no libc calls because this file is built with -mgeneral-regs-only. */
@@ -54,6 +54,42 @@ static void wc_clear_half(HvPerCpu *p, int hi) {
     uint64_t want = (uint64_t)hi << 3;
     for (int i = 0; i < HV_WALK_CACHE_SIZE; i++)
         if ((p->wc_ent[i].tag & 9ull) == (want | 1ull)) p->wc_ent[i].tag = 0;
+}
+
+static void wc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int hi) {
+    HvPerCpu *p = cpu->pc_state;
+    if (!p) return;
+    if (!len) {
+        wc_clear_half(p, hi);
+        return;
+    }
+    uint64_t tcr = cpu->tcr_el1;
+    int g = granule_bits(hi ? (tcr >> 30) & 3 : (tcr >> 14) & 3, hi);
+    uint32_t tsz = hi ? (tcr >> 16) & 63 : tcr & 63;
+    if (tsz < 16) tsz = 16;
+    if (tsz > 39) tsz = 39;
+    int inputsize = 64 - (int)tsz;
+    int l2_shift = g + (g - 3);
+    uint64_t in_mask = inputsize >= 64 ? ~0ull : ((1ull << inputsize) - 1);
+    uint64_t lo = va & in_mask;
+    if (len > in_mask - lo) {
+        wc_clear_half(p, hi);
+        return;
+    }
+    uint64_t r_lo = lo >> l2_shift;
+    uint64_t r_hi = (lo + len - 1) >> l2_shift;
+    uint64_t want_bits = ((uint64_t)hi << 3) | 1ull;
+    uint64_t want_g = ((uint64_t)((g - 12) >> 1) << 1);
+    for (int i = 0; i < HV_WALK_CACHE_SIZE; i++) {
+        uint64_t tag = p->wc_ent[i].tag;
+        if ((tag & 9ull) != want_bits) continue;
+        if ((tag & 6ull) != want_g) {
+            p->wc_ent[i].tag = 0;
+            continue;
+        }
+        uint64_t r = tag >> 4;
+        if (r >= r_lo && r <= r_hi) p->wc_ent[i].tag = 0;
+    }
 }
 
 static void wc_drop_va(HvCpu *cpu, uint64_t va) {
@@ -145,7 +181,7 @@ static void mmu_walk_ctx(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *
         uint64_t va_in = va & (inputsize >= 64 ? ~0ull : ((1ull << inputsize) - 1));
         uint64_t region = va_in >> l2_shift;
         wc_tag = (region << 4) | ((uint64_t)hi << 3) | ((uint64_t)((g - 12) >> 1) << 1) | 1ull;
-        uint32_t wc_set = (uint32_t)((region ^ (region >> 6) ^ (ttbr_base >> 14) ^ ((uint64_t)hi << 5)) & (HV_WALK_CACHE_SETS - 1));
+        uint32_t wc_set = (uint32_t)((region ^ (region >> 7) ^ (ttbr_base >> 14) ^ ((uint64_t)hi << 6)) & (HV_WALK_CACHE_SETS - 1));
         wc_base = wc_set * HV_WALK_CACHE_WAYS;
         const HvWalkCacheEntry *w0 = &pc->wc_ent[wc_base];
         const HvWalkCacheEntry *w1 = &pc->wc_ent[wc_base + 1];
@@ -733,16 +769,18 @@ void hv_tlb_flush_user_all(HvCpu *cpu) {
    flush that fall in it (all of them if there were too many to list). */
 void hv_tlb_flush_user_range_asid(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
     hv_window_drop_range_asid(cpu, va, len, asid);
-    wc_clear_half(cpu->pc_state, 0);
+    wc_drop_range(cpu, va, len, 0);
     sp_tlb_clear_range(cpu, va, len, 0);
-    if (cpu->pc_state) cpu->pc_state->shared_ttbr0 = 0;
+    uint64_t lo = va & 0x00ffffffffffffffull;
+    int hits_shared = !len || lo + len < lo ||
+                      (lo < SHARED_LO + ((uint64_t)SHARED_CHUNKS << 25) && lo + len > SHARED_LO);
+    if (cpu->pc_state && hits_shared) cpu->pc_state->shared_ttbr0 = 0;
     uint32_t n = cpu->nuser_fills, ns = cpu->nshared_fills;
     if (n > HV_USER_FILLS || ns > HV_SHARED_FILLS) {
         tlb_flush_user_slots(cpu);
         return;
     }
     if (cpu->m) if (cpu->m->stats_interval) cpu->m->stats.tlb_range_flushes++;
-    uint64_t lo = va & 0x00ffffffffffffffull;
     for (uint32_t k = 0; k < n; k++) {
         uint16_t code = cpu->user_fills[k];
         HvTlbEntry *e = hv_tlb_at(cpu, code);
@@ -775,7 +813,7 @@ void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
    second, Sequoia none). Up to 64 MB page by page, as small ranges are; past that, a scan for kernel entries in the range
    and the kernel half of the branch caches. */
 void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
-    wc_clear_half(cpu->pc_state, 1);
+    wc_drop_range(cpu, va, len, 1);
     if (cpu->m && cpu->m->stats_interval) cpu->m->stats.kernel_ranges++;
     uint64_t first = va & ~(uint64_t)PAGE_MASK;
     if (len <= (4096ull << HV_TLB_PAGE_BITS)) {
@@ -1518,8 +1556,59 @@ int hv_tlbi_drop_remote_range_leaf(HvCpu *target, uint64_t va, uint64_t npages, 
     sp_tlb_clear_range(target, va, npages << HV_TLB_PAGE_BITS, kernel);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (!kernel) hv_window_drop_range_cpu(target, va, npages << HV_TLB_PAGE_BITS, asid); /* after the slots, as for one page */
-    for (uint64_t i = 0; i < npages; i++)
-        if (!ijc_drop_va(target, va + (i << HV_TLB_PAGE_BITS), asid, 1)) return -1;
+    if (!kernel && asid >= 0 && npages >= 64 && p->cid_chunks) {
+        HvMachine *m = target->m;
+        int cur = current_asid(target);
+        uint32_t cid = cur < 0 ? (uint32_t)(__atomic_load_n(&target->ijc_salt[0], __ATOMIC_ACQUIRE) >> 48)
+                               : (uint32_t)__atomic_load_n(&target->asid_cid[asid], __ATOMIC_ACQUIRE);
+        uint16_t scid = __atomic_load_n(&p->shared_ijc_cid, __ATOMIC_ACQUIRE);
+        uint64_t va_m = va & 0x00ffffffffffffffull;
+        uint64_t len = npages << HV_TLB_PAGE_BITS;
+        uint64_t first = va_m >> HV_TLB_PAGE_BITS, last = (va_m + len - 1) >> HV_TLB_PAGE_BITS;
+        uint64_t c0 = va_m >> 25, c1 = (va_m + len - 1) >> 25;
+        int wide = c1 - c0 >= 255;
+        /* Check uexec_bloom word-by-word so data-only ranges skip invalidating RAS/PIC (ret_salt). */
+        int has_uexec = !m || npages >= 32768;
+        if (!has_uexec) {
+            uint64_t pg = first;
+            while (pg <= last) {
+                uint32_t ub = (uint32_t)(pg & 32767u);
+                uint32_t bit = ub & 63u;
+                uint64_t rem = last - pg + 1;
+                uint32_t take = 64u - bit;
+                if (rem < take) take = (uint32_t)rem;
+                uint64_t mask = take == 64u ? ~0ull : (((1ull << take) - 1ull) << bit);
+                if (__atomic_load_n(&m->uexec_bloom[ub >> 6], __ATOMIC_RELAXED) & mask) {
+                    has_uexec = 1;
+                    break;
+                }
+                pg += take;
+            }
+        }
+        if (has_uexec) {
+            __atomic_store_n(&target->asid_ret_cid[asid], 0, __ATOMIC_RELEASE);
+            if (asid == cur || cur < 0) {
+                if (!ret_new_remote(target, 0)) return -1;
+            }
+        }
+        if (wide) {
+            for (uint64_t i = 0; i < npages; i++)
+                if (!ijc_drop_va(target, va_m + (i << HV_TLB_PAGE_BITS), asid, 1)) return -1;
+        } else {
+            for (uint64_t c = c0; c <= c1; c++) {
+                int has_priv = cid && ((__atomic_load_n(&p->cid_chunks[cid][(c & 255) >> 6], __ATOMIC_ACQUIRE) >> (c & 63)) & 1u);
+                int has_sh = scid && ((__atomic_load_n(&p->cid_chunks[scid][(c & 255) >> 6], __ATOMIC_ACQUIRE) >> (c & 63)) & 1u);
+                if (!has_priv && !has_sh) continue;
+                uint64_t a = (c << 11) > first ? (c << 11) : first;
+                uint64_t b = (((c + 1) << 11) - 1) < last ? (((c + 1) << 11) - 1) : last;
+                for (uint64_t pg = a; pg <= b; pg++)
+                    if (!ijc_drop_va(target, pg << HV_TLB_PAGE_BITS, asid, 1)) return -1;
+            }
+        }
+    } else {
+        for (uint64_t i = 0; i < npages; i++)
+            if (!ijc_drop_va(target, va + (i << HV_TLB_PAGE_BITS), asid, 1)) return -1;
+    }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     int ok = walks_elsewhere(target, s1, __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST), va, npages) &&
              ijc_fills_elsewhere(target, c1, __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST), va, npages);

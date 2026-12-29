@@ -38,16 +38,17 @@
 #define SLOTS 65536u       /* hash slots: twice MAXPAGES */
 #define MAXPAGES (SLOTS / 2) /* 32768 pages = 512 MB mapped per window */
 #define EVICT_BATCH 1024u  /* partial clock eviction batch when full */
-#define BATCH_MAX 16u      /* faulting page + up to 15 contiguous L3 pages per vm_remap */
+#define BATCH_MAX 32u      /* faulting page + up to 31 contiguous L3 pages per vm_remap (512 KB) */
 #define L2_REGION_BYTES (1ull << 25) /* 32 MiB per 16 KB-granule L2 entry */
 #define WIN_SHARED_LO 0x180000000ull
 #define WIN_SHARED_CHUNKS 256u
 
-#define HV_WINDOW_POOL_MAX 8
+#define HV_WINDOW_POOL_MAX 16
 /* Non-canonical TTBR1-half host address (bit 55 set): guaranteed unmapped in host EL0 with 0 bytes of VA cost. */
 #define HV_WINDOW_DUMMY_BASE 0x0080000000000000ull
-/* Default VA budget across all pool windows: leaves ~18.5 GB headroom on iPhone Duo's 54.5 GB extended VA. */
-#define HV_WINDOW_DEFAULT_VA_BUDGET (36ull << 30)
+/* Default VA budget across all pool windows: 256 GB gives 4x64 GB, 8x32 GB, or 16x16 GB on extended-VA
+   iPhones (508 GB VA on iPhone Duo), while a temporary headroom guard keeps >= 24 GB free on smaller-VA devices. */
+#define HV_WINDOW_DEFAULT_VA_BUDGET (256ull << 30)
 
 typedef struct HvWindow {
     uint8_t *base;
@@ -322,6 +323,13 @@ int hv_window_reserve(HvMachine *m, int ncpus) {
     pool->va_lo = va_lo;
     pool->size = size;
     int want = pool_target_count(size, ncpus);
+    /* Hold a temporary VA headroom guard while reserving windows so Metal/iOS allocators never starve. */
+    uint64_t headroom = size >= (8ull << 30) ? (24ull << 30) : (2ull << 30);
+    void *guard = mmap(NULL, headroom, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (guard == MAP_FAILED && headroom > (2ull << 30)) {
+        headroom = 2ull << 30;
+        guard = mmap(NULL, headroom, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    }
     for (int i = 0; i < want; i++) {
         HvWindow *w = calloc(1, sizeof *w);
         if (!w) break;
@@ -336,6 +344,7 @@ int hv_window_reserve(HvMachine *m, int ncpus) {
         w->size = size;
         pool->win[pool->nwin++] = w;
     }
+    if (guard != MAP_FAILED) munmap(guard, headroom);
     if (pool->nwin == 0) {
         fprintf(stderr, "henge: no room for user-memory windows of %llu GB; running without them\n",
                 (unsigned long long)(size >> 30));

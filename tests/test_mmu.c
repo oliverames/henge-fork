@@ -1010,6 +1010,57 @@ int main(void) {
                 printf("  FAIL ASID 11 reused old ret_salt[0] after hv_ijc_drop_code_page: %llx\n", (unsigned long long)cpu.ret_salt[0].v);
                 failures++;
             }
+
+            /* Wave 48/49: range-scoped WalkCache + shared_ttbr0 + data-only remote range ret_salt preservation. */
+            cpu.ttbr0_el1 = tt_a;
+            hv_ijc_switch(&cpu);
+            expect("wc range prime A", &cpu, 0x100004000ull, HV_ACC_READ, 0, 0x40004000ull, 0);
+            expect("wc range prime B", &cpu, 0x200004000ull, HV_ACC_READ, 0, 0x40014000ull, 0);
+            cpu.pc_state->shared_ttbr0 = tt_a;
+            /* Flush 1 MB inside region 0x100000000 (outside [6 GB, 14 GB) shared region). */
+            hv_tlb_flush_user_range_asid(&cpu, 0x100000000ull, 1ull << 20, 10);
+            checks += 3;
+            if (cpu.pc_state->shared_ttbr0 != tt_a) {
+                printf("  FAIL non-shared user range flush cleared shared_ttbr0\n");
+                failures++;
+            }
+            uint64_t wc_h0 = m.stats.wc_hits;
+            expect("wc untouched L2 survives user range flush", &cpu, 0x200004000ull, HV_ACC_READ, 0, 0x40014000ull, 0);
+            if (m.stats.wc_hits <= wc_h0) {
+                printf("  FAIL user range flush wiped untouched L2 walk cache entry\n");
+                failures++;
+            }
+            uint64_t wc_m0 = m.stats.wc_misses;
+            expect("wc flushed L2 re-walks after user range flush", &cpu, 0x100004000ull, HV_ACC_READ, 0, 0x40004000ull, 0);
+            if (m.stats.wc_misses <= wc_m0) {
+                printf("  FAIL user range flush left flushed L2 entry in walk cache\n");
+                failures++;
+            }
+            /* Overlapping [6 GB, 14 GB) MUST clear shared_ttbr0. */
+            hv_tlb_flush_user_range_asid(&cpu, 0x180000000ull, 1ull << 20, 10);
+            checks++;
+            if (cpu.pc_state->shared_ttbr0 != 0) {
+                printf("  FAIL shared-region user range flush kept stale shared_ttbr0\n");
+                failures++;
+            }
+            /* Remote 64-page data-only range (clear in uexec_bloom) must preserve ret_salt[0]. */
+            memset(m.uexec_bloom, 0, sizeof m.uexec_bloom);
+            uint64_t rs_keep = cpu.ret_salt[0].v;
+            int rdr0 = hv_tlbi_drop_remote_range_leaf(&cpu, 0x120000000ull, 64, 10, 1);
+            checks += 2;
+            if (rdr0 != 1 || cpu.ret_salt[0].v != rs_keep) {
+                printf("  FAIL data-only remote range drop invalidated ret_salt[0]: rdr0=%d\n", rdr0);
+                failures++;
+            }
+            /* Setting uexec_bloom for a page inside the 64-page range must invalidate ret_salt[0]. */
+            uint32_t ub_in = (uint32_t)((0x120040000ull >> HV_TLB_PAGE_BITS) & 32767u);
+            m.uexec_bloom[ub_in >> 6] |= 1ull << (ub_in & 63u);
+            int rdr1 = hv_tlbi_drop_remote_range_leaf(&cpu, 0x120000000ull, 64, 10, 1);
+            checks += 2;
+            if (rdr1 != 1 || cpu.ret_salt[0].v == rs_keep) {
+                printf("  FAIL code-bearing remote range drop kept stale ret_salt[0]: rdr1=%d\n", rdr1);
+                failures++;
+            }
         }
 
         m.stats_interval = 0;

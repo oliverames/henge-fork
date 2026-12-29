@@ -813,7 +813,19 @@ Lpic_hit:
     br x6
 Lpic_miss:
     ldr x7, [x28, #0x128]         // flags (spill[3] already holds target VA)
-    b Lijc_call_c
+    BEFORE_C
+    ldr x1, [x28, #0x130]
+    mov w2, w7
+    bl _hv_ijc_resolve_asm
+    AFTER_C
+    cbz x6, 1f
+    tbz x6, #0, Lpic_hit
+    bic x6, x6, #1
+    isb
+    b Lpic_hit
+1:  ldr x15, [x28, #0x130]
+    str xzr, [x28, #CPU_MISS_SITE]
+    b _hv_exit_thunk
 
 // hv_refill_thunk: light TLB refill for a group check miss.
 // x6 = guest address, x7 = pointer to {.word rflags; b retry_hot; b copy_at}.

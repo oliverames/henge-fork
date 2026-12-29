@@ -49,7 +49,7 @@ static void knobs_init(void) {
     if (!getenv("HV_REGCACHE")) hv_knob[HV_K_REGCACHE] = 1;
     if (!getenv("HV_COMPACT")) hv_knob[HV_K_COMPACT] = 1;
     if (!getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = 1;
-    if (!getenv("HV_RANGE_DROP")) hv_knob[HV_K_RANGEDROP] = 256;
+    if (!getenv("HV_RANGE_DROP")) hv_knob[HV_K_RANGEDROP] = 4096;
     if (!getenv("HV_PA_TPL")) hv_knob[HV_K_PATPL] = 1;
     if (!getenv("HV_SHARED_IJC")) hv_knob[HV_K_SHAREDIJC] = 1;
 }
@@ -137,8 +137,8 @@ static int init_rest(HvMachine *m) {
     hv_knob[HV_K_COMPACT] = getenv("HV_COMPACT") ? atoi(getenv("HV_COMPACT")) : 1;
     /* Pinned host-base memory grouping with cold-only fallback copies (upstream #262). */
     hv_knob[HV_K_GROUPS] = getenv("HV_GROUPS") ? atoi(getenv("HV_GROUPS")) : 1;
-    /* Single-pass remote range TLBI drops up to 256 pages, avoiding per-page stash rescans and synchronous ack waits. */
-    hv_knob[HV_K_RANGEDROP] = getenv("HV_RANGE_DROP") ? atoi(getenv("HV_RANGE_DROP")) : 256;
+    /* Single-pass remote range TLBI drops up to 4096 pages (64 MB), chunk-filtered to skip data ranges in O(1). */
+    hv_knob[HV_K_RANGEDROP] = getenv("HV_RANGE_DROP") ? atoi(getenv("HV_RANGE_DROP")) : 4096;
     /* PA-keyed relocatable block template cache: clones pre-decoded blocks across ASLR VAs and JIT evictions. */
     hv_knob[HV_K_PATPL] = getenv("HV_PA_TPL") ? atoi(getenv("HV_PA_TPL")) : 1;
     /* Shared-region EL0 IJC salt: shares dyld shared-cache indirect targets across processes with verified L2 identity. */
