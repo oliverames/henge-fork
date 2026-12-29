@@ -44,6 +44,12 @@ void hv_translate_discard_slots(HvMachine *m);
 int hv_translate_commit_slots(HvMachine *m);
 uint32_t hv_translate_last_words(void);
 
+void hv_tpl_init(HvMachine *m, size_t jit_bytes);
+void hv_tpl_clear(HvMachine *m);
+void hv_tpl_free(HvMachine *m);
+int hv_tpl_try_clone(HvMachine *m, HvBlock *b);
+void hv_tpl_record(HvMachine *m, const HvBlock *b);
+
 int hv_branch_retarget(uint32_t *w, int64_t off);
 
 #endif

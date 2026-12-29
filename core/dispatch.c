@@ -40,6 +40,7 @@ void hv_flush_blocks(HvMachine *m) {
     m->stats.block_flushes++;
     __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
     reset_retrans();
+    hv_tpl_clear(m);
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i]) {
             hv_ijc_reset(m->cpus[i], 0);
@@ -446,10 +447,18 @@ retry_translate:
     uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
     uint8_t phase0 = cpu->pc_state ? cpu->pc_state->phase : 0;
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_TRANSLATE, __ATOMIC_RELAXED);
-    failed = hv_translate_emit(m, &nb, code, avail) != 0;
+    int cloned = hv_tpl_try_clone(m, &nb);
+    if (!cloned) {
+        failed = hv_translate_emit(m, &nb, code, avail) != 0;
+        if (!failed &&
+            __atomic_load_n(&ram->write_seq[pg], __ATOMIC_SEQ_CST) == wseq &&
+            __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) == gen)
+            hv_tpl_record(m, &nb);
+    }
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, phase0, __ATOMIC_RELAXED);
     if (failed) goto flush_unlocked;
     if (m->stats_interval) {
+        if (cloned) m->stats.tpl_hits++;
         m->stats.translate_ticks += mach_absolute_time() - t0;
         m->stats.translated_insns += nb.ninsns;
     }
@@ -1009,6 +1018,9 @@ static void print_stats(HvCpu *cpu, int force) {
             fprintf(stderr, "  code words: inline %.0f%% out of line %.0f%% literals %.0f%%\n", 100 * RATE(words_inline) / tw,
                     100 * RATE(words_ool) / tw, 100 * RATE(words_pool) / tw);
         }
+        if (s->tpl_hits)
+            fprintf(stderr, "  pa templates: hits %.0f/s (%.0f%% of translations), batch %.0f/s\n",
+                    RATE(tpl_hits), 100.0 * RATE(tpl_hits) / (RATE(translations) + 1e-9), RATE(tpl_batch));
         fprintf(stderr, "  new code pages %.0f/s; waits: tlbi acks %.0f/s %.1f%%, device lock %.0f/s %.1f%%, translation lock %.0f/s %.1f%% (of one CPU)\n",
                 RATE(code_protects), RATE(syncs), RATE(sync_ticks) / 240000.0, RATE(dev_waits), RATE(dev_wait_ticks) / 240000.0,
                 RATE(tr_waits), RATE(tr_wait_ticks) / 240000.0);

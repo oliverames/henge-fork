@@ -604,6 +604,163 @@ int main(void) {
         hv_knob[HV_K_SUPERBLOCKS] = prev_sb;
         hv_knob[HV_K_HOIST] = prev_hoist;
     }
+
+    /* Wave 43a: PA-keyed relocatable block template cache (HV_PA_TPL).
+       Map one physical 16 KB code page + one callee page at two 16 KB-slid VAs with bit 14
+       flipped (0x100000000 and 0x100014000, delta = 0x14000) and verify ADRP, ADR, LDR literal,
+       cross-page BL+RET (RET_TAB hi bit 14 + xcheck + xkey), slow_stub faulting ELR, SVC
+       HvHelperInfo.pc, template hit count, and SMC page_gen invalidation. */
+    {
+        uint8_t *tmem = aligned_alloc(16384, 16384 * 8);
+        memset(tmem, 0, 16384 * 8);
+        uint64_t tpa = ADDR(tmem);
+        hv_machine_add_ram(&m, tpa, 16384 * 8, tmem, 0);
+        uint64_t pt_l0 = tpa + 16384 * 0;
+        uint64_t pt_l1 = tpa + 16384 * 1;
+        uint64_t pt_l2 = tpa + 16384 * 2;
+        uint64_t pt_l3 = tpa + 16384 * 3;
+        uint64_t vec_pa = tpa + 16384 * 4;
+        uint64_t pg1_pa = tpa + 16384 * 5;
+        uint64_t pg2_pa = tpa + 16384 * 6;
+        uint64_t dat_pa = tpa + 16384 * 7;
+
+        /* 16 KB granule, 48-bit TTBR0 (L0[0]->L1[0]->L2[128]->L3 for 0x100000000..0x101ffffff). */
+        uint64_t *l0 = (uint64_t *)(tmem + 16384 * 0);
+        uint64_t *l1 = (uint64_t *)(tmem + 16384 * 1);
+        uint64_t *l2 = (uint64_t *)(tmem + 16384 * 2);
+        uint64_t *l3 = (uint64_t *)(tmem + 16384 * 3);
+        l0[0] = pt_l1 | 3ull;
+        l1[0] = pt_l2 | 3ull;
+        l2[128] = pt_l3 | 3ull;
+        const uint64_t pg_attr = 3ull | (1ull << 10); /* PAGE | AF, EL1 RWX */
+        const uint64_t va_vec = 0x100040000ull;
+        const uint64_t va_dat = 0x100044000ull;
+        const uint64_t va1 = 0x100000000ull;          /* bit 14 = 0; callee at 0x100004000 */
+        const uint64_t va2 = 0x100014000ull;          /* bit 14 = 1; callee at 0x100018000 */
+        const uint64_t va3 = 0x100028000ull;          /* post-SMC VA */
+        l3[(va_vec - va1) >> 14] = vec_pa | pg_attr;
+        l3[(va_dat - va1) >> 14] = dat_pa | pg_attr;
+        l3[(va1 - va1) >> 14] = pg1_pa | pg_attr;
+        l3[(va1 + 0x4000 - va1) >> 14] = pg2_pa | pg_attr;
+        l3[(va2 - va1) >> 14] = pg1_pa | pg_attr;
+        l3[(va2 + 0x4000 - va1) >> 14] = pg2_pa | pg_attr;
+        l3[(va3 - va1) >> 14] = pg1_pa | pg_attr;
+        l3[(va3 + 0x4000 - va1) >> 14] = pg2_pa | pg_attr;
+
+        /* Vector at va_vec + 0x200 (Current EL with SPx, sync):
+           If EC == SVC (0x15): x21 = ELR_EL1; eret
+           Else (data abort):   x20 = ELR_EL1; ELR_EL1 += 4; eret */
+        uint32_t *vcode = (uint32_t *)(tmem + 16384 * 4 + 0x200);
+        vcode[0] = 0xd538520au; /* mrs x10, esr_el1 */
+        vcode[1] = 0xd35afd4au; /* lsr x10, x10, #26 */
+        vcode[2] = 0xf100555fu; /* cmp x10, #0x15 */
+        vcode[3] = 0x54000081u; /* b.ne +16 (vcode[7]) */
+        vcode[4] = 0xd5384035u; /* mrs x21, elr_el1 */
+        vcode[5] = 0xd69f03e0u; /* eret */
+        vcode[6] = 0xd503201fu; /* nop */
+        vcode[7] = 0xd5384034u; /* mrs x20, elr_el1 */
+        vcode[8] = 0x9100128au; /* add x10, x20, #4 */
+        vcode[9] = 0xd518402au; /* msr elr_el1, x10 */
+        vcode[10] = 0xd69f03e0u; /* eret */
+
+        /* Callee on pg2_pa: add x0, x0, #7; ret */
+        uint32_t *p2 = (uint32_t *)(tmem + 16384 * 6);
+        p2[0] = 0x91001c00u; /* add x0, x0, #7 */
+        p2[1] = 0xd65f03c0u; /* ret */
+
+        /* Caller on pg1_pa (blocks separated by BL, SVC, fault, and exit via BRK/stop):
+           0x00: adrp x3, #0             -> va
+           0x04: adr  x4, #0x100         -> va + 0x104
+           0x08: ldr  x5, [pc, #0xf8]    -> *(va + 0x100) == 0x1122334455667788
+           0x0c: bl   +0x4000            -> cross-page call to pg2_pa (x0 += 7), ret at va+0x10
+           0x10: ldr  x11, [x12]         -> unmapped VA 0x100080000 -> data abort, x20 = va+0x10
+           0x14: svc  #0                 -> x21 = va+0x18 (SVC ELR is next PC)
+           0x18: add  x0, x0, #100
+           0x1c: wfi                     -> exits hv_run (m.tick == NULL) */
+        uint32_t *p1 = (uint32_t *)(tmem + 16384 * 5);
+        p1[0] = 0x90000003u; /* adrp x3, #0 */
+        p1[1] = 0x10000804u; /* adr  x4, #0x100 */
+        p1[2] = 0x580007c5u; /* ldr  x5, #0xf8 (pc=va+8 -> va+0x100) */
+        p1[3] = 0x94000ffdu; /* bl   +0x3ff4 (pc=va+0x0c -> va+0x4000) */
+        p1[4] = 0xf940018bu; /* ldr  x11, [x12] */
+        p1[5] = 0xd4000001u; /* svc  #0 */
+        p1[6] = 0x91019000u; /* add  x0, x0, #100 */
+        p1[7] = 0xd503207fu; /* wfi */
+        uint64_t lit64 = 0x1122334455667788ull;
+        memcpy(tmem + 16384 * 5 + 0x100, &lit64, 8);
+
+        int prev_tpl = hv_knob[HV_K_PATPL];
+        hv_knob[HV_K_PATPL] = 1;
+        m.stop_pc = ~0ull;
+        m.stop_pc2 = ~0ull;
+        m.stats_interval = 1;
+        hv_flush_blocks(&m);
+
+        uint64_t tcr16k = 16ull | (2ull << 14) | (25ull << 16) | (1ull << 30) | (5ull << 32);
+        /* Run 1 at va1: populates PA templates. */
+        hv_cpu_reset(&c, &m);
+        c.ttbr0_el1 = pt_l0;
+        c.tcr_el1 = tcr16k;
+        c.mair_el1 = 0xff;
+        c.vbar_el1 = va_vec;
+        c.sctlr_el1 |= 1;
+        c.sp = va_dat + 4096;
+        c.x[0] = 10;
+        c.x[12] = 0x100080000ull; /* unmapped */
+        c.pc = va1;
+        uint64_t hits0 = m.stats.tpl_hits;
+        hv_run(&c);
+        check("pa_tpl_va1", "x0 == 117", c.x[0], 117);
+        check("pa_tpl_va1", "ADRP x3 == va1", c.x[3], va1);
+        check("pa_tpl_va1", "ADR x4 == va1+0x104", c.x[4], va1 + 0x104);
+        check("pa_tpl_va1", "LDR lit x5", c.x[5], lit64);
+        check("pa_tpl_va1", "fault ELR x20 == va1+0x10", c.x[20], va1 + 0x10);
+        check("pa_tpl_va1", "SVC ELR x21 == va1+0x18", c.x[21], va1 + 0x18);
+        check("pa_tpl_va1", "LR x30 == va1+0x10", c.x[30], va1 + 0x10);
+        check("pa_tpl_va1", "cold run had 0 template hits", m.stats.tpl_hits - hits0, 0);
+
+        /* Run 2 at va2 (bit 14 flipped): MUST hit PA templates and relocate every VA! */
+        hv_cpu_reset(&c, &m);
+        c.ttbr0_el1 = pt_l0;
+        c.tcr_el1 = tcr16k;
+        c.mair_el1 = 0xff;
+        c.vbar_el1 = va_vec;
+        c.sctlr_el1 |= 1;
+        c.sp = va_dat + 4096;
+        c.x[0] = 20;
+        c.x[12] = 0x100080000ull;
+        c.pc = va2;
+        uint64_t hits1 = m.stats.tpl_hits;
+        hv_run(&c);
+        check("pa_tpl_va2", "x0 == 127", c.x[0], 127);
+        check("pa_tpl_va2", "ADRP x3 == va2", c.x[3], va2);
+        check("pa_tpl_va2", "ADR x4 == va2+0x104", c.x[4], va2 + 0x104);
+        check("pa_tpl_va2", "LDR lit x5", c.x[5], lit64);
+        check("pa_tpl_va2", "fault ELR x20 == va2+0x10", c.x[20], va2 + 0x10);
+        check("pa_tpl_va2", "SVC ELR x21 == va2+0x18", c.x[21], va2 + 0x18);
+        check("pa_tpl_va2", "LR x30 == va2+0x10", c.x[30], va2 + 0x10);
+        check("pa_tpl_va2", "relocated run hit PA templates", (m.stats.tpl_hits - hits1) >= 2, 1);
+
+        /* Run 3 after SMC on pg1_pa: page_gen bump must invalidate stale template. */
+        p1[6] = 0x91032000u; /* add x0, x0, #200 (was #100) */
+        hv_invalidate_code(&m, pg1_pa);
+        hv_cpu_reset(&c, &m);
+        c.ttbr0_el1 = pt_l0;
+        c.tcr_el1 = tcr16k;
+        c.mair_el1 = 0xff;
+        c.vbar_el1 = va_vec;
+        c.sctlr_el1 |= 1;
+        c.sp = va_dat + 4096;
+        c.x[0] = 20;
+        c.x[12] = 0x100080000ull;
+        c.pc = va3;
+        hv_run(&c);
+        check("pa_tpl_smc", "x0 == 227 after SMC invalidation", c.x[0], 227);
+        check("pa_tpl_smc", "ADRP x3 == va3", c.x[3], va3);
+
+        m.stats_interval = 0;
+        hv_knob[HV_K_PATPL] = prev_tpl;
+    }
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

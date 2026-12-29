@@ -1165,6 +1165,7 @@ static void test_pipelines(HvReplay *r) {
 - (id)computeCommandEncoder { return compute = noted(200); }
 - (id)blitCommandEncoder { return blit = noted(300); }
 - (void)addCompletedHandler:(void (^)(id))block { handler = block; }
+- (void)encodeSignalEvent:(id)event value:(uint64_t)value { (void)event; (void)value; }
 - (id)error { return nil; }
 - (void)commit { handler(self); }
 @end

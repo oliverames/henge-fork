@@ -12,6 +12,7 @@
 
 #include "mmu.h"
 #include "sysreg.h"
+#include "translate.h"
 
 extern void hv_exit(void);
 extern void hv_helper_entry(void);
@@ -31,7 +32,7 @@ extern void hv_refill_thunk(void);
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_SHARED_KEEP", "HV_EL0_WINDOW", "HV_WALK_CACHE", "HV_REGCACHE", "HV_COMPACT", "HV_NO_STASH", "HV_NO_PIC", "HV_SP_TLB"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_SHARED_KEEP", "HV_EL0_WINDOW", "HV_WALK_CACHE", "HV_REGCACHE", "HV_COMPACT", "HV_NO_STASH", "HV_NO_PIC", "HV_SP_TLB", "HV_PA_TPL"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -49,6 +50,7 @@ static void knobs_init(void) {
     if (!getenv("HV_COMPACT")) hv_knob[HV_K_COMPACT] = 1;
     if (!getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = 1;
     if (!getenv("HV_RANGE_DROP")) hv_knob[HV_K_RANGEDROP] = 256;
+    if (!getenv("HV_PA_TPL")) hv_knob[HV_K_PATPL] = 1;
 }
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {
@@ -136,6 +138,8 @@ static int init_rest(HvMachine *m) {
     hv_knob[HV_K_GROUPS] = getenv("HV_GROUPS") ? atoi(getenv("HV_GROUPS")) : 1;
     /* Single-pass remote range TLBI drops up to 256 pages, avoiding per-page stash rescans and synchronous ack waits. */
     hv_knob[HV_K_RANGEDROP] = getenv("HV_RANGE_DROP") ? atoi(getenv("HV_RANGE_DROP")) : 256;
+    /* PA-keyed relocatable block template cache: clones pre-decoded blocks across ASLR VAs and JIT evictions. */
+    hv_knob[HV_K_PATPL] = getenv("HV_PA_TPL") ? atoi(getenv("HV_PA_TPL")) : 1;
     hv_knob[HV_K_NOSTASH] = getenv("HV_NO_STASH") != NULL;
     /* As many blocks as the region holds, so the region filling, not this table, is what flushes; two
        chainable exits each at most. Untouched entries cost nothing. */
@@ -188,6 +192,7 @@ static int init_rest(HvMachine *m) {
             if (!p->stash[k].slot || !p->stash[k].ent) return -1;
         }
     }
+    hv_tpl_init(m, bytes);
     return 0;
 }
 
@@ -464,6 +469,7 @@ void hv_machine_free(HvMachine *m) {
     free(m->chunk_next);
     free(m->hash_seen);
     for (int i = 0; i < HV_JIT_MAX_SEGS; i++) free(m->seg_slots[i]);
+    hv_tpl_free(m);
     hv_window_pool_free(m);
     for (int i = 0; i < HV_MAX_CPUS; i++) {
         hv_window_free_percpu(&m->percpu[i]);
