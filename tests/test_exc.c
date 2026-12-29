@@ -390,14 +390,26 @@ int main(void) {
         c.pc = ADDR(code);
         m.stop_pc = ADDR(code) + 12;
         uint32_t slots0 = m.nslots;
+        uint64_t chained0 = m.stats.chained;
         hv_run(&c);
         check("inline_back_branch", "sum 1..100 == 5050", c.x[0], 5050);
         check("inline_back_branch", "x1 == 0", c.x[1], 0);
-        check("inline_back_branch", "zero chain slots allocated for back-edge", m.nslots - slots0, 0);
+        check("inline_back_branch", "only fall-through slot allocated (0 for back-edge)", m.nslots - slots0, 1);
+        check("inline_back_branch", "zero runtime chains for back-edge", m.stats.chained - chained0, 0);
         hv_knob[HV_K_SUPERBLOCKS] = prev_sb;
         hv_knob[HV_K_HOIST] = prev_hoist;
     }
 
+    /* Wave 31: code_blocks refcount unprotects code_pages[pg] when blocks are flushed/evicted. */
+    {
+        HvRam *cram = hv_ram_lookup(&m, ADDR(code));
+        uint64_t cpg = (ADDR(code) - cram->pa) >> HV_TLB_PAGE_BITS;
+        check("code_blocks", "code_pages set while block live", cram->code_pages[cpg], 1);
+        check("code_blocks", "code_blocks > 0 while block live", cram->code_blocks[cpg] > 0, 1);
+        hv_flush_blocks(&m);
+        check("code_blocks", "code_pages cleared on flush", cram->code_pages[cpg], 0);
+        check("code_blocks", "code_blocks == 0 on flush", cram->code_blocks[cpg], 0);
+    }
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

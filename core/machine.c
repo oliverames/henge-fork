@@ -445,6 +445,7 @@ void hv_machine_free(HvMachine *m) {
         free(m->ram[i].code_pages);
         free(m->ram[i].page_gen);
         free(m->ram[i].code_sub);
+        free(m->ram[i].code_blocks);
         free(m->ram[i].write_seq);
         free(m->ram[i].ijc_va);
         free(m->ram[i].xhead);
@@ -512,11 +513,12 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
     if (!m->main_ram || size > m->main_ram->size) m->main_ram = r;
     r->page_gen = calloc(pages, sizeof *r->page_gen);
     r->code_sub = calloc(pages, sizeof *r->code_sub);
+    r->code_blocks = calloc(pages, sizeof *r->code_blocks);
     r->write_seq = calloc(pages, sizeof *r->write_seq);
     r->npages = pages;
     r->ijc_va = calloc(pages, sizeof *r->ijc_va);
     r->xhead = calloc(pages, sizeof *r->xhead);
-    return r->code_pages && r->page_gen && r->code_sub && r->write_seq && r->ijc_va && r->xhead ? 0 : -1;
+    return r->code_pages && r->page_gen && r->code_sub && r->code_blocks && r->write_seq && r->ijc_va && r->xhead ? 0 : -1;
 }
 
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
@@ -596,6 +598,7 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
     }
     __atomic_store_n(&r->code_pages[pg], 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&r->code_sub[pg], 0, __ATOMIC_SEQ_CST);
+    r->code_blocks[pg] = 0;
     __atomic_add_fetch(&r->write_seq[pg], 1, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&r->page_gen[pg], 1, __ATOMIC_SEQ_CST);
     m->stats.flush_smc++;

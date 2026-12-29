@@ -62,7 +62,12 @@ void hv_flush_blocks(HvMachine *m) {
     memset(m->seg_age, 0, sizeof m->seg_age);
     m->evict_seq = 0;
     for (int i = 0; i < HV_JIT_MAX_SEGS; i++) m->seg_slots_len[i] = 0;
-    for (int i = 0; i < m->nram; i++) memset(m->ram[i].xhead, 0, m->ram[i].npages * sizeof *m->ram[i].xhead); /* slots restart from 0 */
+    for (int i = 0; i < m->nram; i++) {
+        memset(m->ram[i].xhead, 0, m->ram[i].npages * sizeof *m->ram[i].xhead); /* slots restart from 0 */
+        memset(m->ram[i].code_pages, 0, m->ram[i].npages);
+        memset(m->ram[i].code_sub, 0, m->ram[i].npages * sizeof *m->ram[i].code_sub);
+        memset(m->ram[i].code_blocks, 0, m->ram[i].npages * sizeof *m->ram[i].code_blocks);
+    }
     hv_jit_reset(&m->jit);
     m->jit.limit = hv_knob[HV_K_JITCAP] > 0 ? ((size_t)hv_knob[HV_K_JITCAP] << 20) / sizeof(uint32_t) : 0; /* MB of it to use (testing) */
     hv_jit_ring(&m->jit, hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : 8); /* after the limit: segments of what is used */
@@ -142,6 +147,12 @@ void hv_evict_blocks(HvMachine *m) {
         HvBlock *arr = &m->blocks[(size_t)c * m->block_chunk];
         for (uint32_t i = 0; i < len; i++) {
             HvBlock *b = &arr[i];
+            if (b->ram && b->gen == b->ram->page_gen[b->pg] && b->ram->code_blocks[b->pg] > 0) {
+                if (--b->ram->code_blocks[b->pg] == 0) {
+                    b->ram->code_pages[b->pg] = 0;
+                    b->ram->code_sub[b->pg] = 0;
+                }
+            }
             uint32_t h = hv_block_hash(b->va, b->pa, b->flags);
             if (!((m->hash_seen[h >> 5] >> (h & 31)) & 1u)) {
                 m->hash_seen[h >> 5] |= 1u << (h & 31);
@@ -511,6 +522,7 @@ retry_translate:
         __atomic_fetch_or(&m->uexec_bloom[ub >> 6], 1ull << (ub & 63u), __ATOMIC_RELAXED);
     }
     m->nblocks++;
+    ram->code_blocks[pg]++;
     b->next = m->hash[h];
     __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
     uint64_t prev_pub = __atomic_fetch_add(&m->jit_pub_seq, 1, __ATOMIC_RELEASE);

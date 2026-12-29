@@ -1367,6 +1367,18 @@ HV_PRESERVE_MOST int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
        page's last HV_TLB_ADJ bytes misses): a refill would come straight back here. Aligned accesses subtract HV_TLB_ADJ
        back off in their fast check, so any aligned offset inside the page passes. */
     if (!(flags & (1u << 10)) && bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) return 1;
+    if (write && !(flags & (1u << 10)) && table < 3) {
+        /* If the TLB already holds this page as RO because code_pages[pg] is set, skip the
+           redundant page-table walk + tlb_fill + prefill that is guaranteed to return 1. */
+        HvTlbEntry *ec = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+        uint64_t tc = __atomic_load_n(&ec->tag, __ATOMIC_ACQUIRE);
+        if (!hv_tlb_is_none(tc) && !(tc & 1) && hv_tlb_tag_va(tc) == (va & ~(uint64_t)PAGE_MASK)) {
+            const uint8_t *hc = (const uint8_t *)(uintptr_t)(va + (uint64_t)ec->addend);
+            HvRam *rc = ram_of_host(cpu->m, hc);
+            if (rc && __atomic_load_n(&rc->code_pages[(uint64_t)(hc - rc->host) >> HV_TLB_PAGE_BITS], __ATOMIC_RELAXED))
+                return 1;
+        }
+    }
     HvWalk w;
     HvL3Ctx l3ctx;
     walk_begin_group(cpu, va);

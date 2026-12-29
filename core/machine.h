@@ -17,6 +17,7 @@ typedef struct HvRam {
     uint32_t pages_log2;
     uint32_t *page_gen;  /* per page: bumped to invalidate the blocks translated from it */
     uint64_t *code_sub;  /* per 16 KB page: 64-bit bitmap of 256-byte chunks holding translated blocks */
+    uint32_t *code_blocks; /* per 16 KB page: live translated blocks in cache; dropping to 0 unprotects recycled pages */
     uint32_t *write_seq; /* per 16 KB page: bumped by writes to code pages to synchronize with code_sub */
     /* Per page: the VA page (| 2) its blocks have been cached as branch targets under since its code last changed;
        0 none, ~0 more than one. So a code change drops just those cached targets (hv_invalidate_code). */
