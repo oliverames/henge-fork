@@ -141,8 +141,9 @@ static uint64_t psci(HvCpu *cpu, uint64_t fn) {
     case 0x84000008:                                         /* SYSTEM_OFF */
     case 0x84000009:                                         /* SYSTEM_RESET */
         if (cpu->m->log)
-            fprintf(stderr, "hengevm: guest requested %s on cpu %u\n",
-                    (uint32_t)fn == 0x84000008 ? "shutdown" : "restart", cpu->index);
+            fprintf(stderr, "hengevm: guest requested %s on cpu %u (pc %llx lr %llx el %u)\n",
+                    (uint32_t)fn == 0x84000008 ? "shutdown" : "restart", cpu->index,
+                    (unsigned long long)cpu->pc, (unsigned long long)cpu->x[30], cpu->el);
         hv_machine_halt(cpu->m, (uint32_t)fn == 0x84000008 ? HV_HALT_SHUTDOWN : HV_HALT_RESET);
         return 0;
     case 0x8400000a: {                                       /* PSCI_FEATURES */
