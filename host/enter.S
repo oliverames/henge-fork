@@ -357,14 +357,40 @@ Lht_sptlb_done:
 Lht_refill_fail:
     ldr x1, [x28, #CPU_REFILL_RET]
     str x1, [x28, #CPU_HELPER_RET]
+    cmp x0, #2
+    b.eq Lht_fast_mem
     SAVE_REST_AFTER_BEFORE_C
     sub x0, x28, #CPU_BASE_PAGES, lsl #12
     ldr x1, [x28, #0x130]
     b Lcall_hv_helper
-3:  // Zero-NEON fast path for MRS (2), MSR (3), SYS (4), SVC (5), and ERET (6) without touching NZCV.
+Lht_op_mem:
+    str x30, [x28, #CPU_HELPER_RET]
+    str x6, [x28, #0x130]
+    BEFORE_C_NO_X30
+Lht_fast_mem:
+    // Zero-NEON fast path for page-crossing, page-end, non-SMC code-page, and windowed cold_acc accesses.
+    SAVE_GPRS_AFTER_BEFORE_C
+    ldr x1, [x28, #0x130]
+    ldr w2, [x1, #8]
+    str w2, [x28, #CPU_INFO + 8]
+    sub x0, x28, #CPU_BASE_PAGES, lsl #12
+    bl _hv_fast_slow_mem
+    cbnz x0, Lht_fast_mem_fail
+    LOAD_GPRS_AFTER_BEFORE_C
+    AFTER_C
+    ldr x6, [x28, #CPU_HELPER_RET]
+    ret x6
+Lht_fast_mem_fail:
+    SAVE_FP_ONLY
+    sub x0, x28, #CPU_BASE_PAGES, lsl #12
+    ldr x1, [x28, #0x130]
+    b Lcall_hv_helper
+3:  // Zero-NEON fast path for MEM (1), MRS (2), MSR (3), SYS (4), SVC (5), and ERET (6) without touching NZCV.
     ldr w15, [x6, #12]
     and w15, w15, #0xff
-    sub w15, w15, #2
+    sub w15, w15, #1
+    cbz w15, Lht_op_mem
+    sub w15, w15, #1
     cbz w15, Lfast_el
     sub w15, w15, #1
     lsr w15, w15, #2
@@ -714,7 +740,9 @@ Lret_miss:
     b Lijc_call_c
 
 // hv_ijc_miss_thunk: tag x15 is not in the branch cache of a block with flags x7.
+// Bit 4 of x7 (16) means the caller probed CPU_IJC_SHARED_SALT first (dyld shared-cache EL0 block).
 _hv_ijc_miss_thunk:
+    tbnz x7, #4, Lijc_from_shared
     and x6, x7, #1
     add x6, x28, x6, lsl #3
     ldr x6, [x6, #CPU_IJC_SALT]
@@ -727,6 +755,18 @@ _hv_ijc_miss_thunk:
     eor x15, x15, x6              // tag = VA ^ ijc_shared_salt
     add x7, x28, x7, lsl #3
     ldr x7, [x7, #CPU_IJC_TAB]
+    b Lijc_probe_alt
+Lijc_from_shared:
+    bic x7, x7, #16               // clear shared-first marker -> real EL0 flags (bit 0 == 0)
+    ldr x6, [x28, #CPU_IJC_SHARED_SALT]
+    eor x15, x15, x6              // recover exact VA (works even when ijc_shared_salt == 0)
+    str x15, [x28, #0x130]        // spill[3] = target VA
+    str x7, [x28, #0x128]         // spill[2] = flags
+    ldr x6, [x28, #CPU_IJC_SALT]  // EL0 private ASID salt
+    eor x15, x15, x6              // tag = VA ^ ijc_salt[0]
+    add x7, x28, x7, lsl #3
+    ldr x7, [x7, #CPU_IJC_TAB]
+Lijc_probe_alt:
     eor x6, x15, x15, lsr #16
     eor x6, x6, x15, lsr #46
     ubfx x6, x6, #2, #(IJC_BITS - 1)

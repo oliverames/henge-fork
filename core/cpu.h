@@ -165,7 +165,9 @@ typedef struct HvCpu {
     uint64_t cntv_ctl;         /* 0x680: virtual timer control (ENABLE/IMASK), read inline by MRS CNTV_CTL_EL0 */
     uint64_t sp_tlb_pad;       /* 0x688: align sp_tlb to 16 bytes for single-copy atomic 16-byte LDP (FEAT_LSE2) */
     HvTlbEntry sp_tlb[3];      /* 0x690: 1-entry L1d-hot stack TLB per data table (0 EL0, 1 EL1, 2 EL1+PAN); tag==0 empty */
-    char ret_salt_pad_pre[0x700 - 0x6c0];
+    uint64_t kwin_tag;         /* 0x6c0: HV_EL1_WINDOW: latched kernel TTBR1 VA >> kwin_shift, or ~0ull when off */
+    uint64_t kwin_base;        /* 0x6c8: HV_EL1_WINDOW: (uintptr_t)kwin->base - kwin->lo, or 0 */
+    char ret_salt_pad_pre[0x700 - 0x6d0];
     /* 0x700 (user) and 0x780 (kernel): separate 128 B cache lines so remote ret_salt bumps never bounce win_base/sysregs. */
     struct { uint64_t v; uint64_t pad[15]; } ret_salt[2];
     /* Per-site L1d 2-way indirect-branch PIC (0x1000..0x6fff): 512 sets EL0 (flags 0) + 256 sets EL1+SPX+PAN (flags 7).
@@ -263,6 +265,8 @@ typedef struct HvCpu {
 #define HV_CPU_EXIT_REQ    0x600
 #define HV_CPU_CNTV_CTL    0x680
 #define HV_CPU_SP_TLB      0x690
+#define HV_CPU_KWIN_TAG    0x6c0
+#define HV_CPU_KWIN_BASE   0x6c8
 #define HV_CPU_COMMPAGE_TB 0x5e0
 #define HV_CPU_EL0_CNT     0x3c4
 #define HV_CPU_LAST_STUB   0x3c8
@@ -345,6 +349,8 @@ _Static_assert(offsetof(HvCpu, ret_miss_thunk) - HV_CPU_BASE == HV_CPU_RET_MISS,
 _Static_assert(offsetof(HvCpu, refill_thunk) - HV_CPU_BASE == HV_CPU_REFILL_THUNK, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, sp_tlb) - HV_CPU_BASE == HV_CPU_SP_TLB, "HvCpu layout");
 _Static_assert((HV_CPU_SP_TLB & 15) == 0, "sp_tlb 16-byte alignment");
+_Static_assert(offsetof(HvCpu, kwin_tag) - HV_CPU_BASE == HV_CPU_KWIN_TAG, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, kwin_base) - HV_CPU_BASE == HV_CPU_KWIN_BASE, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, commpage_tb) - HV_CPU_BASE == HV_CPU_COMMPAGE_TB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, pic_miss_thunk) - HV_CPU_BASE == HV_CPU_PIC_MISS, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ijc_shared_salt) - HV_CPU_BASE == HV_CPU_IJC_SHARED_SALT, "HvCpu layout");

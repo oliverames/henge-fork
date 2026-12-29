@@ -32,7 +32,7 @@ extern void hv_refill_thunk(void);
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_SHARED_KEEP", "HV_EL0_WINDOW", "HV_WIN2", "HV_WALK_CACHE", "HV_REGCACHE", "HV_COMPACT", "HV_NO_STASH", "HV_NO_PIC", "HV_SP_TLB", "HV_PA_TPL", "HV_SHARED_IJC"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_SHARED_KEEP", "HV_EL0_WINDOW", "HV_WIN2", "HV_EL1_WINDOW", "HV_WALK_CACHE", "HV_REGCACHE", "HV_COMPACT", "HV_NO_STASH", "HV_NO_PIC", "HV_SP_TLB", "HV_PA_TPL", "HV_SHARED_IJC"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -126,6 +126,7 @@ static int init_rest(HvMachine *m) {
     hv_knob[HV_K_SHAREDKEEP] = getenv("HV_SHARED_KEEP") ? atoi(getenv("HV_SHARED_KEEP")) : 1;
     if (getenv("HV_EL0_WINDOW")) hv_knob[HV_K_EL0WINDOW] = atoi(getenv("HV_EL0_WINDOW"));
     hv_knob[HV_K_WIN2] = getenv("HV_WIN2") ? atoi(getenv("HV_WIN2")) : 31;
+    if (getenv("HV_EL1_WINDOW")) hv_knob[HV_K_EL1WINDOW] = atoi(getenv("HV_EL1_WINDOW"));
     if (getenv("HV_SP_TLB")) hv_knob[HV_K_SPTLB] = atoi(getenv("HV_SP_TLB"));
     /* Sleep on TLBI ack waits via __ulock_wait instead of spinning: on a thermal-throttled iPhone,
        iOS deschedules vCPUs and spinning burned 18-27% of a CPU waiting for an off-core vCPU.
@@ -440,7 +441,10 @@ void hv_ret_clear(HvCpu *cpu) {
 }
 
 void hv_cpu_wake(HvCpu *cpu) {
-    __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_SEQ_CST);
+    /* Avoid dirtying the isolated exit_req cache line when a prior wake already set it;
+       p->wake_pending SEQ_CST below preserves full Dekker ordering with p->sleeping. */
+    if (!__atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED))
+        __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_SEQ_CST);
     __asm__ volatile("sev" ::: "memory");
     if (cpu->m->stats_interval) cpu->m->stats.kick_src[1]++;
     HvPerCpu *p = cpu->pc_state;
@@ -909,6 +913,8 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->excl_addr = ~0ull;
     cpu->win2_tag = ~0ull;
     cpu->win2_base = 0;
+    cpu->kwin_tag = ~0ull;
+    cpu->kwin_base = 0;
     /* Architectural reset value has the MMU and caches off; RES1 bits set. */
     cpu->sctlr_el1 = 0x30d00980; /* RES1 bits, and ITD and SED, which read as 1 without AArch32 at EL0 */
     cpu->nkernel_fills = HV_KERNEL_FILLS + 1; /* nothing is logged yet: make every entry invalid */

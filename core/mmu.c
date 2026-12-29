@@ -264,6 +264,7 @@ static void mmu_walk_ctx(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *
         int pxn = ((desc >> 53) & 1) | pxn_table;
         int el0_access = (ap & 1) && !(ap_table & 1);
         int read_only = (ap & 2) || (ap_table & 2);
+        out->el0_acc = (uint8_t)el0_access;
         if (el == 0) {
             out->r = el0_access;
             out->w = el0_access && !read_only;
@@ -307,6 +308,15 @@ const uint64_t *hv_mmu_el0_l3_table(HvCpu *cpu, uint64_t va, int *ap_table_out, 
     if (!ctx.l3_host) return NULL;
     if (ap_table_out) *ap_table_out = ctx.ap_table;
     if (uxn_table_out) *uxn_table_out = ctx.uxn_table;
+    return ctx.l3_host;
+}
+
+const uint64_t *hv_mmu_el1_l3_table(HvCpu *cpu, uint64_t va, int *ap_table_out) {
+    HvWalk w;
+    HvL3Ctx ctx = {0};
+    mmu_walk_ctx(cpu, va, HV_ACC_READ, 1, &w, hv_knob[HV_K_WALKCACHE], &ctx);
+    if (!ctx.l3_host) return NULL;
+    if (ap_table_out) *ap_table_out = ctx.ap_table;
     return ctx.l3_host;
 }
 
@@ -453,6 +463,7 @@ static inline void note_kernel_fill(HvCpu *cpu, uint16_t code) {
 void hv_tlb_flush(HvCpu *cpu) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     hv_window_drop_all(cpu);
+    hv_kwindow_drop_all(cpu);
     wc_clear_all(cpu->pc_state);
     sp_tlb_clear_all(cpu);
     if (cpu->pc_state) cpu->pc_state->shared_ttbr0 = 0;
@@ -877,6 +888,7 @@ void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
    second, Sequoia none). Up to 64 MB page by page, as small ranges are; past that, a scan for kernel entries in the range
    and the kernel half of the branch caches. */
 void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
+    hv_kwindow_drop_range(cpu, va, len);
     wc_drop_range(cpu, va, len, 1);
     if (cpu->m && cpu->m->stats_interval) cpu->m->stats.kernel_ranges++;
     uint64_t first = va & ~(uint64_t)PAGE_MASK;
@@ -1108,6 +1120,7 @@ void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     hv_ijc_drop_va(cpu, va, asid);
     if (!kernel) hv_tlb_stash_drop(cpu, asid), hv_window_drop_range_asid(cpu, va, 1, asid);
+    else hv_kwindow_drop_range(cpu, va, 1);
     sp_tlb_clear_va(cpu, va, kernel);
     tlb_empty_va_tables(cpu, idx, kernel);
 }
@@ -1124,6 +1137,8 @@ static void tlb_flush_va_page_leaf_impl(HvCpu *cpu, uint64_t va, int asid, int l
     if (!kernel && cpu->pc_state) {
         stash_drop_va(cpu->pc_state, va, asid);
         if (drop_win) hv_window_drop_range_asid(cpu, va, 1, asid);
+    } else if (kernel && drop_win) {
+        hv_kwindow_drop_range(cpu, va, 1);
     }
     sp_tlb_clear_va(cpu, va, kernel);
     tlb_empty_va_tables(cpu, idx, kernel);
@@ -1147,6 +1162,8 @@ static void tlb_flush_va_range_impl(HvCpu *cpu, uint64_t va, uint64_t len, int a
     if (!kernel && cpu->pc_state) {
         stash_drop_range(cpu->pc_state, first, npages, asid);
         if (drop_win && hv_knob[HV_K_EL0WINDOW]) hv_window_drop_range_asid(cpu, first, npages << HV_TLB_PAGE_BITS, asid);
+    } else if (kernel && drop_win && hv_knob[HV_K_EL1WINDOW]) {
+        hv_kwindow_drop_range(cpu, first, npages << HV_TLB_PAGE_BITS);
     }
     sp_tlb_clear_range(cpu, first, npages << HV_TLB_PAGE_BITS, kernel);
     if (!leaf) wc_drop_range(cpu, first, npages << HV_TLB_PAGE_BITS, kernel);
@@ -1565,6 +1582,7 @@ static int tlbi_drop_remote_va_leaf_impl(HvCpu *target, uint64_t va, int asid, i
        it gone. The initiator already dropped matching pool windows; here we drop target's attached window to close
        any race before target's slots were cleared. */
     if (!kernel && drop_win) hv_window_drop_range_cpu(target, va, 1, asid);
+    else if (kernel && drop_win) hv_kwindow_drop_range(target, va, 1);
     /* Its cached branch targets in the page too: a cache fill checks the TLB
        entry first (hv_ijc_fill_checked), so one after this sees it gone, and one
        during it changed ijc_seq. */
@@ -1664,6 +1682,7 @@ static int tlbi_drop_remote_range_leaf_impl(HvCpu *target, uint64_t va, uint64_t
     sp_tlb_clear_range(target, va, npages << HV_TLB_PAGE_BITS, kernel);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (!kernel && drop_win) hv_window_drop_range_cpu(target, va, npages << HV_TLB_PAGE_BITS, asid); /* after the slots, as for one page */
+    else if (kernel && drop_win) hv_kwindow_drop_range(target, va, npages << HV_TLB_PAGE_BITS);
     if (!kernel && asid >= 0 && npages >= 64 && p->cid_chunks) {
         HvMachine *m = target->m;
         int cur = current_asid(target);
@@ -1972,6 +1991,8 @@ HV_PRESERVE_MOST int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     if (w.fsc) return 1;
     if (!el && !w.x && cpu->win2_tag == ~0ull && va >= (1ull << 36) && hv_window_win2_shift())
         hv_window_note_hi_refill(cpu, va);
+    if (el == 1 && ((va >> 55) & 1) && !w.el0_acc && cpu->kwin_tag == ~0ull && hv_kwindow_shift())
+        hv_kwindow_note_refill(cpu, va);
     HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
     uint64_t tag = e->tag;
     if (cpu->m->stats_interval) {
@@ -2945,6 +2966,7 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             if (all_asids && !kernel) return 0;
             int asid = all_asids ? -1 : (int)(xt >> 48);
             if (!kernel && hv_knob[HV_K_EL0WINDOW] && !hv_window_try_drop_fast(cpu, va, 1, asid)) return 0;
+            if (kernel && hv_knob[HV_K_EL1WINDOW] && !hv_kwindow_try_drop_fast(cpu, va, 1)) return 0;
             /* If TLBI hits the page currently executing, or ret_salt is about to wrap (which calls memset), fall back. */
             if ((va & 0x00ffffffffffc000ull) == (info->pc & 0x00ffffffffffc000ull)) return 0;
             if ((kernel ? (cpu->ret_salt[1].v >> 48) : __atomic_load_n(&cpu->next_ret_cid, __ATOMIC_RELAXED)) >= 0xeff0u) return 0;
@@ -2964,6 +2986,7 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
                 }
                 /* Re-check after clearing remote TLB slots so any concurrent fault that mapped va is caught. */
                 if (!kernel && hv_knob[HV_K_EL0WINDOW] && !hv_window_try_drop_fast(cpu, va, 1, asid)) return 0;
+                if (kernel && hv_knob[HV_K_EL1WINDOW] && !hv_kwindow_try_drop_fast(cpu, va, 1)) return 0;
             }
             tlb_flush_va_page_leaf_impl(cpu, va, asid, leaf, 0);
             m->stats.tlb_flushes++;
@@ -2984,6 +3007,7 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             if (all_asids && !kernel) return 0;
             int asid = all_asids ? -1 : (int)(xt >> 48);
             if (!kernel && hv_knob[HV_K_EL0WINDOW] && !hv_window_try_drop_fast(cpu, va, len, asid)) return 0;
+            if (kernel && hv_knob[HV_K_EL1WINDOW] && !hv_kwindow_try_drop_fast(cpu, va, len)) return 0;
             uint64_t pc_page = info->pc & 0x00ffffffffffc000ull;
             uint64_t first = va & 0x00ffffffffffc000ull;
             uint64_t end = (va + len - 1) & 0x00ffffffffffc000ull;
@@ -3009,6 +3033,7 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
                     if (r != 1) return 0;
                 }
                 if (!kernel && hv_knob[HV_K_EL0WINDOW] && !hv_window_try_drop_fast(cpu, va, len, asid)) return 0;
+                if (kernel && hv_knob[HV_K_EL1WINDOW] && !hv_kwindow_try_drop_fast(cpu, va, len)) return 0;
             }
             tlb_flush_va_range_impl(cpu, va, len, asid, leaf, 0);
             m->stats.tlb_flushes++;

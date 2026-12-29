@@ -1250,6 +1250,14 @@ static void print_stats(HvCpu *cpu, int force) {
             }
             fprintf(stderr, "\n");
         }
+        if (hv_kwindow_shift() || s->kwin_maps != last.kwin_maps || s->kwin_misses != last.kwin_misses) {
+            double el1_ref = RATE(refill_map[1][0]) + RATE(refill_map[1][1]) + RATE(refill_map[1][2]);
+            double km_d = (double)(s->kwin_maps - last.kwin_maps);
+            fprintf(stderr, "  el1 kwindow faults/s: mapped %.0f (%.1f pg/fault), fallback %.0f (maps/el1-refills %.2f, %llu latches)\n",
+                    RATE(kwin_maps), km_d > 0 ? (double)(s->kwin_pages - last.kwin_pages) / km_d : 0.0,
+                    RATE(kwin_misses), el1_ref > 0 ? RATE(kwin_maps) / el1_ref : 0.0,
+                    (unsigned long long)s->kwin_latches);
+        }
         fprintf(stderr, "  tlb misses K/s: el0 empty %.0f el0 conflict %.0f el1 empty %.0f el1 conflict %.0f\n",
                 RATE(tlb_miss_kind[0]) / 1e3, RATE(tlb_miss_kind[1]) / 1e3, RATE(tlb_miss_kind[2]) / 1e3, RATE(tlb_miss_kind[3]) / 1e3);
         fprintf(stderr, "  slow mem causes K/s: mmio %.0f code-page write %.0f page end %.0f tlb miss %.0f other %.0f entry-but-tag %.0f\n",

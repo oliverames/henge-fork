@@ -446,8 +446,13 @@ static void put_ijc_jump_reg(Emit *e, int check, int src) {
     }
     /* The tag, VA ^ salt, also picks the slot (hv_ijc_index). Because salt is zero in bits 47..0,
        (salt >> 16) is zero in bits 31..0 (below HV_IJC_BITS), so (src ^ (src >> 16)) ^ (tag >> 46)
-       matches (tag ^ (tag >> 16) ^ (tag >> 46)) in all slot bits while cutting one EOR off the chain. */
-    uint32_t salt = HV_CPU_IJC_SALT + 8 * (e->flags & HV_BLOCK_EL1);
+       matches (tag ^ (tag >> 16) ^ (tag >> 46)) in all slot bits while cutting one EOR off the chain.
+       For EL0 blocks in the dyld shared region [6 GB, 14 GB), probe ijc_shared_salt first (93%+ of
+       targets live under shared salt, e.g. JSC LLInt / WebKit computed-goto dispatch); _hv_ijc_miss_thunk
+       recovers VA via bit 4 (flags | 16) and probes per-ASID ijc_salt[0] on a miss. */
+    int use_shared = !(e->flags & HV_BLOCK_EL1) &&
+                     (((e->block_va & 0x00ffffffffffffffull) - 0x180000000ull) < (256ull << 25));
+    uint32_t salt = use_shared ? HV_CPU_IJC_SHARED_SALT : (HV_CPU_IJC_SALT + 8 * (e->flags & HV_BLOCK_EL1));
     uint32_t tab = HV_CPU_IJC_TAB + 8 * (e->flags & (HV_IJC_TABLES - 1));
     if (src != 15) {
         put(e, LDR_X(15, 28, salt));
@@ -485,7 +490,7 @@ static void put_ijc_jump_reg(Emit *e, int check, int src) {
     put(e, BR_X(6));
     patch_branch(&e->w[to_miss], (int64_t)e->n - to_miss);  /* miss: x15 is the tag, so the VA is x15 ^ salt */
     if (compact(e)) {
-        put_small(e, 7, e->flags);
+        put_small(e, 7, e->flags | (use_shared ? 16u : 0u));
         put_island(e, ISLAND_IJC);
         if (check) {
             link_here(e, to_exit, p0);
@@ -2069,12 +2074,16 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 ch = op.rn;
             }
             int win_bits = hv_window_enabled();
-            int gwin = win_bits && !e->in_cold && !e->flat && g_el == 0;
+            int kwin_shift = hv_kwindow_shift();
+            int block_el1 = (e->flags & HV_BLOCK_EL1) != 0;
+            int gwin = (!e->in_cold && !e->flat)
+                     ? (!block_el1 && g_el == 0 && win_bits ? 1 : block_el1 && g_el >= 1 && kwin_shift ? 2 : 0)
+                     : 0;
             grp->win = (uint8_t)gwin;
             if (gwin) {
                 /* Windowed group: ch inside window guarantees ch + [0..WIN_GROUP_SPAN) stays inside window + 32 KB guard. */
                 int gwin_const_in = 0;
-                if (!hv_knob[HV_K_TEST3] && op.rn < 31 && e->val_kind[op.rn] == 1) {
+                if (gwin == 1 && !hv_knob[HV_K_TEST3] && op.rn < 31 && e->val_kind[op.rn] == 1) {
                     uint64_t gcva = e->val_addr[op.rn] + (uint64_t)lo;
                     if (va_in_win_safe(gcva, win_bits)) {
                         gwin_const_in = 1;
@@ -2084,15 +2093,20 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 }
                 uint32_t go = ~0u;
                 if (!gwin_const_in) {
-                    put_win_check(e, 15, ch, win_bits);
+                    if (gwin == 2) {
+                        put(e, LDR_X(15, 28, HV_CPU_KWIN_TAG));
+                        put(e, EOR_LSR(15, 15, ch, kwin_shift));
+                    } else {
+                        put_win_check(e, 15, ch, win_bits);
+                    }
                     put(e, CBNZ_X(15));
                     go = e->nool;
                     put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)gid, .nrestore = 3, .restore = {6, 7, 15},
                                      .addr = (uint8_t)ch});
                 }
-                if (!had_win) put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
+                if (!had_win) put(e, LDR_X(7, 28, gwin == 2 ? HV_CPU_KWIN_BASE : HV_CPU_WIN_BASE));
                 if (grp->has_slot) put(e, STR_X(7, 28, HV_CPU_GADDEND + 8 * grp->slot));
-                put(e, ADD_LSL(15, ch, 7, 0)); /* x15 = win_base + base_at_first + grp->lo */
+                put(e, ADD_LSL(15, ch, 7, 0)); /* x15 = win_base/kwin_base + base_at_first + grp->lo */
                 if (go != ~0u) e->ool[go].join = e->n;
                 e->pin_win = 1;
             } else {
@@ -2136,7 +2150,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 use_pin2 = 1;
             }
             int reuse_win = grp->win && !grp->has_slot && e->pin_win;
-            uint32_t addend_off = (grp->win && !grp->has_slot) ? HV_CPU_WIN_BASE : HV_CPU_GADDEND + 8 * grp->slot;
+            uint32_t addend_off = (grp->win && !grp->has_slot) ? (grp->win == 2 ? HV_CPU_KWIN_BASE : HV_CPU_WIN_BASE)
+                                                               : HV_CPU_GADDEND + 8 * grp->slot;
             uint8_t dst_bit = use_pin2 ? 2u : 4u;
             int dst_slot = use_pin2 ? 1 : 2;
             if (is_stolen(op.rn)) {
@@ -2281,7 +2296,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 if (e->rc_guest[k] >= 0)
                     put(e, LDR_X(rc_host[k], 28, slot_of(e->rc_guest[k])));
             if (keep_x15) put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
-            if (e->pin_win) put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
+            if (e->pin_win) put(e, LDR_X(7, 28, grp->win == 2 ? HV_CPU_KWIN_BASE : HV_CPU_WIN_BASE));
             put(e, B_OP);
             plink(e, e->n - 1, 1, win_join_hot, 0);
             cold_off(e);
@@ -2410,14 +2425,18 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
        allows the access, or else sends the context to Lfull (in the cold section), the usual TLB path,
        through the ADR XZR marker that follows the access. */
     int win_bits = hv_window_enabled();
+    int kwin_shift = hv_kwindow_shift();
+    int block_el1 = (e->flags & HV_BLOCK_EL1) != 0;
     uint8_t sp_tmp[4];
     int vec_win = vec_kind && !base_stolen && !(op.mode == HV_ADDR_POST && op.rm != 31);
     int win_kind = op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_PAIR || op.kind == HV_MEM_LDRA ||
                    op.kind == HV_MEM_LITERAL || op.kind == HV_MEM_ORDERED ||
                    op.kind == HV_MEM_CAS || op.kind == HV_MEM_ATOMIC || vec_win;
-    int win = win_bits && !role && !e->in_cold && !e->flat && g_el == 0 && win_kind &&
-              !(op.kind == HV_MEM_PAIR && op.load && !op.vec && (op.rt == op.rn || op.rt2 == op.rn)) &&
-              !casp && !e->slow_mem && !need_spill(s, 3, sp_tmp);
+    int win_elig = !role && !e->in_cold && !e->flat && win_kind &&
+                   !(op.kind == HV_MEM_PAIR && op.load && !op.vec && (op.rt == op.rn || op.rt2 == op.rn)) &&
+                   !casp && !e->slow_mem && !need_spill(s, 3, sp_tmp);
+    int win = !win_elig ? 0 : (!block_el1 && g_el == 0 && win_bits) ? 1 : (block_el1 && g_el >= 1 && kwin_shift) ? 2 : 0;
+    uint32_t wbase_off = (win == 2) ? HV_CPU_KWIN_BASE : HV_CPU_WIN_BASE;
     /* A pair/ordered/atomic's host address goes in its own register: Lfull needs the guest one again. When that is A,
        prefer U (free after put_win_check) for non-RMW pairs/ordered so T (x7 = win_base) stays pinned. */
     int host = A;
@@ -2436,7 +2455,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     if (win) {
         int win_const_in = 0;
         uint64_t wcva = 0;
-        if (!hv_knob[HV_K_TEST3]) {
+        if (win == 1 && !hv_knob[HV_K_TEST3]) {
             if (literal) {
                 wcva = pc + (uint64_t)op.imm;
                 win_const_in = va_in_win_safe(wcva, win_bits);
@@ -2450,11 +2469,16 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             if (wcva < e->win_cva_min) e->win_cva_min = wcva;
             if (wcva > e->win_cva_max) e->win_cva_max = wcva;
         } else {
-            put_win_check(e, U, addr, win_bits);
+            if (win == 2) {
+                put(e, LDR_X(U, 28, HV_CPU_KWIN_TAG));
+                put(e, EOR_LSR(U, U, addr, kwin_shift));
+            } else {
+                put_win_check(e, U, addr, win_bits);
+            }
             win_cbnz = e->n;
             put(e, CBNZ_X(U)); /* not-taken branch to cold Lfull */
         }
-        if (!win_reused) put(e, LDR_X(T, 28, HV_CPU_WIN_BASE));
+        if (!win_reused) put(e, LDR_X(T, 28, wbase_off));
         win_access = e->n;
     } else if (!role) {
     int can_refill = op.bytes <= 64 && !e->slow_mem;
@@ -2681,7 +2705,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     if (win) {
         uint32_t win_join_hot = e->n;
         cold_on(e);
-        int w2s = hv_window_win2_shift();
+        int w2s = (win == 1) ? hv_window_win2_shift() : 0;
         int use_win2 = w2s && win_cbnz != ~0u && win_keep && addr != 7 && addr != 15 && (reg_offset || host != addr);
         uint32_t win2_miss = ~0u, win2_adr = ~0u;
         if (use_win2) {
@@ -2744,7 +2768,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                          .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= recheck_max, .addr = (uint8_t)addr,
                          .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
                          .retry = win_compact ? cold_full : retry, .retry_hot = (uint8_t)!win_compact,
-                         .reload_win = (uint8_t)(!win_compact && win_reused), .rflags = rflags,
+                         .reload_win = (uint8_t)((!win_compact && win_reused) ? win : 0), .rflags = rflags,
                          .flags = (can_refill ? (1u << 9) | align_bit : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3});
         slow = e->nool - 1;
         if (win_keep) {
@@ -2758,11 +2782,11 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 if (rt2_stolen) put(e, STR_X(rt2, 28, slot_of(op.rt2)));
             }
             if (op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST) put_add_imm(e, op.rn, op.rn, op.imm);
-            put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
+            put(e, LDR_X(7, 28, wbase_off));
             put(e, B_OP);
             plink(e, e->n - 1, 1, win_join_hot, 0);
             e->ool[slow].join = e->n;
-            put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
+            put(e, LDR_X(7, 28, wbase_off));
             put(e, B_OP);
             plink(e, e->n - 1, 1, win_join_hot, 0);
         } else {
@@ -2835,25 +2859,36 @@ static void translate_ic_ivau(Emit *e, uint32_t insn, uint64_t pc) {
 static void translate_dc_zva(Emit *e, uint32_t insn, uint64_t pc) {
     int rt = insn & 0x1f;
     int win_bits = hv_window_enabled();
-    if (win_bits && !e->in_cold && !e->flat && !(e->flags & HV_BLOCK_EL1) && !hv_knob[HV_K_TEST3]) {
+    int kwin_shift = hv_kwindow_shift();
+    int block_el1 = (e->flags & HV_BLOCK_EL1) != 0;
+    int zva_win = (!e->in_cold && !e->flat && !hv_knob[HV_K_TEST3])
+                ? (!block_el1 && win_bits ? 1 : block_el1 && kwin_shift ? 2 : 0)
+                : 0;
+    if (zva_win) {
         int had_win = e->pin_win;
+        uint32_t zbase_off = (zva_win == 2) ? HV_CPU_KWIN_BASE : HV_CPU_WIN_BASE;
         e->pin_grp = -1;
         e->pin_grp2 = -1;
         e->pin_win = 0;
         if (is_stolen(rt)) put(e, LDR_X(15, 28, slot_of(rt)));
         else put(e, MOV_X(15, rt));
         put(e, 0x92400000u | 58u << 16 | 57u << 10 | 15u << 5 | 15u); /* and x15, x15, #~63 */
-        put_win_check(e, 6, 15, win_bits);
+        if (zva_win == 2) {
+            put(e, LDR_X(6, 28, HV_CPU_KWIN_TAG));
+            put(e, EOR_LSR(6, 6, 15, kwin_shift));
+        } else {
+            put_win_check(e, 6, 15, win_bits);
+        }
         uint32_t win_cbnz = e->n;
         put(e, CBNZ_X(6));
-        if (!had_win) put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
+        if (!had_win) put(e, LDR_X(7, 28, zbase_off));
         put(e, ADD_LSL(15, 15, 7, 0));
         put(e, 0xd50b7420u | 15u); /* dc zva, x15 */
         uint32_t win_adr = e->n;
         put(e, 0x1000001fu); /* adr xzr, cold_sys */
         uint32_t join_hot = e->n;
         cold_on(e);
-        int w2s = hv_window_win2_shift();
+        int w2s = (zva_win == 1) ? hv_window_win2_shift() : 0;
         uint32_t w2_miss = ~0u, w2_adr = ~0u;
         if (w2s) {
             uint32_t cold_win2 = e->n;
@@ -2880,7 +2915,7 @@ static void translate_dc_zva(Emit *e, uint32_t insn, uint64_t pc) {
         }
         plink(e, win_adr, 0, cold_at, 1);
         put_helper(e, pc, insn, HV_OP_SYS);
-        put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
+        put(e, LDR_X(7, 28, zbase_off));
         put(e, B_OP);
         plink(e, e->n - 1, 1, join_hot, 0);
         cold_off(e);
@@ -3851,7 +3886,7 @@ static void emit_ool(Emit *e) {
         uint32_t retry = o->retry;
         if (refill && !e->flat && (!o->cold || o->retry_hot)) { /* the refill's way back counts words, so a word near it to go on from */
             retry = e->n;
-            if (o->reload_win) put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
+            if (o->reload_win) put(e, LDR_X(7, 28, o->reload_win == 2 ? HV_CPU_KWIN_BASE : HV_CPU_WIN_BASE));
             put(e, B_OP);
             plink(e, e->n - 1, 1, o->retry, 0);
         }
@@ -3879,7 +3914,9 @@ static void emit_ool(Emit *e) {
         if (o->kind == OOL_GROUP) {
             Group *g = &e->grp[o->pc];
             if (g->win && !g->win_reloaded && compact(e) && !e->flat && !hv_knob[HV_K_TEST3] && !o->cold) {
-                int w2s = hv_window_win2_shift();
+                int w2s = (g->win == 1) ? hv_window_win2_shift() : 0;
+                uint32_t wb_off = (g->win == 2) ? HV_CPU_KWIN_BASE : HV_CPU_WIN_BASE;
+                int g_el_idx = (g->win == 2) ? ((e->flags & HV_BLOCK_PAN) ? 2 : 1) : 0;
                 if (w2s && o->addr != 7 && o->addr != 15) {
                     /* Dynamic secondary EL0 heap window (HV_WIN2): pin x15 = win2_base + ch and jump back
                        into the hot grouped body (each access hits host RAM in 1 instruction). */
@@ -3890,16 +3927,16 @@ static void emit_ool(Emit *e) {
                     put(e, LDR_X(7, 28, HV_CPU_WIN2_BASE));
                     if (g->has_slot) put(e, STR_X(7, 28, HV_CPU_GADDEND + 8 * g->slot));
                     put(e, ADD_LSL(15, o->addr, 7, 0));
-                    put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
+                    put(e, LDR_X(7, 28, wb_off));
                     put(e, B_OP);
                     plink(e, e->n - 1, 1, o->join, 0);
                     link_here(e, w2_miss, 1);
                 }
-                /* Out-of-window EL0 group (e.g. 64-512 GB heap): check the software TLB once for the whole
-                   span and jump back into the hot pinned body instead of running N ungrouped cold lookups. */
+                /* Out-of-window group (e.g. 64-512 GB EL0 heap or out-of-kwin EL1 region): check the software
+                   TLB once for the whole span and jump back into the hot pinned body. */
                 int64_t len = g->hi - g->lo;
                 if (!g->has_align && len <= (1ll << HV_TLB_PAGE_BITS) - HV_TLB_ADJ - 2) {
-                    int32_t gtlb = put_tlb_slot(e, 7, 15, o->addr, 0);
+                    int32_t gtlb = put_tlb_slot(e, 7, 15, o->addr, g_el_idx);
                     put(e, LDP_X_S(15, 7, 7, gtlb));
                     uint32_t to_copy1 = ~0u;
                     if (g->store) {
@@ -3913,7 +3950,7 @@ static void emit_ool(Emit *e) {
                     put(e, CBNZ_X(15));
                     if (g->has_slot) put(e, STR_X(7, 28, HV_CPU_GADDEND + 8 * g->slot));
                     put(e, ADD_LSL(15, o->addr, 7, 0));
-                    put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
+                    put(e, LDR_X(7, 28, wb_off));
                     put(e, B_OP);
                     plink(e, e->n - 1, 1, o->join, 0);
                     if (to_copy1 != ~0u) plink(e, to_copy1, 1, g->copy_at, 1);
@@ -4146,7 +4183,9 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
     static int win_nogroup = -1;
     if (win_nogroup < 0) win_nogroup = getenv("HV_WINDOW_NOGROUP") != NULL;
     if (win_nogroup && hv_window_enabled() && !(e->flags & HV_BLOCK_EL1)) return;
-    int win_el0 = hv_window_enabled() && !e->in_cold && !e->flat && !(e->flags & HV_BLOCK_EL1) && !hv_knob[HV_K_TEST3];
+    int win_el0 = !e->in_cold && !e->flat && !hv_knob[HV_K_TEST3] &&
+                  ((!(e->flags & HV_BLOCK_EL1) && hv_window_enabled()) ||
+                   ((e->flags & HV_BLOCK_EL1) && hv_kwindow_shift()));
     int64_t max_span = win_el0 ? WIN_GROUP_SPAN : GROUP_SPAN;
     int cur[32];
     int64_t delta[32];
@@ -4453,7 +4492,9 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
         /* Windowed EL0 groups that spill pin_grp (interleaved 2-object/stack stretches) take a free gaddend slot
            when available so win2_base and SW-TLB addends stay reloadable; if all slots are busy they still stay
            live and fall back to reloading cpu->win_base. */
-        int is_win_el0 = hv_window_enabled() && !e->in_cold && !e->flat && !(e->flags & HV_BLOCK_EL1) && !hv_knob[HV_K_TEST3];
+        int is_win_el0 = !e->in_cold && !e->flat && !hv_knob[HV_K_TEST3] &&
+                         ((!(e->flags & HV_BLOCK_EL1) && hv_window_enabled()) ||
+                          ((e->flags & HV_BLOCK_EL1) && hv_kwindow_shift()));
         if (!is_win_el0) g->live = 0;
         for (int s = 0; s < GROUP_SLOTS; s++)
             if (slot_free[s] <= g->first) {

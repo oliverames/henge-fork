@@ -1555,6 +1555,143 @@ int main(void) {
                     wram->code_sub[spg0] = 0;
                 }
 
+                /* Wave 68E: HV_EL1_WINDOW (single global TTBR1 kernel direct RAM window):
+                   verifies latching on EL1 refills, grouped/ungrouped kernel loads/stores,
+                   PAN safety (AP[1]==1 EL0-accessible kernel VA MUST stay unmapped in kwin and
+                   trigger a data abort under PAN=1 while AP[1]==0 succeeds via kwin), and
+                   kernel TLBI VAE1 invalidation coherency. */
+                {
+                    int saved_kw = hv_knob[HV_K_EL1WINDOW];
+                    hv_knob[HV_K_EL0WINDOW] = 0;
+                    hv_knob[HV_K_EL1WINDOW] = 31; /* 2 GB TTBR1 kernel window */
+                    hv_window_pool_free(&wm);
+                    hv_flush_blocks(&wm);
+                    if (hv_window_reserve(&wm, 1) != 0 || !wm.kwin) {
+                        printf("  FAIL Wave 68E kwin: hv_window_reserve failed\n");
+                        failures++;
+                    } else {
+                        hv_window_attach(&wcpu);
+                        uint64_t r1 = alloc_table();
+                        uint64_t kcode_pa = PT_PA + (1u << 20) + 0x90000ull;
+                        uint64_t kdata_pa = PT_PA + (1u << 20) + 0x94000ull;
+                        uint64_t kpan_pa  = PT_PA + (1u << 20) + 0x98000ull;
+                        uint64_t kvec_pa  = PT_PA + (1u << 20) + 0x9c000ull;
+                        uint64_t kcode_va = 0xfffffe0000100000ull;
+                        uint64_t kdata_va = 0xfffffe0000104000ull;
+                        uint64_t kpan_va  = 0xfffffe0000108000ull;
+                        uint64_t kvec_va  = 0xfffffe000010c000ull;
+                        /* AP(0) = EL1 RW, EL0 none (!el0_acc -> maps in kwin).
+                           AP(1) = EL1 RW, EL0 RW (el0_acc=1 -> MUST stay unmapped in kwin for PAN safety!). */
+                        map(r1, 14, 48, kcode_va, 3, kcode_pa | PAGE | AF | AP(0), 0);
+                        map(r1, 14, 48, kdata_va, 3, kdata_pa | PAGE | AF | AP(0), 0);
+                        map(r1, 14, 48, kpan_va,  3, kpan_pa  | PAGE | AF | AP(1), 0);
+                        map(r1, 14, 48, kvec_va,  3, kvec_pa  | PAGE | AF | AP(0), 0);
+                        /* Also map 8 extra AP(0) pages in the same 2 GB bucket to trigger kwin latch (cand_cnt >= 8). */
+                        for (int p = 0; p < 8; p++) {
+                            uint64_t pva = 0xfffffe0000110000ull + (uint64_t)p * 0x4000ull;
+                            map(r1, 14, 48, pva, 3, kdata_pa | PAGE | AF | AP(0), 0);
+                        }
+                        wcpu.ttbr1_el1 = r1;
+                        wcpu.vbar_el1 = kvec_va;
+                        wcpu.el = 1;
+                        wcpu.spsel = 1;
+                        wcpu.pstate_extra = 0;
+                        hv_tlb_flush(&wcpu);
+                        /* Trigger 8 EL1 refills in 0xfffffe00_00000000 bucket to latch kwin. */
+                        for (int p = 0; p < 8; p++)
+                            hv_tlb_refill(&wcpu, 0xfffffe0000110000ull + (uint64_t)p * 0x4000ull, (1u << 1));
+                        checks++;
+                        if (wcpu.kwin_tag != (kdata_va >> 31)) {
+                            printf("  FAIL Wave 68E kwin did not latch (kwin_tag=%llx want %llx)\n",
+                                   (unsigned long long)wcpu.kwin_tag, (unsigned long long)(kdata_va >> 31));
+                            failures++;
+                        }
+                        /* Run EL1 grouped + ungrouped kernel stores/loads through kwin (PAN=1). */
+                        uint32_t kprog[] = {
+                            0xf9000002u, /* str x2, [x0, #0]  (grouped kwin store) */
+                            0xf9000403u, /* str x3, [x0, #8]  (grouped kwin store) */
+                            0xf9400004u, /* ldr x4, [x0, #0]  (grouped kwin load) */
+                            0xf9400405u, /* ldr x5, [x0, #8]  (grouped kwin load) */
+                            0xd503201fu, /* nop (stop_pc) */
+                        };
+                        memcpy(wmem + (kcode_pa - PT_PA), kprog, sizeof kprog);
+                        wcpu.pstate_extra = HV_PSTATE_PAN;
+                        wcpu.pc = kcode_va;
+                        wcpu.x[0] = kdata_va;
+                        wcpu.x[2] = 0x1122334455667788ull;
+                        wcpu.x[3] = 0x99aabbccddeeff00ull;
+                        wcpu.x[4] = wcpu.x[5] = 0;
+                        wm.stats_interval = 1;
+                        wm.stats.kwin_maps = 0;
+                        wm.stop_pc = kcode_va + 4 * 4;
+                        hv_run(&wcpu);
+                        checks += 2;
+                        if (wcpu.x[4] != wcpu.x[2] || wcpu.x[5] != wcpu.x[3]) {
+                            printf("  FAIL Wave 68E kwin EL1 grouped load/store mismatch (%llx, %llx)\n",
+                                   (unsigned long long)wcpu.x[4], (unsigned long long)wcpu.x[5]);
+                            failures++;
+                        }
+                        if (wm.stats.kwin_maps == 0) {
+                            printf("  FAIL Wave 68E kwin_maps stayed 0\n");
+                            failures++;
+                        }
+                        /* Remap kdata_va to a fresh zeroed PA and issue TLBI VAE1; kwin MUST drop the old mapping! */
+                        uint64_t kdata2_pa = PT_PA + (1u << 20) + 0xa0000ull;
+                        uint64_t new_val = 0xfeedfacecafebeefull;
+                        memcpy(wmem + (kdata2_pa - PT_PA), &new_val, 8);
+                        map(r1, 14, 48, kdata_va, 3, kdata2_pa | PAGE | AF | AP(0), 0);
+                        hv_tlb_flush_va_page(&wcpu, kdata_va, -1);
+                        uint32_t kread_prog[] = {
+                            0xf9400006u, /* ldr x6, [x0] */
+                            0xd503201fu, /* nop (stop_pc) */
+                        };
+                        memcpy(wmem + (kcode_pa - PT_PA) + 0x100, kread_prog, sizeof kread_prog);
+                        wcpu.pc = kcode_va + 0x100;
+                        wcpu.x[0] = kdata_va;
+                        wcpu.x[6] = 0;
+                        wm.stop_pc = kcode_va + 0x104;
+                        hv_run(&wcpu);
+                        checks++;
+                        if (wcpu.x[6] != new_val) {
+                            printf("  FAIL Wave 68E kwin stale mapping after TLBI VAE1 (got %llx want %llx)\n",
+                                   (unsigned long long)wcpu.x[6], (unsigned long long)new_val);
+                            failures++;
+                        }
+                        /* PAN safety test: access kpan_va (AP[1]==1) at EL1 with PAN=0 first (must NOT map into kwin),
+                           then access kpan_va with PAN=1 (MUST raise Synchronous Data Abort at VBAR+0x200!). */
+                        uint64_t pan_val = 0xabcdef0123456789ull;
+                        memcpy(wmem + (kpan_pa - PT_PA), &pan_val, 8);
+                        uint32_t kvec_nop = 0xd503201fu;
+                        memcpy(wmem + (kvec_pa - PT_PA) + 0x200, &kvec_nop, 4);
+                        wcpu.pstate_extra = 0; /* PAN=0: allowed via SW-TLB fallback, NOT mapped in kwin */
+                        wcpu.pc = kcode_va + 0x100;
+                        wcpu.x[0] = kpan_va;
+                        wcpu.x[6] = 0;
+                        wm.stop_pc = kcode_va + 0x104;
+                        hv_run(&wcpu);
+                        checks++;
+                        if (wcpu.x[6] != pan_val) {
+                            printf("  FAIL Wave 68E PAN=0 AP[1]==1 read got %llx want %llx\n",
+                                   (unsigned long long)wcpu.x[6], (unsigned long long)pan_val);
+                            failures++;
+                        }
+                        wcpu.pstate_extra = HV_PSTATE_PAN; /* PAN=1: MUST fault to kvec_va + 0x200! */
+                        wcpu.pc = kcode_va + 0x100;
+                        wcpu.x[0] = kpan_va;
+                        wcpu.x[6] = 0;
+                        wm.stop_pc = kvec_va + 0x200;
+                        hv_run(&wcpu);
+                        checks++;
+                        if (wcpu.pc != kvec_va + 0x200 || ((wcpu.esr_el1 >> 26) & 0x3f) != 0x25u) {
+                            printf("  FAIL Wave 68E PAN=1 did not fault on AP[1]==1 page (pc=%llx esr=%llx)\n",
+                                   (unsigned long long)wcpu.pc, (unsigned long long)wcpu.esr_el1);
+                            failures++;
+                        }
+                        wm.stats_interval = 0;
+                    }
+                    hv_knob[HV_K_EL1WINDOW] = saved_kw;
+                }
+
                 sigaction(SIGBUS, &old_bus, NULL);
                 sigaction(SIGSEGV, &old_segv, NULL);
                 sigaltstack(&old_ss, NULL);

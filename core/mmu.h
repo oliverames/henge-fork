@@ -18,6 +18,7 @@ typedef struct HvWalk {
     uint64_t block_size; /* size of the mapping that was found */
     uint8_t r, w, x;     /* permissions at the EL that was asked about */
     uint8_t attr;        /* MAIR attribute byte */
+    uint8_t el0_acc;     /* 1 if EL0 has read/write access (AP[1]==1 && !APTable[0]); used for PAN-safe HV_EL1_WINDOW */
 } HvWalk;
 
 /* Fault status codes (ESR ISS DFSC/IFSC). */
@@ -32,6 +33,8 @@ typedef struct HvWalk {
 void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out);
 /* Return the host 16 KB L3 table (2048 descriptors, 32 MiB) and hierarchical ap_table/uxn_table for EL0 VA `va`, or NULL. */
 const uint64_t *hv_mmu_el0_l3_table(HvCpu *cpu, uint64_t va, int *ap_table_out, int *uxn_table_out);
+/* Return the host 16 KB L3 table (2048 descriptors, 32 MiB) and hierarchical ap_table for EL1 VA `va`, or NULL. */
+const uint64_t *hv_mmu_el1_l3_table(HvCpu *cpu, uint64_t va, int *ap_table_out);
 
 void hv_tlb_flush(HvCpu *cpu);
 void hv_tlb_flush_va(HvCpu *cpu, uint64_t va);

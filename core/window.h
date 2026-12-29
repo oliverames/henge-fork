@@ -23,7 +23,9 @@ struct HvPerCpu;
 
 int hv_window_enabled(void);                  /* mode, or 0 */
 int hv_window_win2_shift(void);               /* secondary heap window log2 size (30..36), or 0 */
+int hv_kwindow_shift(void);                   /* HV_EL1_WINDOW log2 size (30..36), or 0 */
 HV_PRESERVE_MOST void hv_window_note_hi_refill(HvCpu *cpu, uint64_t va); /* latch win2 on hot >=64GB UXN=1 heap */
+HV_PRESERVE_MOST void hv_kwindow_note_refill(HvCpu *cpu, uint64_t va);   /* latch global TTBR1 kernel window */
 /* Up front, before any code is translated: reserve the machine-wide pool, or disable the knob. */
 int hv_window_reserve(struct HvMachine *m, int ncpus);
 void hv_window_pool_free(struct HvMachine *m); /* release the entire pool on machine teardown */
@@ -37,8 +39,11 @@ void hv_window_switch(HvCpu *cpu, uint64_t old_ttbr0, uint64_t new_ttbr0, int ne
    Return 1 if handled without syscalls, 0 if caller must fall back to full helper. */
 int hv_window_switch_fast(HvCpu *cpu, uint64_t new_ttbr0, int new_is_real);
 int hv_window_try_drop_fast(HvCpu *cpu, uint64_t va, uint64_t len, int asid);
+int hv_kwindow_try_drop_fast(HvCpu *cpu, uint64_t va, uint64_t len);
 int hv_window_has_stale_asid_fast(HvCpu *cpu, int asid, uint64_t keep_ttbr0);
 void hv_window_drop_all(HvCpu *cpu);
+void hv_kwindow_drop_all(HvCpu *cpu);
+void hv_kwindow_drop_range(HvCpu *cpu, uint64_t va, uint64_t len);
 void hv_window_drop_asid(HvCpu *cpu, int asid); /* asid < 0: all windows */
 void hv_window_drop_stale_asid(HvCpu *cpu, int asid, uint64_t keep_ttbr0);
 /* Every page but those in the 32 MB chunks set in keep (bit c: lo + c * 32 MB), as a process switch keeps them. */
