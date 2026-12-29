@@ -216,7 +216,7 @@ Raw logs stay in my local `henge-worktrees` folder and are not in the repo. I ca
 - Builds: `build-baseline-perf-*.log`. A/B inputs: `tlb-ab-2026-11-12/`, `jit-ab-2026-11-12/`.
 - PR text: #134, #157, #176, #186 and issue #120 on Leviidev/Henge.
 
-## 7. 2026-12-28 update (iPhone Duo, iOS 27.4, Waves 19 to 35)
+## 7. 2026-12-28 update (iPhone Duo, iOS 27.4, Waves 19 to 39)
 
 All Chickadee runs below used the same iPhone Duo (`iPhone19,4`, A20 Pro, iOS 27.4), 2 vCPUs, 6 GB guest RAM, `HV_EL0_WINDOW=0`, `HV_SWITCH_FLUSH=4`, `HV_SHARED_KEEP=1`, and `HV_SUPERBLOCKS=1` unless noted. Every run was 100% Hot throughout, and CLI runs killed auto-restored guest Safari first (`killall Safari 2>/dev/null`) because Safari previously reopened Speedometer 3.0 in the background and confounded the `w22-sb1-grp1` run (`JSC_MS=475`).
 
@@ -254,17 +254,22 @@ On `3f645b6` with `HV_SUPERBLOCKS=1` and `HV_PROF_IOS=2` (`tools/prof_words.py`)
 
 ### 7.4 Unmeasured waves implemented for next Chickadee A/B
 
-None of Waves 31 to 35 below have Chickadee numbers yet:
+None of Waves 31 to 39 below have Chickadee numbers yet:
 
-- **Wave 31:** per-page `HvRam.code_blocks[pg]` refcount to unprotect recycled code pages on eviction/flush, plus zero-walk early bailout on code-protected writes (`16 to 34K/s` in `w29-tlb14-clean`).
-- **Wave 32:** split `shared_fills[4096]` and `shared_chunks_used[4]` from private `user_fills[4096]` for O(1) `HV_SHARED_KEEP` context switches (`9,660 switches/s` with 2,019 entries each in `w29-tlb14-clean`).
-- **Wave 33:** zero-NEON `hv_fast_slow_mem` in `_hv_slow_thunk` and `core/mmu.c` for page-crossing GPR `LDR`/`STR`/`LDP`/`STP` (`13 to 23K/s` page end plus `12 to 22K/s` second-page `other`), last-15-byte TLB misses, and non-SMC code-page writes (`16 to 34K/s`).
-- **Wave 34:** cross-CPU early chaining in `hv_translate_place`, plus zero-NEON local GICv3 `ICC_IAR0/1`, `ICC_EOIR0/1`, and `CNTV_TVAL/CVAL` clearing `vtimer_level` via an atomic per-CPU GIC spinlock (targeting the top remaining 10 to 13K/s sysreg traps).
-- **Wave 35:** internal forward diamond conditional branch inlining inside superblocks (`try_inline_fwd_branch`), removing chain slots, cold stubs, and duplicate merge-point block translations on `if`/guard diamonds.
+- **Wave 31 (`3e81b62`):** per-page `HvRam.code_blocks[pg]` refcount to unprotect recycled code pages on eviction/flush, plus zero-walk early bailout on code-protected writes (`16 to 34K/s` in `w29-tlb14-clean`).
+- **Wave 32 (`8554dcd`):** split `shared_fills[4096]` and `shared_chunks_used[4]` from private `user_fills[4096]` for O(1) `HV_SHARED_KEEP` context switches (`9,660 switches/s` with 2,019 entries each in `w29-tlb14-clean`).
+- **Wave 33 (`5ac0831`):** zero-NEON `hv_fast_slow_mem` in `_hv_slow_thunk` and `core/mmu.c` for page-crossing GPR `LDR`/`STR`/`LDP`/`STP` (`13 to 23K/s` page end plus `12 to 22K/s` second-page `other`), last-15-byte TLB misses, and non-SMC code-page writes (`16 to 34K/s`).
+- **Wave 34 (`15c8e91`):** cross-CPU early chaining in `hv_translate_place`, plus zero-NEON local GICv3 `ICC_IAR0/1`, `ICC_EOIR0/1`, and `CNTV_TVAL/CVAL` clearing `vtimer_level` via an atomic per-CPU GIC spinlock (targeting the top remaining 10 to 13K/s sysreg traps).
+- **Wave 35 (`660ed34`):** internal forward diamond conditional branch inlining inside superblocks (`try_inline_fwd_branch`), removing chain slots, cold stubs, and duplicate merge-point block translations on `if`/guard diamonds.
+- **Wave 36 (`eb58ef1`):** elide redundant `add x6, sp, #0` (`1.01%` of translated-code samples in `w22-sb1-prof`) on `[sp, #imm]` and `[sp, Xm]` accesses, and cache `hv_classify` kinds once per block in `hv_translate_emit`.
+- **Wave 37 (`71f8cf7`):** inline short unconditional forward `B +imm` (`if/else` diamonds) inside superblocks (`inline_b_mask`).
+- **Wave 38 (`9b89a2a`):** opt-in (`HV_SP_TLB=1`, default `0`) L1d-hot 1-`LDP` `sp_tlb[3]` stack TLB at `x28 + 0x690` (16-byte aligned, RW-only `TBZ #0`, `tag == 0` empty sentinel, populated inside `walk_begin..walk_end` with `code_pages` check, and cleared in all 16 local and remote TLBI drop / code-page protect / switch paths; verified by 12 new multi-CPU coherence checks in `test_mmu`).
+- **Wave 39 (`1096236`):** prefill iTLB (and empty 64 KB neighbors) during `cross_addend` via `hv_itlb_lookup_or_fill` so first-call cross-page `B`/`BL`/GOT stubs skip `_hv_xjump_slot_thunk`, check data TLB first in `got_direct_target`, cache decoded `HvMemOp` once per block, replace per-instruction group scans with O(1) `in_grp`, keep `pin_grp` across stolen-reg forward branches and safe inline sysregs, and skip redundant `code_sub` `SEQ_CST` RMW on warm code pages.
 
 ### 7.5 Next Chickadee measurements queued
 
-1. Interleaved A/B of clean Waves 23 to 35 against `e540bae` (starting from Normal thermal state where possible, plus sustained Hot runs).
-2. Automated Speedometer 3.0 harness (approve the one-time Safari Automation TCC prompt at `(1460, 710)` so `osascript` reads DOM scores cleanly) against the ~50.4 Neo target.
-3. Paired A/B of `HV_TLB_BITS=13` vs `14`, `HV_STATS=0` vs `10`, `HV_NO_PIC=0` vs `1`, `HV_GROUPS=0` vs `1`, and `cpus 2` vs `4`.
-4. Verify Settings > App Icon switching across Clean, Frosted, and Sidebar on the next Chickadee install.
+1. Interleaved A/B of clean Waves 23 to 39 (`1096236`, Release apps pre-built for both `HV_TLB_BITS=14` and `13`) against `e540bae` (starting from Normal thermal state where possible, plus sustained Hot runs).
+2. Paired A/B of `HV_SP_TLB=0` vs `1` (verifying 0 panics on 2-vCPU Chickadee and measuring stack-access speedup).
+3. Automated Speedometer 3.0 harness (approve the one-time Safari Automation TCC prompt at `(1460, 710)` so `osascript` reads DOM scores cleanly) against the ~50.4 Neo target.
+4. Paired A/B of `HV_TLB_BITS=13` vs `14`, `HV_STATS=0` vs `10`, `HV_NO_PIC=0` vs `1`, `HV_GROUPS=0` vs `1`, and `cpus 2` vs `4`.
+5. Verify Settings > App Icon switching across Clean, Frosted, and Sidebar on the next Chickadee install.
