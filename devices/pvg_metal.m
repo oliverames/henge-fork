@@ -1521,7 +1521,9 @@ static unsigned long long archive_cap(void) {
     o->vpage = h.vpage;
     o->guest_backed = YES;
     heap_bytes += h.length;
-    if (getenv("HV_PVG_HEAP_LOG")) fprintf(stderr, "hengevm: pvg-metal: heap %llu KB at page %u, flags %x, now %llu MB of heaps\n", h.length >> 10, h.vpage, h.flags, heap_bytes >> 20);
+    static int heap_log = -1;
+    if (heap_log < 0) heap_log = getenv("HV_PVG_HEAP_LOG") != NULL;
+    if (heap_log) fprintf(stderr, "hengevm: pvg-metal: heap %llu KB at page %u, flags %x, now %llu MB of heaps\n", h.length >> 10, h.vpage, h.flags, heap_bytes >> 20);
 }
 
 /* What an object is made from, kept for as long as it lives. macOS makes views of views, of textures in heaps: a handful of
@@ -1804,7 +1806,9 @@ static void sync_iosurface(HvObject *s) {
     /* HV_PVG_HOST_DUMP=prefix (debugging): the host surface as it is just before the guest's pixels go over it,
        for the first few multi-plane surfaces, with its layout in a .txt beside it: did the GPU draw something here
        that this copy throws away? */
-    const char *host_dump = getenv("HV_PVG_HOST_DUMP");
+    static const char *host_dump;
+    static int host_dump_init;
+    if (!host_dump_init) { host_dump = getenv("HV_PVG_HOST_DUMP"); host_dump_init = 1; }
     static int host_dumped;
     if (host_dump && s->plane_count && host_dumped < 12) {
         char path[1100];
@@ -1844,7 +1848,9 @@ static void sync_iosurface(HvObject *s) {
         memcpy(base, from, MIN(s->alloc, IOSurfaceGetAllocSize(s->iosurface)));
     }
     IOSurfaceUnlock(s->iosurface, 0, NULL);
-    const char *dump = getenv("HV_PVG_SURFACE_DUMP");
+    static const char *dump;
+    static int dump_init;
+    if (!dump_init) { dump = getenv("HV_PVG_SURFACE_DUMP"); dump_init = 1; }
     static int dumped;
     if (dump && s->plane_count && dumped < 6) {
         char path[1100];
@@ -1957,7 +1963,9 @@ static uint32_t surface_page_entry(HvPvgLite *lite, uint32_t list, uint64_t n, u
     BOOL compact = hv_pvg_lite_old_driver(lite) != 0;
     uint8_t desc[0x400] = {0}; /* the guest can change its own at any moment */
     memcpy(desc, guest_desc, compact ? 0x200 : sizeof desc);
-    if (getenv("HV_PVG_DESC_DUMP")) {
+    static int desc_dump = -1;
+    if (desc_dump < 0) desc_dump = getenv("HV_PVG_DESC_DUMP") != NULL;
+    if (desc_dump) {
         fprintf(stderr, "surface-desc %llu:", mapping);
         for (int i = 0; i < 0x200; i += 4) fprintf(stderr, "%s%08x", i % 32 ? " " : "\n  ", *(const uint32_t *)(desc + i));
         fprintf(stderr, "\n");
@@ -3650,7 +3658,9 @@ static const uint8_t *half_to_byte(void) {
        the swap see the new one. Freed up there, it could go while drawCursor or hv_pvg_metal_cursor
        was still reading it. */
     free(old);
-    if (getenv("HV_PVG_CURSOR_LOG")) fprintf(stderr, "pvgcursor glyph %ux%u hot %d,%d stride %u first alpha %u\n", w, h, hx, hy, (uint32_t)stride, bits[(size_t)(h / 2) * stride + (size_t)(w / 2) * 4 + 3]);
+    static int cursor_log_glyph = -1;
+    if (cursor_log_glyph < 0) cursor_log_glyph = getenv("HV_PVG_CURSOR_LOG") != NULL;
+    if (cursor_log_glyph) fprintf(stderr, "pvgcursor glyph %ux%u hot %d,%d stride %u first alpha %u\n", w, h, hx, hy, (uint32_t)stride, bits[(size_t)(h / 2) * stride + (size_t)(w / 2) * 4 + 3]);
     [self drawCursor];
 }
 
@@ -3687,7 +3697,9 @@ static const uint8_t *half_to_byte(void) {
         return;
     }
     uint32_t where = __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE);
-    if (getenv("HV_PVG_CURSOR_LOG")) {
+    static int cursor_log_show = -1;
+    if (cursor_log_show < 0) cursor_log_show = getenv("HV_PVG_CURSOR_LOG") != NULL;
+    if (cursor_log_show) {
         static uint32_t last;
         if (where != last) fprintf(stderr, "pvgcursor at %u,%u shown %d flag %d\n", where & 0xffff, where >> 16, cursor_shown, page[0xe04]);
         last = where;
@@ -3965,7 +3977,9 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         [e endEncoding];
         if (cp.on) cp_capture_post(self, drawable.texture, W, H, cb);
 #if !TARGET_OS_IPHONE
-        if (getenv("HV_PVG_GPU_TEST")) { /* the same pixels for a screenshot: this is the path a phone runs */
+        static int gpu_test_readback = -1;
+        if (gpu_test_readback < 0) gpu_test_readback = getenv("HV_PVG_GPU_TEST") != NULL;
+        if (gpu_test_readback) { /* the same pixels for a screenshot: this is the path a phone runs */
             NSUInteger bytes = (NSUInteger)W * H * 4;
             if (!test_readback || test_readback.length < bytes) test_readback = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
             id<MTLBuffer> rb = test_readback;

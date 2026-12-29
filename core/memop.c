@@ -415,9 +415,18 @@ static int rmw_target(HvCpu *cpu, uint64_t va, uint32_t bytes, int el, uint64_t 
     }
     *host = hv_phys_ptr(cpu->m, pa, bytes);
     if (*host) {
-        /* Same rule as other writes: drop translations made from this page. */
-        uint64_t pg = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
-        if (ram->code_pages[pg]) hv_invalidate_code(cpu->m, pa);
+        /* Same rule as other writes: drop translations only if the touched 256-byte chunk holds code. */
+        uint64_t off = pa - ram->pa;
+        uint64_t pg = off >> HV_TLB_PAGE_BITS;
+        if (__atomic_load_n(&ram->code_pages[pg], __ATOMIC_ACQUIRE)) {
+            uint64_t lo = (off & ((1ull << HV_TLB_PAGE_BITS) - 1)) >> 8;
+            uint64_t hi = ((off + (bytes ? bytes - 1 : 0)) & ((1ull << HV_TLB_PAGE_BITS) - 1)) >> 8;
+            uint64_t smask = 0;
+            for (uint64_t c = lo; c <= hi; c++) smask |= 1ull << (c & 63u);
+            __atomic_add_fetch(&ram->write_seq[pg], 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&ram->code_sub[pg], __ATOMIC_SEQ_CST) & smask)
+                hv_invalidate_code(cpu->m, pa);
+        }
     }
     *mmio_pa = pa;
     return 0;
