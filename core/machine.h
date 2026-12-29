@@ -56,12 +56,13 @@ typedef struct HvBlock {
     struct HvBlock *next;
 } HvBlock;
 
-#define HV_BLOCK_EL1   1u        /* translated for EL1 (selects tlb[1]) */
-#define HV_BLOCK_FPOFF 2u        /* CPACR_EL1.FPEN traps FP/SIMD at this EL */
-#define HV_BLOCK_SPX   4u        /* EL1 with SPSel = 1 (SP_EL1 in use, SP_EL0 banked) */
-#define HV_BLOCK_PAN   8u        /* EL1 with PSTATE.PAN set (selects TLB table 2) */
+#define HV_BLOCK_EL1     1u      /* translated for EL1 (selects tlb[1]) */
+#define HV_BLOCK_FPOFF   2u      /* CPACR_EL1.FPEN traps FP/SIMD at this EL */
+#define HV_BLOCK_SPX     4u      /* EL1 with SPSel = 1 (SP_EL1 in use, SP_EL0 banked) */
+#define HV_BLOCK_PAN     8u      /* EL1 with PSTATE.PAN set (selects TLB table 2) */
+#define HV_BLOCK_NOGROUP 16u     /* translated without memory groups (rare page-crossing/fault fallback) */
 
-_Static_assert((HV_BLOCK_EL1 | HV_BLOCK_FPOFF | HV_BLOCK_SPX | HV_BLOCK_PAN) <= UINT16_MAX, "HvBlock.flags width");
+_Static_assert((HV_BLOCK_EL1 | HV_BLOCK_FPOFF | HV_BLOCK_SPX | HV_BLOCK_PAN | HV_BLOCK_NOGROUP) <= UINT16_MAX, "HvBlock.flags width");
 
 #define HV_MAX_RAM 8
 #define HV_MAX_MMIO 48
@@ -255,7 +256,8 @@ typedef struct HvPerCpu {
     HvTlbStash stash[HV_STASHES];
     struct HvWindow *win;    /* HV_EL0_WINDOW (window.c): kept when the CPU is reset */
     uint64_t stash_clock;
-    uint64_t shared_ttbr0;   /* HV_SHARED_KEEP: last user TTBR0 whose shared-region entries stayed live across dummy TTBR0 */
+    uint64_t shared_ttbr0;      /* HV_SHARED_KEEP: last user TTBR0 whose shared-region entries stayed live across dummy TTBR0 */
+    uint64_t shared_kept_ttbr0; /* HV_SHARED_KEEP: current ttbr0_el1 whose shared_fills[] were verified/kept by last switch */
     uint16_t shared_ijc_cid; /* HV_SHARED_IJC: shared dyld-region EL0 IJC cid (0 = none yet) */
     uint64_t shared_ijc_attrs;      /* L0/L1 hierarchical table attrs for shared_ijc_l2 */
     uint64_t shared_ijc_seed_ttbr0; /* last real user TTBR0 held across dummy TTBR0 before discovery */
@@ -319,7 +321,7 @@ typedef struct HvMachine {
     int log;             /* 1: unknown sysregs, undefined instructions, unmapped accesses; 2: also every exception */
     int slow_mem;        /* tests: send every load and store through hv_mem_emulate */
     int no_fast_resume;  /* HV_NO_FAST_RESUME: disable fast SVC/ERET resume without dispatcher */
-    uint64_t switch_flush_pc[4]; /* HV_SWITCH_FLUSH=3: PCs of the TLBI VMALLE1s seen within 20 us of a TTBR0 change (xnu's pmap switch) */
+    uint64_t switch_flush_pc[16]; /* HV_SWITCH_FLUSH>=3: kernel PCs of TLBI VMALLE1 seen within 20 us of a TTBR0 change */
     uint64_t stat_slow_mem; /* hv_mem_emulate calls */
     uint64_t access_pc;  /* guest PC of the load/store being emulated, for logs */
     uint64_t watch_va;   /* debugging: log every write that touches this guest VA (0: off) */

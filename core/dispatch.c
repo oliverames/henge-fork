@@ -366,16 +366,12 @@ static inline void tr_lock(HvMachine *m) {
     if (pthread_mutex_trylock(&m->tr_mu) == 0) return;
     uint64_t w0 = m->stats_interval ? mach_absolute_time() : 0;
     int got = 0;
-    /* Brief user-space spin before falling back to syscalls when another CPU is mid-publish. */
-    for (int spin = 1; spin <= 128 && !got; spin++) {
+    /* Brief user-space spin before blocking in pthread_mutex_lock (avoiding Darwin sched_yield/swtch_pri traps). */
+    for (int spin = 1; spin <= 64 && !got; spin++) {
 #if defined(__aarch64__)
         __asm__ volatile("yield");
 #endif
         if ((spin & 7) == 0) got = pthread_mutex_trylock(&m->tr_mu) == 0;
-    }
-    for (int y = 0; y < 8 && !got; y++) {
-        sched_yield();
-        got = pthread_mutex_trylock(&m->tr_mu) == 0;
     }
     if (!got) pthread_mutex_lock(&m->tr_mu);
     if (m->stats_interval) {
@@ -496,7 +492,7 @@ retry_translate:
        clone and place the whole reachable subgraph (up to HV_TPL_BATCH_MAX blocks) with
        pre-chained internal edges, one hv_jit_finish2, and one tr_mu publish. */
     HvTplBatch batch;
-    if (hv_tpl_plan_batch(m, va, pa, flags, tgen, &batch) && batch.n >= 2) {
+    if (!(flags & HV_BLOCK_NOGROUP) && hv_tpl_plan_batch(m, va, pa, flags, tgen, &batch) && batch.n >= 2) {
         size_t used0_b = m->jit.used;
         if (hv_translate_batch_reserve(m, &batch) != 0) {
             if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, phase0, __ATOMIC_RELAXED);
@@ -613,10 +609,10 @@ retry_translate:
         hv_translate_batch_discard_slots(m);
     }
 
-    int cloned = hv_tpl_try_clone(m, &nb);
+    int cloned = (flags & HV_BLOCK_NOGROUP) ? 0 : hv_tpl_try_clone(m, &nb);
     if (!cloned) {
         failed = hv_translate_emit(m, &nb, code, avail) != 0;
-        if (!failed &&
+        if (!failed && !(flags & HV_BLOCK_NOGROUP) &&
             __atomic_load_n(&ram->write_seq[pg], __ATOMIC_SEQ_CST) == wseq &&
             __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) == pgen &&
             __atomic_load_n(&ram->sub_gen[(pg << 3) | s0], __ATOMIC_SEQ_CST) == sgen[s0])
@@ -1543,6 +1539,7 @@ static int run_loop(HvCpu *cpu, int one) {
     uint64_t chain_pc = 0;    /* where that exit was going, and in which state */
     uint32_t chain_flags = 0;
     uint32_t last_reason = HV_EXIT_BRANCH;
+    int want_nogroup = 0;
     hv_self = cpu;
     unpark(cpu);
     for (;;) {
@@ -1581,6 +1578,7 @@ static int run_loop(HvCpu *cpu, int one) {
         int why = pending_chain ? 0 : kicked ? 1 : last_reason != HV_EXIT_BRANCH ? 2 : 5;
         if (hv_check_interrupts(cpu)) {
             pending_chain = NULL;
+            want_nogroup = 0;
             why = 3;
         }
         if (cpu->pc == m->stop_pc || cpu->pc == m->stop_pc2) {
@@ -1619,13 +1617,16 @@ static int run_loop(HvCpu *cpu, int one) {
                here must not be chained to whatever runs next (that put EL0 code
                on a path straight into the kernel's vector code). */
             pending_chain = NULL;
+            want_nogroup = 0;
             if (cpu->pc == last_fault) return HV_EXIT_FAULT_LOOP;
             last_fault = cpu->pc;
             continue;
         }
         last_fault = ~0ull;
         uint64_t flushes = m->stats.block_flushes + m->stats.evictions;
-        HvBlock *b = lookup(cpu, cpu->pc, pa, block_flags(cpu), code, avail);
+        uint32_t bflags = block_flags(cpu) | (want_nogroup ? HV_BLOCK_NOGROUP : 0u);
+        want_nogroup = 0;
+        HvBlock *b = lookup(cpu, cpu->pc, pa, bflags, code, avail);
         /* A flush or eviction while translating may have freed the slot the last exit came
            through, and new blocks may have it now: chaining it would rewrite one of theirs. */
         if (m->stats.block_flushes + m->stats.evictions != flushes) pending_chain = NULL;
@@ -1640,7 +1641,7 @@ static int run_loop(HvCpu *cpu, int one) {
         /* Remember it for indirect branches (not the tests' stop PC: that must reach us). */
         /* EL0 tables only hold user VAs and EL1 tables kernel VAs, so each half has its own salt. */
         int kernel = b->flags & HV_BLOCK_EL1;
-        if (m->chain && b->va != m->stop_pc && b->va != m->stop_pc2 && (int)((b->va >> 55) & 1) == kernel) {
+        if (m->chain && !(b->flags & HV_BLOCK_NOGROUP) && b->va != m->stop_pc && b->va != m->stop_pc2 && (int)((b->va >> 55) & 1) == kernel) {
             HvPerCpu *pcs = cpu->pc_state;
             uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
             uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
@@ -1760,12 +1761,15 @@ static int run_loop(HvCpu *cpu, int one) {
         case HV_EXIT_SYSREG:
         case HV_EXIT_FLUSH:
             break;
+        case HV_EXIT_NOGROUP:
+            want_nogroup = 1;
+            break;
         case HV_EXIT_WFI:
             if (wait_for_interrupt(cpu) != 0) return HV_EXIT_WFI;
             break;
         default:
             return (int)cpu->exit_reason;
         }
-        if (one) return HV_EXIT_BRANCH;
+        if (one && !want_nogroup) return HV_EXIT_BRANCH;
     }
 }

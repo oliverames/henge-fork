@@ -2211,6 +2211,101 @@ int main(void) {
                                    (unsigned long long)wcpu.x[2], (unsigned long long)v_shared2);
                             failures++;
                         }
+
+                        /* Wave 80C: HV_EL0_WINDOW=1 (swin-only: m->swin without m->win_pool). */
+                        map(rA, 14, 48, sw_va_ro, 3, sw_ro_pa | PAGE | AF | AP(3) | UXN, 0);
+                        hv_knob[HV_K_EL0WINDOW] = 1;
+                        hv_knob[HV_K_WIN2] = 0;
+                        hv_window_pool_free(&wm);
+                        hv_flush_blocks(&wm);
+                        if (hv_window_reserve(&wm, 1) != 0 || !wm.swin || wm.win_pool != NULL) {
+                            printf("  FAIL Wave 80C HV_EL0_WINDOW=1 reserve failed (swin=%p pool=%p)\n",
+                                   (void *)wm.swin, (void *)wm.win_pool);
+                            failures++;
+                        } else {
+                            wcpu.ttbr0_el1 = ttA;
+                            hv_window_attach(&wcpu);
+                            hv_tlb_flush(&wcpu);
+                            wm.stats.swin_maps = 0;
+                            wcpu.pc = sw_code_va;
+                            wcpu.x[0] = sw_va_ro;
+                            wcpu.x[1] = sw_va_rw;
+                            wcpu.x[3] = 0xaaaa555512345678ull;
+                            wcpu.x[5] = sw_data_va;
+                            wcpu.x[2] = wcpu.x[4] = 0;
+                            wm.stop_pc = sw_code_va + 4 * 4;
+                            hv_run(&wcpu);
+                            checks++;
+                            if (wcpu.x[2] != v_shared || wcpu.x[4] != wcpu.x[3]) {
+                                printf("  FAIL Wave 80C proc A got x2=%llx x4=%llx\n",
+                                       (unsigned long long)wcpu.x[2], (unsigned long long)wcpu.x[4]);
+                                failures++;
+                            }
+                            wcpu.ttbr0_el1 = ttB;
+                            hv_tlb_switch_user(&wcpu, ttA, ttB);
+                            wcpu.pc = sw_code_va;
+                            wcpu.x[0] = sw_va_ro;
+                            wcpu.x[1] = sw_va_rw;
+                            wcpu.x[3] = 0xbbbb666699990000ull;
+                            wcpu.x[5] = sw_data_va;
+                            wcpu.x[2] = wcpu.x[4] = 0;
+                            wm.stop_pc = sw_code_va + 4 * 4;
+                            hv_run(&wcpu);
+                            wcpu.pc = sw_code_va + 0x100;
+                            wcpu.x[0] = sw_va_ro;
+                            wcpu.x[2] = 0;
+                            wm.stop_pc = sw_code_va + 0x104;
+                            hv_run(&wcpu);
+                            checks += 2;
+                            if (wcpu.x[2] != v_shared || wm.stats.swin_maps == 0) {
+                                printf("  FAIL Wave 80C proc B swin-only got x2=%llx maps=%llu\n",
+                                       (unsigned long long)wcpu.x[2], (unsigned long long)wm.stats.swin_maps);
+                                failures++;
+                            }
+                            /* Regression: SW-TLB group fallback copy under HV_EL0_WINDOW=1 must reload HV_CPU_SWIN_BASE
+                               (not HV_CPU_WIN_BASE == 0) before rejoining a subsequent swin_hot load that reuses pin_win. */
+                            {
+                                uint64_t grp_va = sw_code_va + 0x200;
+                                uint32_t *gmc = (uint32_t *)(wmem + (sw_code_pa - PT_PA) + 0x200);
+                                map(rB, 14, 48, sw_data_va + 0x4000, 3, sw_data_pa | PAGE | AF | AP(1) | UXN, 0);
+                                int64_t dpage = (int64_t)((sw_va_ro & ~0xfffull) - ((grp_va + 12) & ~0xfffull)) >> 12;
+                                uint32_t immlo = (uint32_t)(dpage & 3);
+                                uint32_t immhi = (uint32_t)((dpage >> 2) & 0x7ffff);
+                                gmc[0] = 0xf94000a6u; /* ldr x6, [x5, #0]  (group start, page-crossing -> fallback copy) */
+                                gmc[1] = 0xf9400007u; /* ldr x7, [x0]      (swin_dyn_hot, sets pin_win=1) */
+                                gmc[2] = 0xf94004a9u; /* ldr x9, [x5, #8]  (group end on next page) */
+                                gmc[3] = 0x90000008u | (immlo << 29) | (immhi << 5); /* adrp x8, sw_va_ro */
+                                gmc[4] = 0x91000108u | ((uint32_t)(sw_va_ro & 0xfffu) << 10); /* add x8, x8, #off */
+                                gmc[5] = 0xf9400102u; /* ldr x2, [x8]      (swin_hot reusing pin_win) */
+                                hv_tlb_flush(&wcpu);
+                                wcpu.pc = grp_va;
+                                wcpu.x[0] = sw_va_ro;
+                                wcpu.x[5] = sw_data_va + 0x3ff8;
+                                wcpu.x[2] = wcpu.x[7] = 0;
+                                wm.stop_pc = grp_va + 6 * 4;
+                                hv_run(&wcpu);
+                                checks++;
+                                if (wcpu.x[2] != v_shared || wcpu.x[7] != v_shared) {
+                                    printf("  FAIL Wave 80C group-fallback+swin_hot got x2=%llx x7=%llx want %llx\n",
+                                           (unsigned long long)wcpu.x[2], (unsigned long long)wcpu.x[7],
+                                           (unsigned long long)v_shared);
+                                    failures++;
+                                }
+                            }
+                            wcpu.ttbr0_el1 = ttC;
+                            hv_tlb_switch_user(&wcpu, ttB, ttC);
+                            wcpu.pc = sw_code_va + 0x100;
+                            wcpu.x[0] = sw_va_ro;
+                            wcpu.x[2] = 0;
+                            wm.stop_pc = sw_code_va + 0x104;
+                            hv_run(&wcpu);
+                            checks++;
+                            if (wcpu.x[2] != v_priv) {
+                                printf("  FAIL Wave 80C proc C private L2 leaked shared page (got %llx want %llx)\n",
+                                       (unsigned long long)wcpu.x[2], (unsigned long long)v_priv);
+                                failures++;
+                            }
+                        }
                         wm.stats_interval = 0;
                     }
                     /* Wave 72 regression: OOL_GROUP hitting win2 followed by inline MRS TPIDRRO_EL0 and a win1 load.
@@ -2717,6 +2812,265 @@ int main(void) {
                             if (!cpy_ok) {
                                 printf("  FAIL Wave 79C 2-pointer stride-pinned memcpy mismatch\n");
                                 failures++;
+                            }
+
+                            /* Wave 80A + unroll-group-escape regressions (HV_EL0_WINDOW=0, HV_COMPACT=1):
+                               (1) _hv_slow_thunk EL0 page-end recheck at +0x3ff0 must index the same physical TLB
+                                   table as core/cpu.h (hv_tlb_phys_table).
+                               (2) try_unroll_back_branch must not unroll a loop whose early-exit merge target
+                                   reuses a memory group's gaddend slot from iteration 1 (different-page nodes). */
+                            {
+                                hv_knob[HV_K_EL0WINDOW] = 0;
+                                hv_knob[HV_K_WIN2] = 0;
+                                hv_knob[HV_K_GROUPS] = 1;
+                                hv_knob[HV_K_COMPACT] = 1;
+                                hv_window_pool_free(&wm);
+                                hv_flush_blocks(&wm);
+                                hv_tlb_flush(&wcpu);
+                                uint64_t end_val = 0x80a0deadbeef55aaull;
+                                memcpy(wmem + (pa_w1 - PT_PA) + 0x3ff0u, &end_val, 8);
+                                uint32_t prog80a[] = {
+                                    0xf9400002u, /* ldr x2, [x0] (x0 = win1_va + 0x3ff0 -> slow_thunk recheck) */
+                                    0xd503201fu, /* nop (stop_pc) */
+                                };
+                                memcpy(wmem + (pa_c78 - PT_PA) + 0x600u, prog80a, sizeof prog80a);
+                                wcpu.pc = code78_va + 0x600u;
+                                wcpu.x[0] = win1_va + 0x3ff0ull;
+                                wcpu.x[2] = 0;
+                                wm.stop_pc = code78_va + 0x604u;
+                                hv_run(&wcpu);
+                                /* Run a second time with warm EL0 TLB so slow_thunk recheck path executes (0 refills). */
+                                wm.stats_interval = 1;
+                                wm.stats.refills = 0;
+                                wcpu.pc = code78_va + 0x600u;
+                                wcpu.x[2] = 0;
+                                hv_run(&wcpu);
+                                wm.stats_interval = 0;
+                                checks++;
+                                if (wcpu.x[2] != end_val || wm.stats.refills != 0) {
+                                    printf("  FAIL Wave 80A slow_thunk page-end recheck got %llx refills=%llu want %llx/0\n",
+                                           (unsigned long long)wcpu.x[2], (unsigned long long)wm.stats.refills,
+                                           (unsigned long long)end_val);
+                                    failures++;
+                                }
+
+                                /* Linked-list search across bkt_a (addend A) -> bkt_b (addend B != A). */
+                                uint64_t *n1 = (uint64_t *)(wmem + (pa_a0 - PT_PA));
+                                uint64_t *n2 = (uint64_t *)(wmem + (pa_b0 - PT_PA));
+                                n1[0] = 1; n1[1] = 0x1111222233334444ull; n1[5] = bkt_b;
+                                n2[0] = 2; n2[1] = 0x5555666677778888ull; n2[5] = 0;
+                                uint32_t prog80u[] = {
+                                    0xb9400109u, /* 0: loop: ldr w9, [x8, #0]  (group 0 start) */
+                                    0x6b14013fu, /* 1: cmp w9, w20 */
+                                    0x540000a0u, /* 2: b.eq +20 (insn 7: found) */
+                                    0xf9401508u, /* 3: ldr x8, [x8, #40] (group 0 member, updates x8) */
+                                    0xb5ffff88u, /* 4: cbnz x8, -16 (insn 0: loop) */
+                                    0xd2800002u, /* 5: mov x2, #0 */
+                                    0x14000002u, /* 6: b +8 (insn 8: done) */
+                                    0xf9400502u, /* 7: found: ldr x2, [x8, #8] (group 0 member!) */
+                                    0xd503201fu, /* 8: done: nop (stop_pc) */
+                                };
+                                memcpy(wmem + (pa_c78 - PT_PA) + 0x700u, prog80u, sizeof prog80u);
+                                int saved_sb = hv_knob[HV_K_SUPERBLOCKS];
+                                hv_knob[HV_K_SUPERBLOCKS] = 1;
+                                hv_flush_blocks(&wm);
+                                wcpu.pc = code78_va + 0x700u;
+                                wcpu.x[8] = bkt_a;
+                                wcpu.x[20] = 2;
+                                wcpu.x[2] = 0;
+                                wm.stop_pc = code78_va + 0x720u;
+                                hv_run(&wcpu);
+                                hv_knob[HV_K_SUPERBLOCKS] = saved_sb;
+                                checks++;
+                                if (wcpu.x[2] != n2[1]) {
+                                    printf("  FAIL Wave 80 unroll group-escape got %llx want %llx\n",
+                                           (unsigned long long)wcpu.x[2], (unsigned long long)n2[1]);
+                                    failures++;
+                                }
+
+                                /* Wave 81A regression: HV_EXIT_NOGROUP fallback at g->first == 0 and g->first > 0
+                                   across a 16 KB page boundary with distinct addends, with HV_PA_TPL=1 active. */
+                                {
+                                    uint64_t *pa0 = (uint64_t *)(wmem + (pa_a0 - PT_PA) + 0x3ff8u);
+                                    uint64_t *pa1 = (uint64_t *)(wmem + (pa_a1 - PT_PA) + 0x0000u);
+                                    uint64_t *pa1_b = (uint64_t *)(wmem + (pa_a1 - PT_PA) + 0x0008u);
+                                    *pa0 = 0x1122334455667788ull;
+                                    *pa1 = 0x99aabbccddeeff00ull;
+                                    *pa1_b = 0;
+                                    uint32_t prog81a[] = {
+                                        0xf9400002u, /* 0: ldr x2, [x0, #0]  (group 0 start at g->first==0) */
+                                        0xf9400403u, /* 1: ldr x3, [x0, #8]  (crosses into bkt_a+0x4000) */
+                                        0xf9000804u, /* 2: str x4, [x0, #16] (store on 2nd page) */
+                                        0x910004a5u, /* 3: add x5, x5, #1 */
+                                        0xd503201fu, /* 4: nop (stop_pc) */
+                                    };
+                                    memcpy(wmem + (pa_c78 - PT_PA) + 0x800u, prog81a, sizeof prog81a);
+                                    int saved_tpl = hv_knob[HV_K_PATPL];
+                                    hv_knob[HV_K_PATPL] = 1;
+                                    hv_flush_blocks(&wm);
+                                    wm.stats_interval = 1;
+                                    uint64_t ool0 = wm.stats.words_ool;
+                                    /* First run same-page so grouped block + PA template are compiled first. */
+                                    wcpu.pc = code78_va + 0x800u;
+                                    wcpu.x[0] = bkt_a + 0x100u;
+                                    wcpu.x[4] = 0xdeadbeefcafebabeull;
+                                    wcpu.x[5] = 0;
+                                    wm.stop_pc = code78_va + 0x810u;
+                                    hv_run(&wcpu);
+                                    uint64_t ool_grouped = wm.stats.words_ool - ool0;
+                                    /* Second & third runs cross the 16 KB page boundary -> HV_EXIT_NOGROUP. */
+                                    for (int rep = 0; rep < 2; rep++) {
+                                        wcpu.pc = code78_va + 0x800u;
+                                        wcpu.x[0] = bkt_a + 0x3ff8ull;
+                                        wcpu.x[2] = wcpu.x[3] = 0;
+                                        wcpu.x[4] = 0xfeedface00000000ull + (uint64_t)rep;
+                                        hv_run(&wcpu);
+                                    }
+                                    wm.stats_interval = 0;
+                                    hv_knob[HV_K_PATPL] = saved_tpl;
+                                    checks += 2;
+                                    if (wcpu.x[2] != *pa0 || wcpu.x[3] != *pa1 || *pa1_b != 0xfeedface00000001ull || wcpu.x[5] != 3) {
+                                        printf("  FAIL Wave 81A nogroup cross-page got x2=%llx x3=%llx mem=%llx x5=%llu\n",
+                                               (unsigned long long)wcpu.x[2], (unsigned long long)wcpu.x[3],
+                                               (unsigned long long)*pa1_b, (unsigned long long)wcpu.x[5]);
+                                        failures++;
+                                    }
+                                    if (ool_grouped > 48) {
+                                        printf("  FAIL Wave 81A cold bloat too large: ool_grouped=%llu words (expected <= 48)\n",
+                                               (unsigned long long)ool_grouped);
+                                        failures++;
+                                    }
+                                }
+
+                                /* Wave 82.1 regressions (HV_EL0_WINDOW=2, HV_WIN2=0, HV_COMPACT=1):
+                                   (1) Top 32 KB of [4 GB, 6 GB) (e.g. 0x17fffedd7 macOS stack) must map cleanly
+                                       inside the window without overflowing past the mmap reservation (SIGBUS).
+                                   (2) Out-of-window OOL_GROUP cold SW-TLB misses (both o->addr == X0 and o->addr == HV_SCR0
+                                       when lo != 0) must refill via ISLAND_GREFILL with 0 HV_EXIT_NOGROUP exits. */
+                                {
+                                    hv_knob[HV_K_EL0WINDOW] = 2;
+                                    hv_knob[HV_K_WIN2] = 0;
+                                    hv_knob[HV_K_GROUPS] = 1;
+                                    hv_knob[HV_K_COMPACT] = 1;
+                                    hv_window_pool_free(&wm);
+                                    hv_flush_blocks(&wm);
+                                    hv_tlb_flush(&wcpu);
+                                    if (hv_window_reserve(&wm, 1) != 0 || !wm.win_pool) {
+                                        printf("  FAIL Wave 82.1 HV_EL0_WINDOW=2 reserve failed\n");
+                                        failures++;
+                                    } else {
+                                        uint64_t top_pg = 0x17fffc000ull; /* top 16 KB of [4 GB, 6 GB) */
+                                        map(r77, 14, 48, top_pg, 3, pa_c1 | PAGE | AF | AP(1) | UXN, 0);
+                                        hv_window_attach(&wcpu);
+                                        uint8_t *top_mem = wmem + (pa_c1 - PT_PA);
+                                        top_mem[0x2dd7u] = 0xa5u;
+                                        uint64_t *a0_mem = (uint64_t *)(wmem + (pa_a0 - PT_PA));
+                                        uint64_t *b0_mem = (uint64_t *)(wmem + (pa_b0 - PT_PA));
+                                        a0_mem[0] = 0x1111222233334444ull;
+                                        a0_mem[1] = 0x5555666677778888ull;
+                                        b0_mem[2] = 0x9999aaaabbbbccccull;
+                                        b0_mem[3] = 0xddddeeeeffff0001ull;
+                                        uint32_t prog82[] = {
+                                            0x39400002u, /* 0: ldrb w2, [x0]     (top-32KB 0x17fffedd7) */
+                                            0x39000403u, /* 1: strb w3, [x0, #1] (top-32KB write) */
+                                            0xf9400024u, /* 2: ldr x4, [x1, #0]  (OOL_GROUP lo==0, o->addr==x1, cold bkt_a) */
+                                            0xf9400425u, /* 3: ldr x5, [x1, #8] */
+                                            0xf9400906u, /* 4: ldr x6, [x8, #16] (OOL_GROUP lo==16, o->addr==HV_SCR0, cold bkt_b) */
+                                            0xf9400d07u, /* 5: ldr x7, [x8, #24] */
+                                            0xd503201fu, /* 6: nop (stop_pc) */
+                                        };
+                                        memcpy(wmem + (pa_c78 - PT_PA) + 0x900u, prog82, sizeof prog82);
+                                        wm.stats_interval = 1;
+                                        uint64_t tr0 = wm.stats.translations;
+                                        uint64_t rf0 = wm.stats.refills;
+                                        wcpu.pc = code78_va + 0x900u;
+                                        wcpu.x[0] = 0x17fffedd7ull;
+                                        wcpu.x[1] = bkt_a;
+                                        wcpu.x[8] = bkt_b;
+                                        wcpu.x[3] = 0x5au;
+                                        wcpu.x[4] = wcpu.x[5] = wcpu.x[6] = wcpu.x[7] = 0;
+                                        wm.stop_pc = code78_va + 0x918u;
+                                        hv_run(&wcpu);
+                                        uint64_t tr_used = wm.stats.translations - tr0;
+                                        uint64_t rf_used = wm.stats.refills - rf0;
+                                        wm.stats_interval = 0;
+                                        checks += 2;
+                                        if (wcpu.x[2] != 0xa5u || top_mem[0x2dd8u] != 0x5au ||
+                                            wcpu.x[4] != a0_mem[0] || wcpu.x[5] != a0_mem[1] ||
+                                            wcpu.x[6] != b0_mem[2] || wcpu.x[7] != b0_mem[3]) {
+                                            printf("  FAIL Wave 82.1 top-of-window / OOL_GROUP mismatch: x2=%llx m=%x x4=%llx x6=%llx\n",
+                                                   (unsigned long long)wcpu.x[2], top_mem[0x2dd8u],
+                                                   (unsigned long long)wcpu.x[4], (unsigned long long)wcpu.x[6]);
+                                            failures++;
+                                        }
+                                        if (tr_used != 1 || rf_used < 2) {
+                                            printf("  FAIL Wave 82.1 OOL_GROUP nogroup/refill check: tr=%llu rf=%llu (expected tr=1 rf>=2)\n",
+                                                   (unsigned long long)tr_used, (unsigned long long)rf_used);
+                                            failures++;
+                                        }
+                                    }
+                                }
+                                /* Wave 84 regression: HV_EL0_WINDOW=3 attaches swin-only cleanly (no win_pool),
+                                   discovers RO shared chunks via hv_swin_note_refill, and handles dynamic/TEST3 loads
+                                   and groups without emitting bogus put_win_check(..., 3). */
+                                {
+                                    int saved_k3 = hv_knob[HV_K_TEST3];
+                                    hv_knob[HV_K_EL0WINDOW] = 3;
+                                    hv_knob[HV_K_WIN2] = 0;
+                                    hv_knob[HV_K_GROUPS] = 1;
+                                    hv_knob[HV_K_COMPACT] = 1;
+                                    hv_window_pool_free(&wm);
+                                    hv_flush_blocks(&wm);
+                                    hv_tlb_flush(&wcpu);
+                                    checks += 2;
+                                    if (hv_window_reserve(&wm, 1) != 0 || !wm.swin || wm.win_pool != NULL ||
+                                        hv_window_attach(&wcpu) != 0) {
+                                        printf("  FAIL Wave 84 HV_EL0_WINDOW=3 reserve/attach failed\n");
+                                        failures++;
+                                    } else {
+                                        uint32_t prog84[] = {
+                                            0xf9400024u, /* 0: ldr x4, [x1, #0]  (dynamic EL0 group) */
+                                            0xf9400425u, /* 1: ldr x5, [x1, #8] */
+                                            0xd503201fu, /* 2: nop (stop_pc) */
+                                        };
+                                        memcpy(wmem + (pa_c78 - PT_PA) + 0x980u, prog84, sizeof prog84);
+                                        hv_knob[HV_K_TEST3] = 1;
+                                        wcpu.pc = code78_va + 0x980u;
+                                        wcpu.x[1] = bkt_a;
+                                        wcpu.x[4] = wcpu.x[5] = 0;
+                                        wm.stop_pc = code78_va + 0x988u;
+                                        hv_run(&wcpu);
+                                        hv_knob[HV_K_TEST3] = saved_k3;
+                                        uint64_t *a0_mem = (uint64_t *)(wmem + (pa_a0 - PT_PA));
+                                        if (wcpu.x[4] != a0_mem[0] || wcpu.x[5] != a0_mem[1]) {
+                                            printf("  FAIL Wave 84 HV_EL0_WINDOW=3 TEST3 load mismatch: x4=%llx x5=%llx\n",
+                                                   (unsigned long long)wcpu.x[4], (unsigned long long)wcpu.x[5]);
+                                            failures++;
+                                        }
+                                    }
+                                    /* Wave 84B regression: nuser_fills > HV_USER_FILLS overflow must clear shared_fills
+                                       and shared_kept_ttbr0 on hv_tlb_flush_user_switch (never leave stale tracking). */
+                                    int saved_sk = hv_knob[HV_K_SHAREDKEEP];
+                                    hv_knob[HV_K_SHAREDKEEP] = 1;
+                                    hv_knob[HV_K_EL0WINDOW] = 0;
+                                    hv_window_pool_free(&wm);
+                                    hv_tlb_flush(&wcpu);
+                                    wcpu.pc_state->shared_kept_ttbr0 = wcpu.ttbr0_el1;
+                                    wcpu.nshared_fills = 1;
+                                    wcpu.shared_fills[0] = 0;
+                                    wcpu.shared_chunks_used[0] = 1;
+                                    wcpu.nuser_fills = HV_USER_FILLS + 1;
+                                    hv_tlb_flush_user_switch(&wcpu);
+                                    checks++;
+                                    if (wcpu.nshared_fills != 0 || wcpu.shared_chunks_used[0] != 0 ||
+                                        wcpu.pc_state->shared_kept_ttbr0 != 0) {
+                                        printf("  FAIL Wave 84B overflow left stale shared_fills=%u chunks=%llx kept=%llx\n",
+                                               wcpu.nshared_fills, (unsigned long long)wcpu.shared_chunks_used[0],
+                                               (unsigned long long)wcpu.pc_state->shared_kept_ttbr0);
+                                        failures++;
+                                    }
+                                    hv_knob[HV_K_SHAREDKEEP] = saved_sk;
+                                }
                             }
 
                             hv_knob[HV_K_GROUPS] = 1;

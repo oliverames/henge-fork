@@ -57,6 +57,10 @@ struct MacSettingsView: View {
                     }
                     Text("Up to one per core: this \(Device.name) has \(Device.coreDescription ?? "\(Device.maxCPUs) cores"). Applies the next time a Mac starts, and to every Mac.")
                         .font(.system(size: 13)).foregroundStyle(Desk.dim)
+                    if cpus < 4 {
+                        Text("Fewer than 4 CPUs disables WebKit GPU DOM rendering on macOS 27.2, causing blank Safari pages.")
+                            .font(.system(size: 13)).foregroundStyle(.orange)
+                    }
                 }
                 .padding(.horizontal, 17)
                 .padding(.vertical, 10)

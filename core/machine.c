@@ -53,7 +53,7 @@ static void knobs_init(void) {
     if (!getenv("HV_RANGE_DROP")) hv_knob[HV_K_RANGEDROP] = 4096;
     if (!getenv("HV_PA_TPL")) hv_knob[HV_K_PATPL] = 1;
     if (!getenv("HV_SHARED_IJC")) hv_knob[HV_K_SHAREDIJC] = 1;
-    if (!getenv("HV_WIN2")) hv_knob[HV_K_WIN2] = 31;
+    if (!getenv("HV_WIN2")) hv_knob[HV_K_WIN2] = 0;
 }
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {
@@ -126,7 +126,7 @@ static int init_rest(HvMachine *m) {
     /* Keep dyld shared-region [6 GB, 14 GB) TLB entries live across process switches (deduped by shared_fill_seen). */
     hv_knob[HV_K_SHAREDKEEP] = getenv("HV_SHARED_KEEP") ? atoi(getenv("HV_SHARED_KEEP")) : 1;
     if (getenv("HV_EL0_WINDOW")) hv_knob[HV_K_EL0WINDOW] = atoi(getenv("HV_EL0_WINDOW"));
-    hv_knob[HV_K_WIN2] = getenv("HV_WIN2") ? atoi(getenv("HV_WIN2")) : 31;
+    hv_knob[HV_K_WIN2] = getenv("HV_WIN2") ? atoi(getenv("HV_WIN2")) : 0;
     if (getenv("HV_EL1_WINDOW")) hv_knob[HV_K_EL1WINDOW] = atoi(getenv("HV_EL1_WINDOW"));
     if (getenv("HV_SP_TLB")) hv_knob[HV_K_SPTLB] = atoi(getenv("HV_SP_TLB"));
     /* Sleep on TLBI ack waits via __ulock_wait instead of spinning: on a thermal-throttled iPhone,

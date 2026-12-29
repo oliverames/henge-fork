@@ -426,13 +426,13 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
            a PC already seen within 20 us of a TTBR0 change, i.e. the same instruction in xnu's switch path. */
         static _Thread_local uint32_t nth;
         int late = 0;
-        if (crm == 7 && hv_knob[HV_K_SWITCHFLUSH] >= 3 && since_switch >= 480 && since_switch < 4800) {
-            for (int i = 0; i < 4; i++)
+        if (crm == 7 && hv_knob[HV_K_SWITCHFLUSH] >= 3 && ((pc >> 55) & 1) && since_switch >= 480 && since_switch < 12000) {
+            for (int i = 0; i < 16; i++)
                 if (__atomic_load_n(&cpu->m->switch_flush_pc[i], __ATOMIC_RELAXED) == pc) late = 1;
         }
-        if (crm == 7 && hv_knob[HV_K_SWITCHFLUSH] >= 3 && since_switch < 480) {
+        if (crm == 7 && hv_knob[HV_K_SWITCHFLUSH] >= 3 && ((pc >> 55) & 1) && since_switch < 480) {
             int known = 0;
-            for (int i = 0; i < 4 && !known; i++) {
+            for (int i = 0; i < 16 && !known; i++) {
                 uint64_t have = __atomic_load_n(&cpu->m->switch_flush_pc[i], __ATOMIC_RELAXED), zero = 0;
                 if (have == pc) known = 1;
                 else if (!have && __atomic_compare_exchange_n(&cpu->m->switch_flush_pc[i], &zero, pc, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) known = 1;

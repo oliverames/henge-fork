@@ -293,11 +293,7 @@ uint64_t hv_vm_gpu_frames(void) {
 static int thermal_governor_enabled(void) {
     const char *env = getenv("HV_THERMAL_GOVERNOR");
     if (env && *env) return atoi(env) != 0;
-#if TARGET_OS_IPHONE
-    return 1;
-#else
     return 0;
-#endif
 }
 
 static int thermal_hz_div_for_state(int state) {
@@ -549,22 +545,22 @@ void hv_vm_prepare_cpu_thread(void) {
     pthread_sigmask(SIG_BLOCK, &set, NULL);
 }
 
-/* iOS parks default-QoS threads on efficiency cores readily; the guest's CPUs are what the user waits on.
-   On iOS with > 2 vCPUs, default ("asym") puts vCPUs 0-1 at USER_INITIATED (the 2 P-cores for foreground
-   UI/JS) and vCPUs 2+ at UTILITY (the E-cores for background macOS daemons) to reduce SoC heat and P-core
-   preemption. Explicit HV_QOS=ui|init|default overrides all vCPUs identically for A/B testing. */
+/* iOS parks default/utility-QoS threads on efficiency cores readily; the guest's CPUs are what the user
+   waits on, and guest XNU schedules foreground threads (like Safari WebContent) across all vCPUs symmetrically.
+   Default all vCPUs to USER_INTERACTIVE on iOS so 4-vCPU macOS never lands WebContent on an E-core; keep
+   HV_QOS=asym|init|default available via env for battery-saver or A/B testing. */
 void hv_vm_cpu_qos_index(uint32_t cpu_idx, int total_cpus) {
     hv_vm_prepare_cpu_thread();
     const char *q = getenv("HV_QOS");
 #if TARGET_OS_IPHONE
-    qos_class_t c = QOS_CLASS_USER_INITIATED;
-    if (!q || !*q || !strcmp(q, "asym")) {
-        if (total_cpus > 2 && cpu_idx >= 2) c = QOS_CLASS_UTILITY;
-    } else if (!strcmp(q, "ui")) {
+    qos_class_t c = QOS_CLASS_USER_INTERACTIVE;
+    if (q && !strcmp(q, "asym")) {
+        c = (total_cpus > 2 && cpu_idx >= 2) ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED;
+    } else if (q && !strcmp(q, "ui")) {
         c = QOS_CLASS_USER_INTERACTIVE;
-    } else if (!strcmp(q, "init")) {
+    } else if (q && !strcmp(q, "init")) {
         c = QOS_CLASS_USER_INITIATED;
-    } else if (!strcmp(q, "default")) {
+    } else if (q && !strcmp(q, "default")) {
         c = QOS_CLASS_DEFAULT;
     }
 #else

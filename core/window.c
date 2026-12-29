@@ -44,7 +44,7 @@
 #define WIN_SHARED_LO 0x180000000ull
 #define WIN_SHARED_CHUNKS 256u
 
-#define HV_WINDOW_POOL_MAX 16
+#define HV_WINDOW_POOL_MAX 32
 #define HV_WIN2_SLABS_MAX 12
 /* Non-canonical TTBR1-half host address (bit 55 set): guaranteed unmapped in host EL0 with 0 bytes of VA cost. */
 #define HV_WINDOW_DUMMY_BASE 0x0080000000000000ull
@@ -124,7 +124,7 @@ typedef struct HvKernelWindow {
     uint8_t *base;
     uint64_t lo;        /* aligned TTBR1 base VA when latched, or ~0ull when unlatched */
     uint64_t hi;        /* lo + size when latched, else 0 */
-    uint64_t size;      /* (1ull << shift) - WGUARD */
+    uint64_t size;      /* 1ull << shift */
     uint64_t cand_tag;
     uint32_t cand_cnt;
     uint32_t shift;
@@ -149,7 +149,7 @@ typedef struct HvSharedWindow {
     uint8_t *base;
     uint64_t va_lo;     /* WIN_SHARED_LO (6 GB) */
     uint64_t va_hi;     /* va_lo + size */
-    uint64_t size;      /* (8 GB) - WGUARD */
+    uint64_t size;      /* 8 GB */
     int lock;
     uint32_t n;
     uint32_t evict_cursor;
@@ -162,6 +162,10 @@ typedef struct HvSharedWindow {
     uint16_t chunk_pages[WIN_SHARED_CHUNKS]; /* live mapped page count per 32 MB L2 chunk */
     uint64_t seed_ttbr0[WIN_SHARED_CHUNKS];  /* first real TTBR0 base PA observed per chunk */
     uint64_t shared_l2[WIN_SHARED_CHUNKS];   /* canonical L2 descriptor per chunk */
+#define SWIN_OK_CACHE 64
+    uint64_t ok_seq[SWIN_OK_CACHE];          /* per-slot monotonic odd/even seqlock for lock-free reads */
+    uint64_t ok_ttbr0[SWIN_OK_CACHE];        /* lock-free per-TTBR0 eligibility cache for swin-only (w == NULL) */
+    uint64_t ok_gen[SWIN_OK_CACHE];          /* 0 = invalid, else ((gen + 1) << 1) | eligible */
     uint16_t live[MAXPAGES];
     struct {
         uint64_t va;
@@ -175,7 +179,7 @@ int hv_window_enabled(void) {
 }
 
 int hv_window_win2_shift(void) {
-    if (!hv_knob[HV_K_EL0WINDOW]) return 0;
+    if (hv_knob[HV_K_EL0WINDOW] < 2 || hv_knob[HV_K_EL0WINDOW] == 3) return 0;
     int s = hv_knob[HV_K_WIN2];
     return (s >= 30 && s <= 36) ? s : 0;
 }
@@ -253,11 +257,11 @@ static inline void sync_cpu_kwin(HvCpu *cpu, const HvKernelWindow *kw) {
 static int kwin_reserve(HvMachine *m) {
     int shift = hv_kwindow_shift();
     if (!shift || !m || m->kwin) return 0;
-    uint64_t size = (1ull << shift) - 2 * WGUARD;
+    uint64_t size = 1ull << shift;
     void *p = mmap(NULL, size + 2 * WGUARD, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) {
         fprintf(stderr, "henge: HV_EL1_WINDOW=%d (%llu GB) mmap failed; running without kernel window\n",
-                shift, (unsigned long long)((size + 2 * WGUARD) >> 30));
+                shift, (unsigned long long)(size >> 30));
         hv_knob[HV_K_EL1WINDOW] = 0;
         return -1;
     }
@@ -273,7 +277,7 @@ static int kwin_reserve(HvMachine *m) {
     kw->shift = (uint32_t)shift;
     m->kwin = kw;
     fprintf(stderr, "henge: kernel-memory window: 1 x %llu GB TTBR1 direct RAM\n",
-            (unsigned long long)((size + 2 * WGUARD) >> 30));
+            (unsigned long long)(size >> 30));
     return 0;
 }
 
@@ -385,14 +389,36 @@ static void swin_attach_for_ttbr0(HvCpu *cpu, HvWindow *w, uint64_t new_ttbr0) {
          __atomic_load_n(&sw->pending[2], __ATOMIC_RELAXED) |
          __atomic_load_n(&sw->pending[3], __ATOMIC_RELAXED)) != 0)
         sw_try_confirm_pending(cpu, sw, new_ttbr0);
+    uint64_t tbase = new_ttbr0 & 0x0000ffffffffffffull;
+    uint32_t cidx = (uint32_t)(((tbase >> 14) ^ (tbase >> 22)) & (SWIN_OK_CACHE - 1u));
     for (int tries = 0; tries < 2; tries++) {
         uint64_t g = __atomic_load_n(&sw->gen, __ATOMIC_ACQUIRE);
-        int ok;
+        int ok = -1;
         if (w && w->swin_ok_gen == g) {
             ok = w->swin_eligible;
-        } else {
+        } else if (!w && tbase) {
+            uint64_t s1 = __atomic_load_n(&sw->ok_seq[cidx], __ATOMIC_ACQUIRE);
+            if ((s1 & 1u) == 0 && s1 != 0) {
+                uint64_t ct = __atomic_load_n(&sw->ok_ttbr0[cidx], __ATOMIC_RELAXED);
+                uint64_t cg = __atomic_load_n(&sw->ok_gen[cidx], __ATOMIC_RELAXED);
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                if (__atomic_load_n(&sw->ok_seq[cidx], __ATOMIC_RELAXED) == s1 &&
+                    ct == tbase && (cg >> 1) == g + 1) {
+                    ok = (int)(cg & 1u);
+                }
+            }
+        }
+        if (ok < 0) {
             spin_lock(&sw->lock);
             ok = sw_ttbr0_matches_live_locked(cpu, sw, new_ttbr0, &g);
+            if (!w && tbase) {
+                uint64_t seq = __atomic_load_n(&sw->ok_seq[cidx], __ATOMIC_RELAXED);
+                __atomic_store_n(&sw->ok_seq[cidx], seq + 1, __ATOMIC_RELAXED);
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                __atomic_store_n(&sw->ok_ttbr0[cidx], tbase, __ATOMIC_RELAXED);
+                __atomic_store_n(&sw->ok_gen[cidx], ((g + 1) << 1) | (uint64_t)(ok != 0), __ATOMIC_RELAXED);
+                __atomic_store_n(&sw->ok_seq[cidx], seq + 2, __ATOMIC_RELEASE);
+            }
             spin_unlock(&sw->lock);
             if (w) {
                 w->swin_eligible = (uint8_t)ok;
@@ -408,15 +434,15 @@ static void swin_attach_for_ttbr0(HvCpu *cpu, HvWindow *w, uint64_t new_ttbr0) {
 
 static int swin_reserve(HvMachine *m) {
     if (!m || m->swin) return 0;
-    uint64_t size = (8ull << 30) - WGUARD;
-    void *p = mmap(NULL, size + WGUARD, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    uint64_t size = 8ull << 30;
+    void *p = mmap(NULL, size + 2 * WGUARD, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return -1;
     HvSharedWindow *sw = calloc(1, sizeof *sw);
     if (!sw) {
-        munmap(p, size + WGUARD);
+        munmap(p, size + 2 * WGUARD);
         return -1;
     }
-    sw->base = p;
+    sw->base = (uint8_t *)p + WGUARD;
     sw->va_lo = WIN_SHARED_LO;
     sw->va_hi = WIN_SHARED_LO + size;
     sw->size = size;
@@ -429,7 +455,7 @@ static void swin_free(HvMachine *m) {
     if (!m || !m->swin) return;
     HvSharedWindow *sw = m->swin;
     m->swin = NULL;
-    munmap(sw->base, sw->size + WGUARD);
+    munmap(sw->base - WGUARD, sw->size + 2 * WGUARD);
     free(sw);
 }
 
@@ -1094,37 +1120,38 @@ static void drop_range_locked(HvWindow *w, uint64_t va, uint64_t len) {
 }
 
 static int window_layout(int mode, uint64_t *va_lo, uint64_t *size) {
-    /* Carve symmetric lower+upper WGUARD (64 KB total) out of each exact GB/power-of-two reservation
-       so mmap(size + 2*WGUARD) stays an exact power-of-two/GB multiple while guarding both negative
-       and positive intra-block offsets up to +-16 KB around any proven base pointer. */
+    /* Return the full usable guest span covered by put_win_check(); callers reserve
+       size + 2*WGUARD with base = p + WGUARD so both [-WGUARD, 0) and [size, size+WGUARD)
+       are PROT_NONE guard zones and the top 32 KB of the window (e.g. macOS stacks near 6 GB)
+       maps cleanly instead of overflowing past the mmap reservation. */
     if (mode == 2) {
-        *va_lo = 1ull << 32;              /* 4 GB: skips unmapped __PAGEZERO */
-        *size = (1ull << 31) - 2 * WGUARD; /* 2 GB reservation: [4 GB, 6 GB - 64 KB) + global 8 GB RO swin */
+        *va_lo = 1ull << 32; /* 4 GB: skips unmapped __PAGEZERO */
+        *size = 1ull << 31;  /* full 2 GB: [4 GB, 6 GB) + global 8 GB RO swin */
         return 1;
     }
     if (mode == 4) {
         *va_lo = 1ull << 32;
-        *size = (1ull << 32) - 2 * WGUARD; /* 4 GB reservation: [4 GB, 8 GB - 64 KB) */
+        *size = 1ull << 32; /* full 4 GB: [4 GB, 8 GB) */
         return 1;
     }
     if (mode == 8) {
         *va_lo = 1ull << 32;
-        *size = (2ull << 32) - 2 * WGUARD; /* 8 GB reservation: [4 GB, 12 GB - 64 KB) */
+        *size = 2ull << 32; /* full 8 GB: [4 GB, 12 GB) */
         return 1;
     }
     if (mode == 16) {
         *va_lo = 1ull << 32;
-        *size = (4ull << 32) - 2 * WGUARD; /* 16 GB reservation: [4 GB, 20 GB - 64 KB) */
+        *size = 4ull << 32; /* full 16 GB: [4 GB, 20 GB) */
         return 1;
     }
     if (mode == 12) {
         *va_lo = 0;
-        *size = (3ull << 32) - 2 * WGUARD; /* 12 GB reservation: [0, 12 GB - 64 KB) */
+        *size = 3ull << 32; /* full 12 GB: [0, 12 GB) */
         return 1;
     }
     if (mode >= 30 && mode <= 40) {
         *va_lo = 0;
-        *size = (1ull << mode) - 2 * WGUARD;
+        *size = 1ull << mode;
         return 1;
     }
     return 0;
@@ -1138,11 +1165,10 @@ static int pool_target_count(uint64_t va_lo, uint64_t size, int ncpus) {
         if (v > HV_WINDOW_POOL_MAX) v = HV_WINDOW_POOL_MAX;
         return v;
     }
-    uint64_t total_sz = size + 2 * WGUARD;
-    int want = (int)(HV_WINDOW_DEFAULT_VA_BUDGET / total_sz);
+    int want = (int)(HV_WINDOW_DEFAULT_VA_BUDGET / size);
     if (want < 1) want = 1;
     if (want > HV_WINDOW_POOL_MAX) want = HV_WINDOW_POOL_MAX;
-    if (va_lo == 0 && total_sz <= (4ull << 30)) {
+    if (va_lo == 0 && size <= (4ull << 30)) {
         int cap = ncpus > 4 ? ncpus : 4;
         if (want > cap) want = cap;
     }
@@ -1154,10 +1180,22 @@ int hv_window_reserve(HvMachine *m, int ncpus) {
     kwin_reserve(m);
     int mode = hv_window_enabled();
     if (!mode) return 0;
+    if (mode == 1 || mode == 3) {
+        if (m->swin) return 0;
+        if (swin_reserve(m) != 0) {
+            fprintf(stderr, "henge: HV_EL0_WINDOW=%d global 8 GB swin mmap failed; running without windows\n", mode);
+            hv_knob[HV_K_EL0WINDOW] = 0;
+            return -1;
+        }
+        hv_knob[HV_K_WIN2] = 0;
+        fprintf(stderr, "henge: user-memory shared window%s: 1 x 8 GB RO swin [6 GB, 14 GB) (8 GB total VA)\n",
+                mode == 3 ? " (const-VA RO only)" : " only");
+        return 0;
+    }
     if (m->win_pool) return 0;
     uint64_t va_lo = 0, size = 0;
     if (!window_layout(mode, &va_lo, &size)) {
-        fprintf(stderr, "henge: unsupported HV_EL0_WINDOW=%d (expected 2, 4, 8, 16, 12, or 30..40); running without windows\n", mode);
+        fprintf(stderr, "henge: unsupported HV_EL0_WINDOW=%d (expected 1, 2, 3, 4, 8, 16, 12, or 30..40); running without windows\n", mode);
         hv_knob[HV_K_EL0WINDOW] = 0;
         return -1;
     }
@@ -1178,15 +1216,14 @@ retry_mode:;
     /* Hold a temporary VA headroom guard while reserving windows so Metal/iOS allocators never starve.
        Guest RAM is already mapped before hv_window_reserve, so 4 GB headroom lets iPhone Duo's
        extended-VA map fit 3 x 16 GB or 5-6 x 8 GB windows safely alongside Metal. */
-    uint64_t total_sz = size + 2 * WGUARD;
-    uint64_t headroom = total_sz >= (32ull << 30) ? (8ull << 30) : total_sz >= (8ull << 30) ? (4ull << 30) : (2ull << 30);
+    uint64_t headroom = size >= (32ull << 30) ? (8ull << 30) : size >= (8ull << 30) ? (4ull << 30) : (2ull << 30);
     void *guard = mmap(NULL, headroom, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (guard == MAP_FAILED && headroom > (2ull << 30)) {
         headroom = 2ull << 30;
         guard = mmap(NULL, headroom, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     }
     int win2_shift = hv_window_win2_shift();
-    uint64_t win2_sz = win2_shift ? ((1ull << win2_shift) - WGUARD) : 0;
+    uint64_t win2_sz = win2_shift ? (1ull << win2_shift) : 0;
     const char *pool_env = getenv("HV_EL0_WINDOW_POOL");
     int primary_want = want;
     /* Leave room for decoupled win2 slabs when HV_EL0_WINDOW=2 + HV_WIN2 are both enabled on tight VA maps. */
@@ -1230,7 +1267,7 @@ retry_mode:;
             goto retry_mode;
         }
         fprintf(stderr, "henge: only %d x %llu GB window fit for %d CPUs; running without windows\n",
-                got, (unsigned long long)((size + 2 * WGUARD) >> 30), min_win);
+                got, (unsigned long long)(size >> 30), min_win);
         swin_free(m);
         free(pool);
         hv_knob[HV_K_EL0WINDOW] = 0;
@@ -1238,8 +1275,8 @@ retry_mode:;
     }
     /* Reserve decoupled win2 slabs after primary windows while holding the headroom guard. */
     if (win2_shift) {
-        uint64_t slab_total_sz = win2_sz + WGUARD;
-        int va_cap = (int)(HV_WINDOW_DEFAULT_VA_BUDGET / slab_total_sz);
+        uint64_t slab_total_sz = win2_sz + 2 * WGUARD;
+        int va_cap = (int)(HV_WINDOW_DEFAULT_VA_BUDGET / win2_sz);
         if (va_cap < 2) va_cap = 2;
         int want_slabs = pool->nwin < HV_WIN2_SLABS_MAX ? pool->nwin : HV_WIN2_SLABS_MAX;
         if (want_slabs < 2) want_slabs = 2;
@@ -1252,7 +1289,7 @@ retry_mode:;
                 free(s);
                 break;
             }
-            s->base = p2;
+            s->base = (uint8_t *)p2 + WGUARD;
             s->lo = ~0ull;
             s->size = win2_sz;
             s->shift = (uint32_t)win2_shift;
@@ -1263,14 +1300,14 @@ retry_mode:;
     if (pool->nslabs == 0 && win2_shift) hv_knob[HV_K_WIN2] = 0;
     pool->win2_shift = pool->nslabs ? (uint32_t)win2_shift : 0;
     m->win_pool = pool;
-    uint64_t tot_va = (uint64_t)pool->nwin * (size + 2 * WGUARD) + (uint64_t)pool->nslabs * (win2_sz + WGUARD) +
-                      (m->swin ? (m->swin->size + WGUARD) : 0);
+    uint64_t tot_va = (uint64_t)pool->nwin * (size + 2 * WGUARD) + (uint64_t)pool->nslabs * (win2_sz + 2 * WGUARD) +
+                      (m->swin ? (m->swin->size + 2 * WGUARD) : 0);
     fprintf(stderr, "henge: user-memory window pool: %d x %llu GB [%llu GB, %llu GB)",
-            pool->nwin, (unsigned long long)((size + 2 * WGUARD) >> 30), (unsigned long long)(va_lo >> 30),
-            (unsigned long long)((va_lo + size + 2 * WGUARD) >> 30));
+            pool->nwin, (unsigned long long)(size >> 30), (unsigned long long)(va_lo >> 30),
+            (unsigned long long)((va_lo + size) >> 30));
     if (m->swin) fprintf(stderr, " + 1 x 8 GB RO swin [6 GB, 14 GB)");
     if (pool->nslabs)
-        fprintf(stderr, " + %d x %llu GB win2 slabs", pool->nslabs, (unsigned long long)((win2_sz + WGUARD) >> 30));
+        fprintf(stderr, " + %d x %llu GB win2 slabs", pool->nslabs, (unsigned long long)(win2_sz >> 30));
     fprintf(stderr, " (%llu GB total VA)\n", (unsigned long long)(tot_va >> 30));
     return 0;
 }
@@ -1286,7 +1323,7 @@ void hv_window_pool_free(HvMachine *m) {
     for (int i = 0; i < pool->nslabs; i++) {
         HvWin2Slab *s = pool->slabs[i];
         if (!s) continue;
-        munmap(s->base, s->size + WGUARD);
+        munmap(s->base - WGUARD, s->size + 2 * WGUARD);
         free(s);
     }
     for (int i = 0; i < pool->nwin; i++) {
@@ -1307,7 +1344,15 @@ int hv_window_attach(HvCpu *cpu) {
     HvMachine *m = cpu->m;
     if (hv_kwindow_shift() && !m->kwin) kwin_reserve(m);
     sync_cpu_kwin(cpu, m->kwin);
-    if (!hv_window_enabled()) return 0;
+    int mode = hv_window_enabled();
+    if (!mode) return 0;
+    if (mode == 1 || mode == 3) {
+        if (!m->swin && hv_window_reserve(m, m->ncpus > 0 ? m->ncpus : 1) != 0) return -1;
+        cpu->win_base = 0;
+        sync_cpu_win2(cpu, NULL);
+        swin_attach_for_ttbr0(cpu, NULL, cpu->ttbr0_el1);
+        return 0;
+    }
     if (!m->win_pool) {
         /* Tests skip hv_window_reserve: lazily create a pool sized for this machine. */
         if (hv_window_reserve(m, m->ncpus > 0 ? m->ncpus : 1) != 0) return -1;
@@ -1380,7 +1425,7 @@ HV_PRESERVE_MOST void hv_window_note_hi_refill(HvCpu *cpu, uint64_t va) {
     uint64_t tag = va >> shift;
     uint64_t lo = tag << shift;
     if (lo < (1ull << 36)) return; /* stay in [64 GB, ...) heap space, never overlap primary/dyld */
-    if (lo < w->va_lo + w->size + 2 * WGUARD && lo + bsz > w->va_lo) return;
+    if (lo < w->va_lo + w->size && lo + bsz > w->va_lo) return;
     /* Skip 2 GB regions blacklisted by the SIGBUS-storm circuit breaker (e.g. UXN=0 JIT or RO-write pages). */
     for (int b = 0; b < 4; b++)
         if (__atomic_load_n(&w->win2_bad_tags[b], __ATOMIC_ACQUIRE) == tag) return;
@@ -1627,6 +1672,16 @@ uint64_t hv_kwindow_latched_tag(const HvMachine *m) {
     return lo == ~0ull ? ~0ull : (lo >> kw->shift);
 }
 
+int hv_swin_chunk_confirmed(const HvMachine *m, uint64_t va) {
+    const HvSharedWindow *sw = m ? m->swin : NULL;
+    if (!sw || !sw->base || va < sw->va_lo || va >= sw->va_hi) return 0;
+    uint32_t ch = (uint32_t)((va - sw->va_lo) >> 25);
+    if (ch >= WIN_SHARED_CHUNKS) return 0;
+    uint64_t bit = 1ull << (ch & 63u);
+    return (__atomic_load_n(&sw->confirmed[ch >> 6], __ATOMIC_RELAXED) & bit) != 0 &&
+           (__atomic_load_n(&sw->rw_chunks[ch >> 6], __ATOMIC_RELAXED) & bit) == 0;
+}
+
 int hv_kwindow_try_drop_fast(HvCpu *cpu, uint64_t va, uint64_t len) {
     HvKernelWindow *kw = (cpu && cpu->m) ? cpu->m->kwin : NULL;
     if (!kw || !len) return 1;
@@ -1733,7 +1788,13 @@ void hv_kwindow_drop_range(HvCpu *cpu, uint64_t va, uint64_t len) {
    state if eviction requires mmap unmaps (caller falls back to full helper). */
 int hv_window_switch_fast(HvCpu *cpu, uint64_t new_ttbr0, int new_is_real) {
     HvWindowPool *pool = (cpu && cpu->m && cpu->pc_state) ? cpu->m->win_pool : NULL;
-    if (!pool) return 1;
+    if (!pool) {
+        if (cpu && cpu->m && cpu->m->swin) {
+            if (!new_is_real) sync_cpu_swin(cpu, cpu->m->swin, 0);
+            else swin_attach_for_ttbr0(cpu, NULL, new_ttbr0);
+        }
+        return 1;
+    }
     HvMachine *m = cpu->m;
     pool_lock(pool);
     HvWindow *cur = cpu->pc_state->win;
@@ -1946,7 +2007,13 @@ void hv_window_switch(HvCpu *cpu, uint64_t old_ttbr0, uint64_t new_ttbr0, int ne
                       uint64_t keep_src_ttbr0, uint64_t keep_lo, const uint64_t *keep_mask, uint32_t nchunks) {
     (void)old_ttbr0;
     HvWindowPool *pool = (cpu && cpu->m && cpu->pc_state) ? cpu->m->win_pool : NULL;
-    if (!pool) return;
+    if (!pool) {
+        if (cpu && cpu->m && cpu->m->swin) {
+            if (!new_is_real) sync_cpu_swin(cpu, cpu->m->swin, 0);
+            else swin_attach_for_ttbr0(cpu, NULL, new_ttbr0);
+        }
+        return;
+    }
     HvMachine *m = cpu->m;
     pool_lock(pool);
     HvWindow *cur = cpu->pc_state->win;
@@ -3030,7 +3097,7 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
     uint64_t addr = (uint64_t)(uintptr_t)info->si_addr;
     if (m->kwin && addr - (uint64_t)(uintptr_t)(m->kwin->base - WGUARD) < m->kwin->size + 2 * WGUARD)
         return kwin_signal(m, cpu, m->kwin, addr, uc, tlb_path);
-    if (m->swin && addr - (uint64_t)(uintptr_t)m->swin->base < m->swin->size + WGUARD)
+    if (m->swin && addr - (uint64_t)(uintptr_t)(m->swin->base - WGUARD) < m->swin->size + 2 * WGUARD)
         return swin_signal(m, cpu, m->swin, addr, uc, tlb_path);
     if (m->swin && __atomic_load_n(&cpu->swin_base, __ATOMIC_RELAXED) == HV_WINDOW_DUMMY_BASE &&
         addr >= HV_WINDOW_DUMMY_BASE && addr - HV_WINDOW_DUMMY_BASE < (1ull << 48)) {
@@ -3052,7 +3119,7 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
     if (wcheck >= w->size + 2 * WGUARD) {
         for (int k = 0; k < 2; k++) {
             HvWin2Slab *s = __atomic_load_n(&w->win2[k], __ATOMIC_ACQUIRE);
-            if (s && addr - (uint64_t)(uintptr_t)s->base < s->size + WGUARD)
+            if (s && addr - (uint64_t)(uintptr_t)(s->base - WGUARD) < s->size + 2 * WGUARD)
                 return slab_signal(m, cpu, w, s, addr, uc, tlb_path);
         }
         return 0;

@@ -435,6 +435,7 @@ enum {
     HV_EXIT_HALT,        /* PSCI off, or a test asked to stop */
     HV_EXIT_FLUSH,       /* translated code was invalidated (IC, self-modifying code) */
     HV_EXIT_FAULT_LOOP,  /* fetching the exception vector itself faulted: the guest is dead */
+    HV_EXIT_NOGROUP,     /* rare page-crossing/faulting memory group: run once via HV_BLOCK_NOGROUP */
 };
 
 /* PSTATE bits as laid out in SPSR. */
@@ -457,10 +458,10 @@ static inline int hv_tlb_table(const HvCpu *cpu, int el) {
    the line holds those of four neighbouring pages. Changed only during a stop-the-world flush, which empties every TLB
    (dispatch.c), and translated code is emitted for the layout in force (put_tlb_slot). */
 extern int hv_tlb_tmajor;
-/* In table-major layout, place table 2 (EL1 PAN=1, the hottest SW-TLB table when HV_EL0_WINDOW handles EL0)
-   at physical slot 0 right below HV_HOST_CPU so EL1 PAN=1 lookups skip `sub T, base, #0x80000`. */
+/* Keep table 0 (EL0, ~67% of Speedometer 3.0 JIT samples) at physical slot 0 right below HV_HOST_CPU
+   so EL0 SW-TLB lookups skip `sub T, base, #0x80000` (eliminating 1.28% JIT samples + 1 cycle latency). */
 static inline int hv_tlb_phys_table(int table) {
-    return (table & 1) ? table : (table ^ 2);
+    return table;
 }
 static inline uint32_t hv_tlb_code(uint32_t slot, int table) {
     return hv_tlb_tmajor ? (uint32_t)hv_tlb_phys_table(table) << HV_TLB_BITS | slot : slot << 2 | (uint32_t)table;

@@ -493,7 +493,10 @@ void hv_tlb_flush(HvCpu *cpu) {
         cpu->pc_state->wc_seen_gen[1] = g1;
     }
     sp_tlb_clear_all(cpu);
-    if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->shared_ttbr0, 0, __ATOMIC_RELEASE);
+    if (cpu->pc_state) {
+        __atomic_store_n(&cpu->pc_state->shared_ttbr0, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&cpu->pc_state->shared_kept_ttbr0, 0, __ATOMIC_RELEASE);
+    }
     if (cpu->m) cpu->m->stats.reset_why[0]++;
     hv_ijc_reset(cpu, 0); /* mappings changed: branch targets cached by VA are no longer trusted */
     hv_ijc_reset(cpu, 1);
@@ -813,23 +816,36 @@ static void tlb_flush_user_slots_impl(HvCpu *cpu, int keep_shared_ijc) {
         cpu->ijc_shared_salt = 0;
         if (cpu->pc_state) cpu->pc_state->shared_ijc_seed_ttbr0 = 0;
     }
-    if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->shared_ttbr0, 0, __ATOMIC_RELEASE);
+    /* On XNU's post-TTBR0 local TLBI VMALLE1 (keep_shared_ijc==1), preserve verified shared-dyld TLB
+       entries when HV_SHARED_KEEP is active, user/shared fill lists did not overflow, and
+       shared_kept_ttbr0 matches the current ttbr0_el1 from the immediately preceding switch. */
     uint32_t n = cpu->nuser_fills, ns = cpu->nshared_fills;
+    int keep_shared_tlb = keep_shared_ijc && hv_knob[HV_K_SHAREDKEEP] && cpu->pc_state &&
+                          cpu->ttbr0_el1 && n <= HV_USER_FILLS && ns <= HV_SHARED_FILLS &&
+                          __atomic_load_n(&cpu->pc_state->shared_kept_ttbr0, __ATOMIC_ACQUIRE) == cpu->ttbr0_el1;
+    if (!keep_shared_tlb && cpu->pc_state) {
+        __atomic_store_n(&cpu->pc_state->shared_ttbr0, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&cpu->pc_state->shared_kept_ttbr0, 0, __ATOMIC_RELEASE);
+    }
     cpu->nuser_fills = 0;
     user_fill_clear_list(cpu, n);
-    cpu->nshared_fills = 0;
-    shared_fill_clear_list(cpu, ns);
-    for (int w = 0; w < 4; w++) cpu->shared_chunks_used[w] = 0;
-    if (n <= HV_USER_FILLS && ns <= HV_SHARED_FILLS) {
+    if (!keep_shared_tlb) {
+        cpu->nshared_fills = 0;
+        shared_fill_clear_list(cpu, ns);
+        for (int w = 0; w < 4; w++) cpu->shared_chunks_used[w] = 0;
+    }
+    if (n <= HV_USER_FILLS && (keep_shared_tlb || ns <= HV_SHARED_FILLS)) {
         for (uint32_t k = 0; k < n; k++) {
             uint16_t code = cpu->user_fills[k];
             HvTlbEntry *e = hv_tlb_at(cpu, code);
             if (!hv_tlb_is_none(e->tag) && !((entry_va(e, hv_tlb_table_of(code)) >> 55) & 1)) tlb_empty(cpu, e); /* the slot may hold a kernel page by now */
         }
-        for (uint32_t k = 0; k < ns; k++) {
-            uint16_t code = cpu->shared_fills[k];
-            HvTlbEntry *e = hv_tlb_at(cpu, code);
-            if (!hv_tlb_is_none(e->tag) && !((entry_va(e, hv_tlb_table_of(code)) >> 55) & 1)) tlb_empty(cpu, e);
+        if (!keep_shared_tlb) {
+            for (uint32_t k = 0; k < ns; k++) {
+                uint16_t code = cpu->shared_fills[k];
+                HvTlbEntry *e = hv_tlb_at(cpu, code);
+                if (!hv_tlb_is_none(e->tag) && !((entry_va(e, hv_tlb_table_of(code)) >> 55) & 1)) tlb_empty(cpu, e);
+            }
         }
         return;
     }
@@ -877,7 +893,10 @@ void hv_tlb_flush_user_range_asid(HvCpu *cpu, uint64_t va, uint64_t len, int asi
     uint64_t lo = va & 0x00ffffffffffffffull;
     int hits_shared = !len || lo + len < lo ||
                       (lo < SHARED_LO + ((uint64_t)SHARED_CHUNKS << 25) && lo + len > SHARED_LO);
-    if (cpu->pc_state && hits_shared) __atomic_store_n(&cpu->pc_state->shared_ttbr0, 0, __ATOMIC_RELEASE);
+    if (cpu->pc_state && hits_shared) {
+        __atomic_store_n(&cpu->pc_state->shared_ttbr0, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&cpu->pc_state->shared_kept_ttbr0, 0, __ATOMIC_RELEASE);
+    }
     uint32_t n = cpu->nuser_fills, ns = cpu->nshared_fills;
     if (n > HV_USER_FILLS || ns > HV_SHARED_FILLS) {
         tlb_flush_user_slots(cpu);
@@ -1215,6 +1234,9 @@ static void tlb_flush_asid_impl(HvCpu *cpu, uint16_t asid, int drop_win) {
             uint64_t st = __atomic_load_n(&cpu->pc_state->shared_ttbr0, __ATOMIC_ACQUIRE);
             if (st && (uint16_t)(st >> 48) == asid)
                 __atomic_compare_exchange_n(&cpu->pc_state->shared_ttbr0, &st, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+            uint64_t sk = __atomic_load_n(&cpu->pc_state->shared_kept_ttbr0, __ATOMIC_ACQUIRE);
+            if (sk && (uint16_t)(sk >> 48) == asid)
+                __atomic_compare_exchange_n(&cpu->pc_state->shared_kept_ttbr0, &sk, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
         }
     }
     hv_tlb_stash_drop(cpu, (int)asid);
@@ -1672,6 +1694,9 @@ int hv_tlbi_drop_remote_asid(HvCpu *target, uint16_t asid) {
                the walk_seq bracket so the next tlb_switch_user_impl drops held shared entries. */
             __atomic_compare_exchange_n(&p->shared_ttbr0, &st, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
         }
+        uint64_t sk = __atomic_load_n(&p->shared_kept_ttbr0, __ATOMIC_ACQUIRE);
+        if (sk && (uint16_t)(sk >> 48) == asid)
+            __atomic_compare_exchange_n(&p->shared_kept_ttbr0, &sk, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
     }
     stash_drop(p, (int)asid);
     __atomic_store_n(&target->asid_cid[asid], 0, __ATOMIC_RELEASE);
@@ -2054,7 +2079,7 @@ HV_PRESERVE_MOST int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
             if (b != cpu->win2_tag && b != cpu->win2b_tag) hv_window_note_hi_refill(cpu, va);
         }
     }
-    if (!el && va - 0x180000000ull < (8ull << 30) && hv_window_enabled() == 2)
+    if (!el && va - 0x180000000ull < (8ull << 30) && hv_window_has_swin(hv_window_enabled()))
         hv_swin_note_refill(cpu, va, w.w);
     if (el == 1 && ((va >> 55) & 1) && !w.el0_acc && cpu->kwin_tag == ~0ull && hv_kwindow_shift())
         hv_kwindow_note_refill(cpu, va);
@@ -3199,14 +3224,14 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             if (asid >= 0 && now != ~0ull) {
                 uint64_t since_switch = now - cpu->ttbr0_changed_at;
                 int late = 0;
-                if (since_switch >= 480 && since_switch < 4800) {
-                    for (int i = 0; i < 4; i++)
+                if (since_switch >= 480 && since_switch < 12000) {
+                    for (int i = 0; i < 16; i++)
                         if (__atomic_load_n(&m->switch_flush_pc[i], __ATOMIC_RELAXED) == info->pc) late = 1;
                 }
                 if (since_switch < 480 || late) {
                     if (since_switch < 480) {
                         int known = 0;
-                        for (int i = 0; i < 4 && !known; i++) {
+                        for (int i = 0; i < 16 && !known; i++) {
                             uint64_t have = __atomic_load_n(&m->switch_flush_pc[i], __ATOMIC_RELAXED), zero = 0;
                             if (have == info->pc) known = 1;
                             else if (!have && __atomic_compare_exchange_n(&m->switch_flush_pc[i], &zero, info->pc, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) known = 1;
@@ -4060,6 +4085,7 @@ static void tlb_switch_user_impl(HvCpu *cpu, uint64_t old, uint64_t now, int win
     } else {
         __atomic_store_n(&p->shared_ttbr0, 0, __ATOMIC_RELEASE);
     }
+    __atomic_store_n(&p->shared_kept_ttbr0, keeping ? now : 0, __ATOMIC_RELEASE);
     if (hv_knob[HV_K_SHAREDIJC])
         shared_ijc_on_switch(cpu, old, to_l2, ao_chk, tn_l2, an_chk, keeping ? keep : NULL);
     else
@@ -4138,7 +4164,12 @@ static void tlb_switch_user_impl(HvCpu *cpu, uint64_t old, uint64_t now, int win
         }
         /* Restore stashed entries inside walk_begin(HV_WALK_ANY) .. walk_end: any CPU setting
            code_pages[pg] = 1 waits for walk_seq to finish before protecting TLBs, so checking
-           code_pages[pg] here with no extra fence guarantees code pages are never restored writable. */
+           code_pages[pg] here with no extra fence guarantees code pages are never restored writable.
+           Stashed RW entries already recorded their slot in ram->wr_slot[pg] (never cleared) and
+           p->write_bloom (only cleared when stashes are dropped), and walk_end() provides SEQ_CST. */
+        HvRam *mram = m->main_ram;
+        uintptr_t mhost = mram ? (uintptr_t)mram->host : 0;
+        uint64_t msize = mram ? mram->size : 0;
         for (uint32_t j = 0; j < r->n; j++) {
             const HvTlbEntry *from = &r->ent[j];
             if (hv_tlb_is_none(from->tag))
@@ -4147,19 +4178,19 @@ static void tlb_switch_user_impl(HvCpu *cpu, uint64_t old, uint64_t now, int win
             int table = hv_tlb_table_of(scode);
             HvTlbEntry ent = *from;
             if (table < 3 && hv_tlb_is_rw(ent.tag)) {
-                const uint8_t *host = (const uint8_t *)(uintptr_t)(hv_tlb_tag_va(ent.tag) + (uint64_t)ent.addend);
-                HvRam *ram = ram_of_host(m, host);
+                uintptr_t haddr = (uintptr_t)(hv_tlb_tag_va(ent.tag) + (uint64_t)ent.addend);
+                HvRam *ram = (mram && (uint64_t)(haddr - mhost) < msize) ? mram : ram_of_host(m, (const uint8_t *)haddr);
                 if (!ram || ram->readonly) {
                     ent.tag &= ~1ull;
                 } else {
-                    uint64_t pg = (uint64_t)(host - ram->host) >> HV_TLB_PAGE_BITS;
+                    uint64_t pg = (uint64_t)(haddr - (uintptr_t)ram->host) >> HV_TLB_PAGE_BITS;
                     if (__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) ent.tag &= ~1ull;
-                    else write_bloom_set(p, pg), wr_slot_note(ram, pg, hv_tlb_tmajor ? (uint32_t)(scode & (HV_TLB_SIZE - 1u)) : (uint32_t)(scode >> 2));
+                    else write_bloom_set(p, pg);
                 }
             }
             HvTlbEntry *e = hv_tlb_at(cpu, scode);
             __atomic_store_n(&e->addend, ent.addend, __ATOMIC_RELAXED);
-            __atomic_store_n(&e->tag, ent.tag, __ATOMIC_RELEASE);
+            __atomic_store_n(&e->tag, ent.tag, __ATOMIC_RELAXED);
             note_user_fill(cpu, entry_va(&ent, table), scode);
         }
         if (m->stats_interval) m->stats.stash_hits++;
