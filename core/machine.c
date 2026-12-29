@@ -121,7 +121,8 @@ static int init_rest(HvMachine *m) {
     /* So the tests can run the translator these ways too (the iOS and --phone paths read them in knobs_init). */
     if (getenv("HV_SUPERBLOCKS")) hv_knob[HV_K_SUPERBLOCKS] = atoi(getenv("HV_SUPERBLOCKS"));
     if (getenv("HV_JIT_SEGMENTS")) hv_knob[HV_K_JITSEGS] = atoi(getenv("HV_JIT_SEGMENTS"));
-    if (getenv("HV_SHARED_KEEP")) hv_knob[HV_K_SHAREDKEEP] = atoi(getenv("HV_SHARED_KEEP"));
+    /* Keep dyld shared-region [6 GB, 14 GB) TLB entries live across process switches (deduped by shared_fill_seen). */
+    hv_knob[HV_K_SHAREDKEEP] = getenv("HV_SHARED_KEEP") ? atoi(getenv("HV_SHARED_KEEP")) : 1;
     if (getenv("HV_EL0_WINDOW")) hv_knob[HV_K_EL0WINDOW] = atoi(getenv("HV_EL0_WINDOW"));
     if (getenv("HV_SP_TLB")) hv_knob[HV_K_SPTLB] = atoi(getenv("HV_SP_TLB"));
     /* Sleep on TLBI ack waits via __ulock_wait instead of spinning: on a thermal-throttled iPhone,

@@ -323,8 +323,9 @@ int hv_window_reserve(HvMachine *m, int ncpus) {
     pool->va_lo = va_lo;
     pool->size = size;
     int want = pool_target_count(size, ncpus);
-    /* Hold a temporary VA headroom guard while reserving windows so Metal/iOS allocators never starve. */
-    uint64_t headroom = size >= (32ull << 30) ? (8ull << 30) : size >= (8ull << 30) ? (12ull << 30) : (2ull << 30);
+    /* Hold a temporary VA headroom guard while reserving windows so Metal/iOS allocators never starve.
+       6 GB lets iPhone Duo's split 40+20+16.5 GB extended-VA map fit 3 x 16 GB or 6-7 x 8 GB windows. */
+    uint64_t headroom = size >= (32ull << 30) ? (8ull << 30) : size >= (8ull << 30) ? (6ull << 30) : (2ull << 30);
     void *guard = mmap(NULL, headroom, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (guard == MAP_FAILED && headroom > (2ull << 30)) {
         headroom = 2ull << 30;
@@ -774,6 +775,58 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                     run++;
                 }
                 if (map_run_locked(m, w, va, host0, run, rw) == 0) {
+                    done = 1;
+                    mapped_pages = run;
+                    /* Non-contiguous 128 KB cluster prefaulting: XNU allocates 16 KB user RAM pages
+                       non-contiguously so contiguous runs usually stop at 1 page. Amortize the expensive
+                       Darwin SIGBUS trap by mapping already-valid neighbor pages in the same 128 KB
+                       aligned cluster (up to 8 pages) with direct vm_remap calls under win_lock(w). */
+                    if (run < 4 && w->n + 8 < MAXPAGES) {
+                        uint64_t cl_base = va & ~(128ull * 1024 - 1);
+                        uint64_t cl_lo = cl_base < w->va_lo ? w->va_lo : cl_base;
+                        uint64_t cl_hi = cl_base + 128ull * 1024;
+                        if (cl_hi > w->va_hi) cl_hi = w->va_hi;
+                        uint64_t skip_end = va + (uint64_t)run * WPAGE;
+                        uint64_t r_va = 0;
+                        const uint8_t *r_host = NULL;
+                        uint32_t r_len = 0;
+                        int r_rw = 0;
+                        for (uint64_t vk = cl_lo; vk < cl_hi; vk += WPAGE) {
+                            int ok_k = 0;
+                            const uint8_t *hk = NULL;
+                            int rw_k = 0;
+                            if (vk != 0 && !(vk >= va && vk < skip_end) && find(w, vk) < 0) {
+                                HvWalk wk;
+                                hv_mmu_walk(cpu, vk, HV_ACC_READ, 0, &wk);
+                                if (!wk.fsc && wk.block_size >= WPAGE && wk.r) {
+                                    uint64_t pa_k = wk.pa & ~(WPAGE - 1);
+                                    if (pa_k >= ram->pa && pa_k + WPAGE - ram->pa <= ram->size) {
+                                        hk = ram->host + (pa_k - ram->pa);
+                                        uint64_t pg_k = (pa_k - ram->pa) >> HV_TLB_PAGE_BITS;
+                                        rw_k = wk.w && !ram->readonly &&
+                                               !__atomic_load_n(&ram->code_pages[pg_k], __ATOMIC_SEQ_CST);
+                                        ok_k = 1;
+                                    }
+                                }
+                            }
+                            if (ok_k && r_len && vk == r_va + (uint64_t)r_len * WPAGE &&
+                                hk == r_host + (uint64_t)r_len * WPAGE && rw_k == r_rw) {
+                                r_len++;
+                            } else {
+                                if (r_len) {
+                                    if (map_run_locked(m, w, r_va, r_host, r_len, r_rw) == 0) mapped_pages += r_len;
+                                    r_len = 0;
+                                }
+                                if (ok_k) {
+                                    r_va = vk;
+                                    r_host = hk;
+                                    r_len = 1;
+                                    r_rw = rw_k;
+                                }
+                            }
+                        }
+                        if (r_len && map_run_locked(m, w, r_va, r_host, r_len, r_rw) == 0) mapped_pages += r_len;
+                    }
                     if (va >= WIN_SHARED_LO && ((va - WIN_SHARED_LO) >> 25) < WIN_SHARED_CHUNKS) {
                         uint32_t ch = (uint32_t)((va - WIN_SHARED_LO) >> 25);
                         if (!((w->shared_mask[ch >> 6] >> (ch & 63)) & 1u)) {
@@ -788,8 +841,6 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                             }
                         }
                     }
-                    done = 1;
-                    mapped_pages = run;
                 }
             }
         }
