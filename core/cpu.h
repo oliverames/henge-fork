@@ -52,7 +52,7 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
 _Static_assert(HV_TLB_BITS >= 8 && HV_TLB_BITS <= 14, "a table's offset is added as a multiple of 4 KB (put_tlb_slot), and the HvCpu has room for 14 bits");
 #define HV_TLB_SIZE (1u << HV_TLB_BITS)
 #define HV_TLB_ENTRIES (HV_TLB_SIZE * 4u)
-#define HV_CPU_BASE (HV_TLB_ENTRIES * 16u) /* x28 = (uint8_t *)cpu + HV_CPU_BASE; TLB sits at small negative offsets */
+#define HV_CPU_BASE (HV_TLB_ENTRIES * 16u) /* x14 = (uint8_t *)cpu + HV_CPU_BASE; TLB sits at small negative offsets */
 #define HV_IJC_TABLES 16
 #ifndef HV_RET_BITS
 #define HV_RET_BITS 13 /* entries in a return table */
@@ -66,19 +66,20 @@ _Static_assert(HV_RET_BITS >= 8 && HV_RET_BITS <= 14, "return table size");
 #define HV_PIC_EL0_BYTES (HV_PIC_EL0_SETS * 64u)
 #define HV_PIC_EL1_BYTES (HV_PIC_EL1_SETS * 32u)
 #define HV_PIC_TOTAL_ENTRIES (HV_PIC_EL0_SETS * 4u + HV_PIC_EL1_SETS * 2u)
-#define HV_CPU_PIC_TAB 0x1000 /* 4 KB past x28 */
-#define HV_CPU_RET_TAB (HV_CPU_PIC_TAB + HV_PIC_EL0_BYTES + HV_PIC_EL1_BYTES) /* 28 KB past x28, multiple of 4 KB */
+#define HV_CPU_PIC_TAB 0x1000 /* 4 KB past x14 */
+#define HV_CPU_RET_TAB (HV_CPU_PIC_TAB + HV_PIC_EL0_BYTES + HV_PIC_EL1_BYTES) /* 28 KB past x14, multiple of 4 KB */
 
-/* Guest CPU state. While a translated block runs, host x28 points at &cpu->x[0]
+/* Guest CPU state. While a translated block runs, host x14 points at &cpu->x[0]
    (offset HV_CPU_BASE inside HvCpu), so the software TLB sits at negative
-   offsets from x28 (reaching tag+addend in one LDP)
-   and the hot fields sit at small positive offsets. Guest x0..x17, x19..x27,
-   x29 and x30 live in the same host registers; guest x18, x28 and SP stay here. */
+   offsets from x14 (reaching tag+addend in one LDP)
+   and the hot fields sit at small positive offsets. Guest x0..x13, x16..x17,
+   x19..x30 (including JSC's x28 notCellMaskRegister) live in the same host registers;
+   guest x6, x7, x14, x15, x18 and SP stay here. */
 typedef struct HvCpu {
-    /* Four TLB tables before x28: entry `code` lives at tlb[HV_TLB_ENTRIES - 1 - code],
-       byte address x28 - (code + 1) * 16. */
+    /* Four TLB tables before x14: entry `code` lives at tlb[HV_TLB_ENTRIES - 1 - code],
+       byte address x14 - (code + 1) * 16. */
     HvTlbEntry tlb[HV_TLB_ENTRIES] __attribute__((aligned(128)));
-    /* Fixed layout: translated code and host/enter.S address below by offset from x28. */
+    /* Fixed layout: translated code and host/enter.S address below by offset from x14. */
     uint64_t x[31];          /* 0x000 */
     uint64_t sp;             /* 0x0f8: the guest SP for the current EL and SPSel */
     uint64_t pc;             /* 0x100 */

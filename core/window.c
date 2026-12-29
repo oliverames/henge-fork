@@ -2320,10 +2320,10 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
     uint32_t marker = *(const uint32_t *)(uintptr_t)(pc + 4);
     if ((marker & 0x9f00001fu) != 0x1000001fu) return 0; /* ADR XZR, <the TLB path> */
 
-    /* O(1) CPU lookup from x28 (valid in JIT code) verified against m->cpus[cpu->index]. */
-    uint64_t x28 = uc->uc_mcontext->__ss.__x[28];
-    if (x28 < HV_CPU_BASE || ((x28 - HV_CPU_BASE) & 127u) != 0) return 0;
-    HvCpu *cpu = (HvCpu *)(uintptr_t)(x28 - HV_CPU_BASE);
+    /* O(1) CPU lookup from x14 (HvCpu * + HV_CPU_BASE, valid in JIT code) verified against m->cpus[cpu->index]. */
+    uint64_t cpu_reg = uc->uc_mcontext->__ss.__x[14];
+    if (cpu_reg < HV_CPU_BASE || ((cpu_reg - HV_CPU_BASE) & 127u) != 0) return 0;
+    HvCpu *cpu = (HvCpu *)(uintptr_t)(cpu_reg - HV_CPU_BASE);
     uint32_t cidx = cpu->index;
     if (cidx >= HV_MAX_CPUS || cidx >= (uint32_t)m->ncpus || m->cpus[cidx] != cpu) return 0;
 
