@@ -6155,7 +6155,9 @@ int hv_translate_batch_reserve(HvMachine *m, HvTplBatch *batch) {
     batch->seg = m->jit.seg_words ? chunk.seg : 0u;
     uint32_t *hp = batch->hot_base;
     uint32_t *cp = batch->cold_base;
-    for (uint32_t i = 0; i < batch->n; i++) {
+    /* Assign addresses in reverse BFS order (matching dispatch.c's k = batch.n - 1 .. 0 loop) so
+       hv_translate_batch_place_one publishes wft_base entries in strictly ascending fault_off order. */
+    for (int i = (int)batch->n - 1; i >= 0; i--) {
         batch->dst[i] = hp;
         batch->cold[i] = cp;
         hp += batch->nhot[i];
