@@ -3010,7 +3010,8 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
                 __atomic_store_n(&tp->irq_line, irq, __ATOMIC_RELAXED);
                 __atomic_store_n(&tp->fiq_line, fiq, __ATOMIC_RELAXED);
                 if (irq || fiq) {
-                    __atomic_store_n(&target->exit_req, 1, __ATOMIC_SEQ_CST);
+                    if (!__atomic_load_n(&target->exit_req, __ATOMIC_SEQ_CST))
+                        __atomic_store_n(&target->exit_req, 1, __ATOMIC_SEQ_CST);
                     __asm__ volatile("sev" ::: "memory");
                     __atomic_store_n(&tp->wake_pending, 1u, __ATOMIC_SEQ_CST);
                     if (__builtin_expect(__atomic_load_n(&tp->sleeping, __ATOMIC_SEQ_CST), 0))

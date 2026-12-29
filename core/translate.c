@@ -1489,15 +1489,15 @@ static void put_call(Emit *e, uint64_t ret, int x15_live) {
         put(e, 0x91400000u | (hi + plus1) << 10 | HV_HOST_CPU << 5 | HV_SCR1); /* add x13, x14, #hi, lsl #12 */
         if (!direct_stp && lo) put(e, 0x91000000u | lo << 10 | HV_SCR1 << 5 | HV_SCR1); /* add x13, x13, #lo */
         put(e, MOV_X(HV_SCR2, 30));                                       /* x15 = H */
+        put(e, LDR_X(HV_SCR0, HV_HOST_CPU, HV_CPU_RET_SALT(e->flags & HV_BLOCK_EL1))); /* issue in parallel with ret literal */
         put_va_lit(e, 30, ret);
-        put(e, LDR_X(HV_SCR0, HV_HOST_CPU, HV_CPU_RET_SALT(e->flags & HV_BLOCK_EL1)));
         put(e, 0xca000000u | 30 << 16 | HV_SCR0 << 5 | HV_SCR0);          /* eor x12, x12, x30 */
         put(e, STP_X_S(HV_SCR0, HV_SCR2, HV_SCR1, soff));
     } else {
         put(e, 0x91400000u | hi << 10 | HV_HOST_CPU << 5 | HV_SCR1);      /* add x13, x14, #off, lsl #12 */
         put(e, STR_X(30, HV_SCR1, lo + 8));
-        put_va_lit(e, 30, ret);
         put(e, LDR_X(HV_SCR0, HV_HOST_CPU, HV_CPU_RET_SALT(e->flags & HV_BLOCK_EL1)));
+        put_va_lit(e, 30, ret);
         put(e, 0xca000000u | 30 << 16 | HV_SCR0 << 5 | HV_SCR0);          /* eor x12, x12, x30 */
         put(e, STR_X(HV_SCR0, HV_SCR1, lo));
     }
@@ -1506,16 +1506,17 @@ static void put_call(Emit *e, uint64_t ret, int x15_live) {
 /* The other half: a return. A miss goes through the indirect-branch cache. */
 static void put_return(Emit *e) {
     uint32_t tab = HV_CPU_RET_TAB + (e->flags & (HV_IJC_TABLES - 1)) * HV_RET_TAB_BYTES;
-    put(e, 0x91400000u | (tab >> 12) << 10 | HV_HOST_CPU << 5 | HV_SCR1); /* add x13, x14, #tab, lsl #12 (parallel with ubfx) */
-    put(e, UBFM_X(HV_SCR0, 30, 2, 2 + HV_RET_BITS - 1));                  /* ubfx x12, x30, #2, #bits */
-    put(e, ADD_LSL(HV_SCR1, HV_SCR1, HV_SCR0, 4));
-    put(e, 0xa9400000u | HV_SCR0 << 10 | HV_SCR1 << 5 | HV_SCR2);         /* ldp x15, x12, [x13] */
-    put(e, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_RET_SALT(e->flags & HV_BLOCK_EL1)));
-    put(e, 0xca000000u | 30 << 16 | HV_SCR1 << 5 | HV_SCR1);              /* eor x13, x13, x30 */
-    put(e, 0xca000000u | HV_SCR1 << 16 | HV_SCR2 << 5 | HV_SCR2);         /* eor x15, x15, x13 */
+    /* Issue RET_SALT load on cycle 0 in parallel with ret_tab address math + LDP so tag^salt is ready when LDP completes. */
+    put(e, LDR_X(HV_SCR2, HV_HOST_CPU, HV_CPU_RET_SALT(e->flags & HV_BLOCK_EL1))); /* x15 = ret_salt */
+    put(e, 0x91400000u | (tab >> 12) << 10 | HV_HOST_CPU << 5 | HV_SCR1);          /* x13 = x14 + tab */
+    put(e, UBFM_X(HV_SCR0, 30, 2, 2 + HV_RET_BITS - 1));                           /* x12 = hash(x30) */
+    put(e, 0xca000000u | 30 << 16 | HV_SCR2 << 5 | HV_SCR2);                       /* x15 = ret_salt ^ x30 */
+    put(e, ADD_LSL(HV_SCR1, HV_SCR1, HV_SCR0, 4));                                 /* x13 = &ret_tab[hash] */
+    put(e, 0xa9400000u | HV_SCR1 << 10 | HV_SCR1 << 5 | HV_SCR0);                  /* ldp x12, x13, [x13] (x12=tag, x13=H) */
+    put(e, 0xca000000u | HV_SCR2 << 16 | HV_SCR0 << 5 | HV_SCR0);                  /* eor x12, x12, x15 */
     uint32_t to_miss = e->n;
-    put(e, CBNZ_X(HV_SCR2));
-    put(e, 0xd65f0000u | HV_SCR0 << 5);                                   /* ret x12 */
+    put(e, CBNZ_X(HV_SCR0));
+    put(e, 0xd65f0000u | HV_SCR1 << 5);                                            /* ret x13 */
     int p0 = e->in_cold;
     if (!p0) cold_on(e);
     link_here(e, to_miss, p0);
@@ -1592,7 +1593,7 @@ static int try_unroll_back_branch(Emit *e, uint32_t bare, uint64_t target, uint6
     uint32_t ti = (uint32_t)((target - e->block_va) >> 2);
     if (ti >= e->cur_i || !e->insn_clean[ti]) return 0;
     uint32_t body_n = e->cur_i - ti;
-    if (body_n < 1u || body_n > 8u) return 0;
+    if (body_n < 1u || body_n > 12u) return 0;
     uint32_t n_exits = 0;
     for (uint32_t k = ti; k <= e->cur_i; k++) {
         uint64_t kpc = e->block_va + 4ull * k;
@@ -1617,13 +1618,171 @@ static int try_unroll_back_branch(Emit *e, uint32_t bare, uint64_t target, uint6
             }
         }
     }
-    /* Wave 77C: WGUARD stride-pinned loop unrolling. For tight EL0 loops starting with a positive
-       post-indexed load/store `[rn], #step` (e.g. strlen, memset, zero-scan, byte/word copy/compare),
-       check `rn` against win1/swin/win2 ONCE into x15 and emit 1-word `[x15, #(u*step)]` accesses for
-       all unrolled copies (4x..8x). Positive offsets <= 256 B stay strictly inside WGUARD (32 KB);
-       any window miss or PROT_NONE/WGUARD fault jumps to back_hot (ti) with architectural state exact. */
-    int win_bits = hv_window_enabled();
-    if (!(e->flags & HV_BLOCK_EL1) && win_bits && e->m && e->m->wft_enabled && !e->in_cold && !e->flat &&
+    /* Wave 77C / 79C: WGUARD stride-pinned loop unrolling for EL0 (win1/swin/win2) and EL1 (kwin).
+       Supports both 1-pointer loops (strlen/memset/zero-scan) and 2-pointer loops (memcpy/memcmp/strcpy):
+       pin host base(s) ONCE before 4x..8x unrolled 1-word accesses; any miss or WGUARD fault jumps to
+       back_hot (ti) with architectural base registers exact. */
+    int is_el1 = (e->flags & HV_BLOCK_EL1) != 0;
+    int win_bits = !is_el1 ? hv_window_enabled() : 0;
+    int kwin_shift = is_el1 ? hv_kwindow_shift() : 0;
+    int stride_win = is_el1 ? (kwin_shift != 0) : (win_bits != 0);
+    /* (A) 2-pointer stride-pinned loop: load [r0], #s0 + load/store [r1], #s1 + 0..3 clean copy insns. */
+    if (stride_win && e->m && e->m->wft_enabled && !e->in_cold && !e->flat &&
+        body_n >= 2u && body_n <= 5u && n_exits == 0 &&
+        e->kind[ti] == HV_INSN_MEMORY && e->kind[ti + 1u] == HV_INSN_MEMORY) {
+        HvMemOp s0, s1;
+        if (get_memop(e, ti, e->src_code[ti], &s0) == 0 &&
+            get_memop(e, ti + 1u, e->src_code[ti + 1u], &s1) == 0 &&
+            s0.load && !s0.store &&
+            (s0.kind == HV_MEM_SINGLE || s0.kind == HV_MEM_PAIR) &&
+            (s1.kind == HV_MEM_SINGLE || s1.kind == HV_MEM_PAIR) &&
+            !s0.unpriv && !s1.unpriv &&
+            s0.mode == HV_ADDR_POST && s1.mode == HV_ADDR_POST &&
+            s0.imm > 0 && s0.imm <= 64 && s1.imm > 0 && s1.imm <= 64 &&
+            s0.rn < 31 && s1.rn < 31 && s0.rn != s1.rn &&
+            !is_stolen(s0.rn) && !is_stolen(s1.rn) &&
+            (s0.vec || (!is_stolen(s0.rt) && (s0.kind != HV_MEM_PAIR || !is_stolen(s0.rt2)))) &&
+            (s1.vec || (!is_stolen(s1.rt) && (s1.kind != HV_MEM_PAIR || !is_stolen(s1.rt2)))) &&
+            !(s0.load && !s0.vec && (s0.rt == s0.rn || s0.rt == s1.rn || (s0.kind == HV_MEM_PAIR && (s0.rt2 == s0.rn || s0.rt2 == s1.rn)))) &&
+            !(s1.load && !s1.vec && (s1.rt == s0.rn || s1.rt == s1.rn || (s1.kind == HV_MEM_PAIR && (s1.rt2 == s0.rn || s1.rt2 == s1.rn))))) {
+            int body_ok = 1;
+            for (uint32_t k = ti + 2u; k < e->cur_i && body_ok; k++) {
+                if (e->kind[k] != HV_INSN_COPY) { body_ok = 0; break; }
+                uint32_t f = e->gpr_fields[k], bi = e->src_code[k];
+                if (!f) { body_ok = 0; break; }
+                for (int fi = 0; fi < 4; fi++) {
+                    if (f & (1u << fi)) {
+                        int r = hv_field_reg(bi, fi);
+                        if (is_stolen(r)) { body_ok = 0; break; }
+                    }
+                }
+                if ((f & 1u) && ((bi & 31u) == (uint32_t)s0.rn || (bi & 31u) == (uint32_t)s1.rn)) body_ok = 0;
+            }
+            uint32_t sextra = (body_n <= 3u && s0.imm <= 32 && s1.imm <= 32) ? 7u : 3u;
+            int64_t sc0 = 1ll << s0.size, sc1 = 1ll << s1.size;
+            int64_t mo0 = (int64_t)(sextra - 1u) * s0.imm, mo1 = (int64_t)(sextra - 1u) * s1.imm;
+            int enc0 = s0.kind == HV_MEM_PAIR ? (s0.imm % sc0 == 0 && (mo0 / sc0) < 64)
+                                              : ((s0.imm % sc0 == 0 && (mo0 >> s0.size) < 4096) || mo0 < 256);
+            int enc1 = s1.kind == HV_MEM_PAIR ? (s1.imm % sc1 == 0 && (mo1 / sc1) < 64)
+                                              : ((s1.imm % sc1 == 0 && (mo1 >> s1.size) < 4096) || mo1 < 256);
+            uint32_t need_hot = sextra * (body_n + 3u) + 32u;
+            if (body_ok && enc0 && enc1 && mo0 <= 256 && mo1 <= 256 &&
+                e->n + need_hot < MAX_WORDS && e->other_n + 64u < MAX_WORDS &&
+                e->nwft + 2u * sextra < MAX_RELS && e->nrel + 12u < MAX_RELS && e->nool + 2u < MAX_OOL) {
+                uint32_t inv_bare = ((bare & 0xff000000u) == 0x54000000u) ? (bare ^ 1u) : (bare ^ (1u << 24));
+                rc_reset(e);
+                e->pin_grp = -1;
+                e->pin_grp2 = -1;
+                e->pin_win = 0;
+                e->sp_derived_mask = (1u << 31) | (1u << 29);
+                e->win_ok_mask = 0;
+                memset(e->val_kind, 0, sizeof e->val_kind);
+                uint32_t sexit[7], swft[14];
+                uint32_t nw = 0;
+                sexit[0] = e->n;
+                put(e, inv_bare);
+                uint32_t m0, m1;
+                if (is_el1) {
+                    put(e, LDP_X(HV_SCR0, HV_SCR1, HV_HOST_CPU, HV_CPU_KWIN_TAG)); /* x12=tag, x13=kwin_base */
+                    put(e, EOR_LSR(HV_SCR2, HV_SCR0, s0.rn, kwin_shift));
+                    m0 = e->n; put(e, CBNZ_X(HV_SCR2));
+                    put(e, EOR_LSR(HV_SCR2, HV_SCR0, s1.rn, kwin_shift));
+                    m1 = e->n; put(e, CBNZ_X(HV_SCR2));
+                    put(e, ADD_LSL(HV_SCR2, s0.rn, HV_SCR1, 0)); /* x15 = s0.rn + kwin_base */
+                    put(e, ADD_LSL(HV_SCR1, s1.rn, HV_SCR1, 0)); /* x13 = s1.rn + kwin_base */
+                } else {
+                    put_win_check(e, HV_SCR0, s0.rn, win_bits);
+                    m0 = e->n; put(e, CBNZ_X(HV_SCR0));
+                    put_win_check(e, HV_SCR0, s1.rn, win_bits);
+                    m1 = e->n; put(e, CBNZ_X(HV_SCR0));
+                    put(e, LDR_X(HV_SCR0, HV_HOST_CPU, HV_CPU_WIN_BASE));
+                    put(e, ADD_LSL(HV_SCR2, s0.rn, HV_SCR0, 0)); /* x15 = s0.rn + win_base */
+                    put(e, ADD_LSL(HV_SCR1, s1.rn, HV_SCR0, 0)); /* x13 = s1.rn + win_base */
+                }
+                uint32_t pin_join = e->n;
+                for (uint32_t u = 0; u < sextra; u++) {
+                    if (u > 0) {
+                        sexit[u] = e->n;
+                        put(e, inv_bare);
+                    }
+                    const HvMemOp *ops[2] = {&s0, &s1};
+                    const uint32_t bases[2] = {HV_SCR2, HV_SCR1};
+                    const int64_t scs[2] = {sc0, sc1};
+                    for (int p = 0; p < 2; p++) {
+                        const HvMemOp *op = ops[p];
+                        int64_t off_u = (int64_t)u * op->imm;
+                        uint32_t out_u;
+                        if (op->kind == HV_MEM_PAIR) {
+                            uint32_t opc = op->vec ? op->size - 2u : (op->sign ? 1u : op->size == 3 ? 2u : 0u);
+                            out_u = opc << 30 | 0x29000000u | (uint32_t)op->vec << 26 | (uint32_t)op->load << 22 |
+                                    ((uint32_t)(off_u >> op->size) & 0x7fu) << 15 | (uint32_t)op->rt2 << 10 |
+                                    bases[p] << 5 | (uint32_t)op->rt;
+                        } else {
+                            uint32_t size = op->vec ? (op->size == 4 ? 0 : op->size) : op->size;
+                            uint32_t opc = op->vec ? ((op->size == 4 ? 2u : 0u) | op->load)
+                                                   : (op->store ? 0 : op->sign == 64 ? 2 : op->sign == 32 ? 3 : 1);
+                            if (off_u % scs[p] == 0 && (off_u >> op->size) < 4096)
+                                out_u = size << 30 | 0x39000000u | (uint32_t)op->vec << 26 | opc << 22 |
+                                        (uint32_t)(off_u >> op->size) << 10 | bases[p] << 5 | (uint32_t)op->rt;
+                            else
+                                out_u = size << 30 | 0x38000000u | (uint32_t)op->vec << 26 | opc << 22 |
+                                        ((uint32_t)off_u & 0x1ffu) << 12 | bases[p] << 5 | (uint32_t)op->rt;
+                        }
+                        put(e, out_u);
+                        swft[nw] = e->nwft++;
+                        e->wft[swft[nw]].hot_at = (uint16_t)(e->n - 1);
+                        nw++;
+                    }
+                    put_add_imm(e, s0.rn, s0.rn, s0.imm);
+                    put_add_imm(e, s1.rn, s1.rn, s1.imm);
+                    for (uint32_t k = ti + 2u; k < e->cur_i; k++) put(e, e->src_code[k]);
+                }
+                uint32_t back_hot = e->n;
+                put_hoisted_check(e, bare, target, pc);
+                uint32_t bw = bare;
+                if (hv_branch_retarget(&bw, (int64_t)e->insn_off[ti] - (int64_t)e->n)) {
+                    put(e, bw);
+                } else {
+                    put(e, bare);
+                    put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = 2});
+                }
+                for (uint32_t u = 0; u < sextra; u++)
+                    hv_branch_retarget(&e->w[sexit[u]], (int64_t)e->n - (int64_t)sexit[u]);
+                cold_on(e);
+                int w2s = !is_el1 ? hv_window_win2_shift() : 0;
+                uint32_t w2m0 = ~0u, w2m1 = ~0u;
+                if (w2s) {
+                    uint32_t cw2 = e->n;
+                    plink(e, m0, 0, cw2, 1);
+                    plink(e, m1, 0, cw2, 1);
+                    put(e, LDP_X(HV_SCR0, HV_SCR2, HV_HOST_CPU, HV_CPU_WIN2_TAG)); /* x12=tag, x15=win2_base */
+                    put(e, EOR_LSR(HV_SCR1, HV_SCR0, s0.rn, w2s));
+                    w2m0 = e->n; put(e, CBNZ_X(HV_SCR1));
+                    put(e, EOR_LSR(HV_SCR1, HV_SCR0, s1.rn, w2s));
+                    w2m1 = e->n; put(e, CBNZ_X(HV_SCR1));
+                    put(e, ADD_LSL(HV_SCR1, s1.rn, HV_SCR2, 0)); /* x13 = s1.rn + win2_base */
+                    put(e, ADD_LSL(HV_SCR2, s0.rn, HV_SCR2, 0)); /* x15 = s0.rn + win2_base */
+                    put(e, B_OP);
+                    plink(e, e->n - 1, 1, pin_join, 0);
+                }
+                uint32_t cold_fb = e->n;
+                if (w2s) {
+                    plink(e, w2m0, 1, cold_fb, 1);
+                    plink(e, w2m1, 1, cold_fb, 1);
+                } else {
+                    plink(e, m0, 0, cold_fb, 1);
+                    plink(e, m1, 0, cold_fb, 1);
+                }
+                for (uint32_t k = 0; k < nw; k++) e->wft[swft[k]].cold_at = (uint16_t)cold_fb;
+                put(e, B_OP);
+                plink(e, e->n - 1, 1, back_hot, 0);
+                cold_off(e);
+                return 1;
+            }
+        }
+    }
+    /* (B) 1-pointer stride-pinned loop (EL0 win1/swin/win2 or EL1 kwin). */
+    if (stride_win && e->m && e->m->wft_enabled && !e->in_cold && !e->flat &&
         body_n <= 4u && n_exits == 0 && e->kind[ti] == HV_INSN_MEMORY) {
         HvMemOp sop;
         if (get_memop(e, ti, e->src_code[ti], &sop) == 0 &&
@@ -1666,11 +1825,20 @@ static int try_unroll_back_branch(Emit *e, uint32_t bare, uint64_t target, uint6
                 uint32_t sexit[7], swft[7];
                 sexit[0] = e->n;
                 put(e, inv_bare);
-                put_win_check(e, HV_SCR2, sop.rn, win_bits);
-                uint32_t w1_miss = e->n;
-                put(e, CBNZ_X(HV_SCR2));
-                put(e, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
-                put(e, ADD_LSL(HV_SCR2, sop.rn, HV_SCR1, 0));
+                uint32_t w1_miss;
+                if (is_el1) {
+                    put(e, LDP_X(HV_SCR2, HV_SCR1, HV_HOST_CPU, HV_CPU_KWIN_TAG));
+                    put(e, EOR_LSR(HV_SCR2, HV_SCR2, sop.rn, kwin_shift));
+                    w1_miss = e->n;
+                    put(e, CBNZ_X(HV_SCR2));
+                    put(e, ADD_LSL(HV_SCR2, sop.rn, HV_SCR1, 0));
+                } else {
+                    put_win_check(e, HV_SCR2, sop.rn, win_bits);
+                    w1_miss = e->n;
+                    put(e, CBNZ_X(HV_SCR2));
+                    put(e, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
+                    put(e, ADD_LSL(HV_SCR2, sop.rn, HV_SCR1, 0));
+                }
                 uint32_t pin_join = e->n;
                 for (uint32_t u = 0; u < sextra; u++) {
                     if (u > 0) {
@@ -1712,8 +1880,8 @@ static int try_unroll_back_branch(Emit *e, uint32_t bare, uint64_t target, uint6
                 for (uint32_t u = 0; u < sextra; u++)
                     hv_branch_retarget(&e->w[sexit[u]], (int64_t)e->n - (int64_t)sexit[u]);
                 cold_on(e);
-                int w2s = hv_window_win2_shift();
-                int use_sw = (win_bits == 2 && !sop.store);
+                int w2s = !is_el1 ? hv_window_win2_shift() : 0;
+                int use_sw = (!is_el1 && win_bits == 2 && !sop.store);
                 uint32_t sw_m1 = ~0u, sw_m2 = ~0u, w2_miss = ~0u, w2b_miss = ~0u;
                 if (use_sw) {
                     plink(e, w1_miss, 0, e->n, 1);
@@ -2341,9 +2509,8 @@ static void put_swin_mask_check(Emit *e, int addr, uint32_t *miss1, uint32_t *mi
     put(e, ADD_LSL(HV_SCR1, HV_HOST_CPU, HV_SCR1, 3));               /* x13 = x14 + word * 8 */
     put(e, LDR_X(HV_SCR1, HV_SCR1, HV_CPU_SWIN_MASK));               /* x13 = cpu->swin_mask[word] */
     put(e, 0x9ac02400u | (HV_SCR2 << 16) | (HV_SCR1 << 5) | HV_SCR1);/* lsrv x13, x13, x15 (shifts by ch & 63) */
-    put(e, UBFM_X(HV_SCR1, HV_SCR1, 0, 0));                          /* x13 = bit 0 */
     *miss2 = e->n;
-    put(e, CBZ_X(HV_SCR1));
+    put(e, TBZ_X(HV_SCR1, 0));                                       /* bit 0 == 0 -> miss2 (saves UBFM + 1 cycle) */
 }
 
 static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {

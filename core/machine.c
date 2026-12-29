@@ -227,7 +227,8 @@ void hv_dev_unlock(HvMachine *m) {
 static uint64_t post_locked_done(HvCpu *target, HvPerCpu *p) {
     uint64_t seq = __atomic_add_fetch(&p->req_seq, 1, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&p->req_mu);
-    __atomic_store_n(&target->exit_req, 1, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&target->exit_req, __ATOMIC_SEQ_CST))
+        __atomic_store_n(&target->exit_req, 1, __ATOMIC_SEQ_CST);
     __asm__ volatile("sev" ::: "memory"); /* a WFE waiting in place (wfe() in dispatch.c) sees it now */
     if (target->m->stats_interval) target->m->stats.kick_src[0]++;
     return seq;
@@ -424,7 +425,8 @@ void hv_big_yield(HvMachine *m) {
 
 /* Make cpu leave its block at its next checked exit (and end an in-place WFE wait). */
 void hv_cpu_kick(HvCpu *cpu) {
-    __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&cpu->exit_req, __ATOMIC_SEQ_CST))
+        __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_SEQ_CST);
     __asm__ volatile("sev" ::: "memory");
 }
 
@@ -467,7 +469,8 @@ void hv_cpu_wake(HvCpu *cpu) {
 void hv_machine_kick_all(HvMachine *m) {
     if (m->stats_interval) m->stats.kick_src[2]++;
     for (int i = 0; i < m->ncpus; i++)
-        if (m->cpus[i]) __atomic_store_n(&m->cpus[i]->exit_req, 1, __ATOMIC_SEQ_CST);
+        if (m->cpus[i] && !__atomic_load_n(&m->cpus[i]->exit_req, __ATOMIC_SEQ_CST))
+            __atomic_store_n(&m->cpus[i]->exit_req, 1, __ATOMIC_SEQ_CST);
     __asm__ volatile("sev" ::: "memory");
 }
 

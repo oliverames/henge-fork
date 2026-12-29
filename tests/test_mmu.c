@@ -2600,6 +2600,51 @@ int main(void) {
                                 failures++;
                             }
 
+                            /* (f) Wave 79C: 2-pointer stride-pinned unroll memcpy on win1->win1 and win2a->win2a. */
+                            uint32_t prog79_cpy[] = {
+                                0xf8408402u, /* ldr  x2, [x0], #8 */
+                                0xf8008422u, /* str  x2, [x1], #8 */
+                                0xf1002063u, /* subs x3, x3, #8   */
+                                0x54ffffa1u, /* b.ne -12 (loop)   */
+                                0xd503201fu, /* nop (stop_pc)     */
+                            };
+                            memcpy(wmem + (pa_c78 - PT_PA) + 0x300u, prog79_cpy, sizeof prog79_cpy);
+                            uint64_t *src_w1 = (uint64_t *)(wmem + (pa_w1 - PT_PA) + 0x1000u);
+                            uint64_t *dst_w1 = (uint64_t *)(wmem + (pa_w1b - PT_PA) + 0x1000u);
+                            uint64_t *src_a  = (uint64_t *)(wmem + (pa_a0 - PT_PA) + 0x1000u);
+                            uint64_t *dst_a  = (uint64_t *)(wmem + (pa_a1 - PT_PA) + 0x1000u);
+                            for (int q = 0; q < 20; q++) {
+                                src_w1[q] = 0x7900000000000000ull | (uint64_t)q;
+                                dst_w1[q] = 0;
+                                src_a[q]  = 0x79aa000000000000ull | (uint64_t)q;
+                                dst_a[q]  = 0;
+                            }
+                            hv_flush_blocks(&wm);
+                            wcpu.pc = code78_va + 0x300u;
+                            wcpu.x[0] = win1_va + 0x1000ull;
+                            wcpu.x[1] = win1b_va + 0x1000ull;
+                            wcpu.x[3] = 20u * 8u;
+                            wm.stop_pc = code78_va + 0x300u + 4 * 4;
+                            hv_run(&wcpu);
+                            int cpy_ok = (wcpu.x[3] == 0 && wcpu.x[0] == win1_va + 0x1000ull + 160ull &&
+                                          wcpu.x[1] == win1b_va + 0x1000ull + 160ull);
+                            for (int q = 0; q < 20; q++) if (dst_w1[q] != src_w1[q]) cpy_ok = 0;
+                            /* Also exercise win2a->win2a cold_win2 path on the same block. */
+                            wcpu.pc = code78_va + 0x300u;
+                            wcpu.x[0] = bkt_a + 0x1000ull;
+                            wcpu.x[1] = bkt_a + 0x4000ull + 0x1000ull;
+                            wcpu.x[3] = 20u * 8u;
+                            wm.stop_pc = code78_va + 0x300u + 4 * 4;
+                            hv_run(&wcpu);
+                            if (wcpu.x[3] != 0 || wcpu.x[0] != bkt_a + 0x1000ull + 160ull ||
+                                wcpu.x[1] != bkt_a + 0x5000ull + 160ull) cpy_ok = 0;
+                            for (int q = 0; q < 20; q++) if (dst_a[q] != src_a[q]) cpy_ok = 0;
+                            checks++;
+                            if (!cpy_ok) {
+                                printf("  FAIL Wave 79C 2-pointer stride-pinned memcpy mismatch\n");
+                                failures++;
+                            }
+
                             hv_knob[HV_K_GROUPS] = 1;
                             wm.stats_interval = 0;
                         }

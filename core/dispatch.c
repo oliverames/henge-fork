@@ -1560,8 +1560,10 @@ static int run_loop(HvCpu *cpu, int one) {
             last_reason = HV_EXIT_EXCEPTION;
             continue;
         }
-        /* Someone asked the CPU to leave (the 1 ms kicker, a device, an invalidation): service devices now. */
-        int kicked = __atomic_exchange_n(&cpu->exit_req, 0, __ATOMIC_RELAXED) != 0;
+        /* Someone asked the CPU to leave (the 1 ms kicker, a device, an invalidation): service devices now.
+           Avoid an unconditional atomic RMW on exit_req's isolated cache line when no kick is pending. */
+        int kicked = __atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED) != 0 &&
+                     __atomic_exchange_n(&cpu->exit_req, 0, __ATOMIC_RELAXED) != 0;
         if (kicked && m->big_lock_on) {
             /* Give another CPU its turn. Whatever it does in between may touch
                what this CPU's exclusive monitor watches, so the monitor clears. */
