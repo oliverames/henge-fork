@@ -41,6 +41,15 @@ void hv_pvg_lite_task_pages(HvPvgLite *p, uint32_t task, uint64_t first, uint64_
     for (uint64_t i = 0; i < n; i++) out[i] = first + i < PAGES ? (uint32_t)(first + i) : 0;
     if (moving && first == P_DATA) out[0] = P_DATA + ++moves % 200;
 }
+int hv_pvg_lite_task_pages_match(HvPvgLite *p, uint32_t task, uint64_t first, uint64_t n, const uint32_t *expect) {
+    (void)p, (void)task;
+    uint32_t moved0 = moving && first == P_DATA ? P_DATA + ++moves % 200 : 0;
+    for (uint64_t i = 0; i < n; i++) {
+        uint32_t v = (i == 0 && moving && first == P_DATA) ? moved0 : (first + i < PAGES ? (uint32_t)(first + i) : 0);
+        if (v != expect[i]) return 0;
+    }
+    return 1;
+}
 uint8_t *hv_pvg_lite_page(HvPvgLite *p, uint32_t page) { return page < PAGES ? at_page(page) : NULL; }
 void *hv_pvg_lite_phys(HvPvgLite *p, uint64_t pa, uint64_t n) { return in_mem(pa, n) ? mem + pa : NULL; }
 uint64_t hv_pvg_lite_task_objects(HvPvgLite *p, uint32_t task) { return P_LIST * PAGE; }
