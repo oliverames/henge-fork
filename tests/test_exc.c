@@ -864,6 +864,34 @@ int main(void) {
             hv_run(&c);
             check("leaf_bl_fault", "fault ELR x20 == va1+0x324", c.x[20], va1 + 0x324);
             check("leaf_bl_fault", "caller LR x30 == va1+0x314", c.x[30], va1 + 0x314);
+
+            /* Regression (5f2112a): role==1 unaligned LDP of stolen x15 (!fits -> host=6, pinned=1 in x15)
+               followed by role==2 member of same group must NOT let rc_alloc clobber pinned x15;
+               plus pre-first-load alias grouping (mov x19, x10 before first load from x10). */
+            uint32_t *lp2 = (uint32_t *)(void *)(tmem + 16384 * 5 + 0x400);
+            lp2[0] = 0xaa0a03f3u; /* mov  x19, x10              (pre-first-load alias of x10) */
+            lp2[1] = 0xa941094fu; /* ldp  x15, x2, [x10, #0x10] (role 1, stolen x15, lo=4 -> gimm=0xc !fits!) */
+            lp2[2] = 0xb8404271u; /* ldur w17, [x19, #0x4]      (role 2 via alias x19, lo=4, reads pinned x15!) */
+            lp2[3] = 0xd503207fu; /* wfi */
+            hv_invalidate_code(&m, pg1_pa);
+            hv_flush_blocks(&m);
+            uint32_t *dat32 = (uint32_t *)(void *)(tmem + 16384 * 7);
+            dat32[1] = 0x13579bdfu;
+            dat[2] = 0x1122334455667788ull;
+            dat[3] = 0x99aabbccddeeff00ull;
+            hv_cpu_reset(&c, &m);
+            c.ttbr0_el1 = pt_l0;
+            c.tcr_el1 = tcr16k;
+            c.mair_el1 = 0xff;
+            c.vbar_el1 = va_vec;
+            c.sctlr_el1 |= 1;
+            c.sp = va_dat + 0x100;
+            c.x[10] = va_dat;
+            c.pc = va1 + 0x400;
+            hv_run(&c);
+            check("pin_grp1_unaligned_ldp", "x15 == dat[2]", c.x[15], 0x1122334455667788ull);
+            check("pin_grp1_unaligned_ldp", "x2 == dat[3]", c.x[2], 0x99aabbccddeeff00ull);
+            check("pin_grp1_unaligned_ldp", "x17 == dat32[1] via alias x19", c.x[17], 0x13579bdfu);
         }
 
         m.stats_interval = 0;

@@ -267,24 +267,27 @@ static void drop_range_locked(HvWindow *w, uint64_t va, uint64_t len) {
 }
 
 static int window_layout(int mode, uint64_t *va_lo, uint64_t *size) {
+    /* Carve WGUARD out of the top of each exact GB/power-of-two reservation so mmap(size + WGUARD)
+       is an exact power-of-two/GB multiple (e.g. exact 8 GB fits 5 windows cleanly inside iPhone Duo's
+       40 GB high region + 1 more in the 20 GB tail = 6 x 8 GB instead of fragmenting at 8 GB + 32 KB). */
     if (mode == 8) {
-        *va_lo = 1ull << 32; /* 4 GB: skips unmapped __PAGEZERO */
-        *size = 2ull << 32;  /* 8 GB: [4 GB, 12 GB) */
+        *va_lo = 1ull << 32;          /* 4 GB: skips unmapped __PAGEZERO */
+        *size = (2ull << 32) - WGUARD; /* 8 GB reservation: [4 GB, 12 GB - 32 KB) + 32 KB WGUARD */
         return 1;
     }
     if (mode == 16) {
-        *va_lo = 1ull << 32; /* 4 GB: skips unmapped __PAGEZERO */
-        *size = 4ull << 32;  /* 16 GB: [4 GB, 20 GB) */
+        *va_lo = 1ull << 32;          /* 4 GB: skips unmapped __PAGEZERO */
+        *size = (4ull << 32) - WGUARD; /* 16 GB reservation: [4 GB, 20 GB - 32 KB) + 32 KB WGUARD */
         return 1;
     }
     if (mode == 12) {
         *va_lo = 0;
-        *size = 3ull << 32;  /* 12 GB: [0, 12 GB) */
+        *size = (3ull << 32) - WGUARD; /* 12 GB reservation: [0, 12 GB - 32 KB) + 32 KB WGUARD */
         return 1;
     }
     if (mode >= 30 && mode <= 40) {
         *va_lo = 0;
-        *size = 1ull << mode;
+        *size = (1ull << mode) - WGUARD;
         return 1;
     }
     return 0;
@@ -298,10 +301,11 @@ static int pool_target_count(uint64_t size, int ncpus) {
         if (v > HV_WINDOW_POOL_MAX) v = HV_WINDOW_POOL_MAX;
         return v;
     }
-    int want = (int)(HV_WINDOW_DEFAULT_VA_BUDGET / size);
+    uint64_t total_sz = size + WGUARD;
+    int want = (int)(HV_WINDOW_DEFAULT_VA_BUDGET / total_sz);
     if (want < 1) want = 1;
     if (want > HV_WINDOW_POOL_MAX) want = HV_WINDOW_POOL_MAX;
-    if (size <= (4ull << 30)) {
+    if (total_sz <= (4ull << 30)) {
         int cap = ncpus > 4 ? ncpus : 4;
         if (want > cap) want = cap;
     }
@@ -329,7 +333,8 @@ retry_mode:;
     /* Hold a temporary VA headroom guard while reserving windows so Metal/iOS allocators never starve.
        Guest RAM is already mapped before hv_window_reserve, so 4 GB headroom lets iPhone Duo's
        extended-VA map fit 3 x 16 GB or 5-6 x 8 GB windows safely alongside Metal. */
-    uint64_t headroom = size >= (32ull << 30) ? (8ull << 30) : size >= (8ull << 30) ? (4ull << 30) : (2ull << 30);
+    uint64_t total_sz = size + WGUARD;
+    uint64_t headroom = total_sz >= (32ull << 30) ? (8ull << 30) : total_sz >= (8ull << 30) ? (4ull << 30) : (2ull << 30);
     void *guard = mmap(NULL, headroom, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (guard == MAP_FAILED && headroom > (2ull << 30)) {
         headroom = 2ull << 30;
@@ -375,15 +380,15 @@ retry_mode:;
             goto retry_mode;
         }
         fprintf(stderr, "henge: only %d x %llu GB window fit for %d CPUs; running without windows\n",
-                got, (unsigned long long)(size >> 30), min_win);
+                got, (unsigned long long)((size + WGUARD) >> 30), min_win);
         free(pool);
         hv_knob[HV_K_EL0WINDOW] = 0;
         return -1;
     }
     m->win_pool = pool;
     fprintf(stderr, "henge: user-memory window pool: %d x %llu GB [%llu GB, %llu GB) (%llu GB total VA)\n",
-            pool->nwin, (unsigned long long)(size >> 30), (unsigned long long)(va_lo >> 30),
-            (unsigned long long)((va_lo + size) >> 30), (unsigned long long)(((uint64_t)pool->nwin * size) >> 30));
+            pool->nwin, (unsigned long long)((size + WGUARD) >> 30), (unsigned long long)(va_lo >> 30),
+            (unsigned long long)((va_lo + size + WGUARD) >> 30), (unsigned long long)(((uint64_t)pool->nwin * (size + WGUARD)) >> 30));
     return 0;
 }
 

@@ -170,6 +170,7 @@ typedef struct {
     uint64_t val_addr[32];
     const uint32_t *page_host;          /* host 16 KB page for same-page leaf BL inlining, or NULL */
     uint64_t extra_submask;             /* extra 256-byte code_sub bits covered by inlined same-page leaves */
+    uint64_t win_cva_min, win_cva_max;  /* [min, max] range of const-VA windowed accesses that skipped put_win_check */
     int overflow;
 } Emit;
 
@@ -1909,6 +1910,15 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
    win_bits == 16: 16 GB  [4 GB, 20 GB): (addr >> 32) in {1..4} iff ((addr >> 32) - 1) >> 2 == 0.
    win_bits == 12: 12 GB  [0, 12 GB):    (addr >> 32) in {0..2} iff ((addr >> 32) + 1) >> 2 == 0.
    win_bits 30..40: 2^win_bits [0, 2^win_bits). */
+static inline int va_in_win_safe(uint64_t va, int win_bits) {
+    uint64_t guard = 32768ull; /* WGUARD */
+    if (win_bits == 8) return va >= (1ull << 32) && va < (3ull << 32) - guard;
+    if (win_bits == 16) return va >= (1ull << 32) && va < (5ull << 32) - guard;
+    if (win_bits == 12) return va >= 16384ull && va < (3ull << 32) - guard;
+    if (win_bits >= 30 && win_bits <= 40) return va >= 16384ull && va < (1ull << win_bits) - guard;
+    return 0;
+}
+
 static void put_win_check(Emit *e, int dst, int addr, int win_bits) {
     if (win_bits == 8 || win_bits == 16) {
         put(e, UBFM_X(dst, addr, 32, 63));
@@ -2096,8 +2106,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         }
         int rt = op.rt, rt2 = op.rt2;
         int rt_slot = -1, rt2_slot = -1, rt_existed = 0, rt2_existed = 0;
-        uint8_t avoid = (uint8_t)(((host == 15 || e->pin_grp >= 0) ? 4u : 0u) |
-                                  (host == 7 ? 2u : 0u) |
+        uint8_t avoid = (uint8_t)((((!use_pin2 && pinned) || host == 15 || e->pin_grp >= 0) ? 4u : 0u) |
+                                  (((use_pin2 && pinned) || host == 7) ? 2u : 0u) |
                                   (host == 6 ? 1u : 0u));
         if (use_rc(e) && !(both_stolen && !pinned)) {
             if (rt_stolen) {
@@ -2322,15 +2332,32 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         else host = T;
     }
     int reg_offset = op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_LITERAL || op.kind == HV_MEM_LDRA;
-    uint32_t win_cbnz = 0, win_access = 0, win_adr = 0;
+    uint32_t win_cbnz = ~0u, win_access = 0, win_adr = 0;
     int rm_uses_T = op.mode == HV_ADDR_REG && is_stolen(op.rm);
     int win_reused = win && had_win && T == 7 && !rm_uses_T;
     int win_keep = win && !rmw && T == 7 && host != 7 && !rm_uses_T && !(!reg_offset && !op.vec && is_stolen(op.rt)) &&
                    !((op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST) && base_stolen && !sp_base);
     if (win) {
-        put_win_check(e, U, addr, win_bits);
-        win_cbnz = e->n;
-        put(e, CBNZ_X(U)); /* not-taken branch to cold Lfull */
+        int win_const_in = 0;
+        uint64_t wcva = 0;
+        if (!hv_knob[HV_K_TEST3]) {
+            if (literal) {
+                wcva = pc + (uint64_t)op.imm;
+                win_const_in = va_in_win_safe(wcva, win_bits);
+            } else if (op.rn < 31 && e->val_kind[op.rn] == 1 &&
+                       (op.mode == HV_ADDR_OFFSET || op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST)) {
+                wcva = e->val_addr[op.rn] + (uint64_t)(op.mode == HV_ADDR_POST ? 0 : op.imm);
+                win_const_in = va_in_win_safe(wcva, win_bits);
+            }
+        }
+        if (win_const_in) {
+            if (wcva < e->win_cva_min) e->win_cva_min = wcva;
+            if (wcva > e->win_cva_max) e->win_cva_max = wcva;
+        } else {
+            put_win_check(e, U, addr, win_bits);
+            win_cbnz = e->n;
+            put(e, CBNZ_X(U)); /* not-taken branch to cold Lfull */
+        }
         if (!win_reused) put(e, LDR_X(T, 28, HV_CPU_WIN_BASE));
         win_access = e->n;
     } else if (!role) {
@@ -2557,7 +2584,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         uint32_t win_join_hot = e->n;
         cold_on(e);
         uint32_t cold_full = e->n;
-        plink(e, win_cbnz, 0, cold_full, 1);
+        if (win_cbnz != ~0u) plink(e, win_cbnz, 0, cold_full, 1);
         plink(e, win_adr, 0, cold_full, 1);
         int32_t tlb = put_tlb_slot(e, T, U, addr, el_idx);
         put(e, LDP_X_S(U, T, T, tlb)); /* U = tag, T = addend */
@@ -3876,16 +3903,20 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
     int64_t max_span = win_el0 ? WIN_GROUP_SPAN : GROUP_SPAN;
     int cur[32];
     int64_t delta[32];
-    for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
+    int alias_id[32], next_alias = 32;
+    int64_t alias_off[32];
+    for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0, alias_id[r] = r, alias_off[r] = 0;
     int8_t m_cur[64][32];
     int32_t m_delta[64][32];
     uint8_t m_has[64], m_kill[64];
     memset(m_has, 0, sizeof m_has);
     memset(m_kill, 0, sizeof m_kill);
     int fallthrough_dead = 0;
-#define KILL(r) (cur[(r) & 31] = -1)
+#define KILL(r) (cur[(r) & 31] = -1, alias_id[(r) & 31] = next_alias++, alias_off[(r) & 31] = 0)
+#define RESET_ALIASES() do { for (int _ar = 0; _ar < 32; _ar++) alias_id[_ar] = next_alias++, alias_off[_ar] = 0; } while (0)
     for (uint32_t i = 0; i < max && i < HV_MAX_BLOCK_INSNS; i++) {
         if (e->is_merge[i]) {
+            RESET_ALIASES();
             if (i >= 64 || m_kill[i] || !m_has[i]) {
                 for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
             } else if (fallthrough_dead) {
@@ -3895,10 +3926,12 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                     if (cur[r] != m_cur[i][r] || delta[r] != m_delta[i][r]) cur[r] = -1, delta[r] = 0;
             }
         } else if (fallthrough_dead) {
+            RESET_ALIASES();
             for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
         }
         if (e->is_loop_hdr[i]) {
             /* Do not carry pre-loop groups across a loop header so the header stays insn_clean and inlines its back-edge. */
+            RESET_ALIASES();
             for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
         }
         fallthrough_dead = 0;
@@ -3957,26 +3990,42 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
             int rd = insn & 31;
             if (rd == 31 && !(fields & HV_FIELD_RD_SP)) continue;
             /* 64-bit ADD/SUB Xd, Xn, #imm (including SP adjustments and frame-pointer MOV X29, SP):
-               keep Xd in Xn's group with updated offset delta. */
+               keep Xd in Xn's group and pre-first-load alias equivalence class with updated offset. */
             if ((insn & 0xbf800000u) == 0x91000000u) {
                 int rn = (insn >> 5) & 31;
+                int64_t imm = (int64_t)((insn >> 10) & 0xfff) << (((insn >> 22) & 1) ? 12 : 0);
+                if ((insn >> 30) & 1) imm = -imm;
+                int aid = alias_id[rn];
+                int64_t aoff = alias_off[rn] + imm;
                 if (cur[rn] >= 0) {
-                    int64_t imm = (int64_t)((insn >> 10) & 0xfff) << (((insn >> 22) & 1) ? 12 : 0);
-                    if ((insn >> 30) & 1) imm = -imm;
                     int64_t next_d = delta[rn] + imm;
                     if (next_d >= -max_span && next_d <= max_span) {
                         cur[rd] = cur[rn];
                         delta[rd] = next_d;
+                        alias_id[rd] = aid;
+                        alias_off[rd] = aoff;
                         continue;
                     }
                 }
+                cur[rd] = -1;
+                alias_id[rd] = aid;
+                alias_off[rd] = aoff;
+                continue;
             }
-            /* 64-bit MOV Xd, Xm (ORR Xd, XZR, Xm): keep Xd in Xm's group with the same offset delta. */
+            /* 64-bit MOV Xd, Xm (ORR Xd, XZR, Xm): keep Xd in Xm's group and pre-first-load alias class. */
             if ((insn & 0xffe0ffe0u) == 0xaa0003e0u) {
                 int rm = (insn >> 16) & 31;
-                if (rm < 31 && cur[rm] >= 0) {
-                    cur[rd] = cur[rm];
-                    delta[rd] = delta[rm];
+                if (rm < 31) {
+                    int aid = alias_id[rm];
+                    int64_t aoff = alias_off[rm];
+                    if (cur[rm] >= 0) {
+                        cur[rd] = cur[rm];
+                        delta[rd] = delta[rm];
+                    } else {
+                        cur[rd] = -1;
+                    }
+                    alias_id[rd] = aid;
+                    alias_off[rd] = aoff;
                     continue;
                 }
             }
@@ -4028,10 +4077,22 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                 e->grp[e->ngrp++] = (Group){.lo = (int32_t)off, .hi = (int32_t)(off + op.bytes), .store = op.store,
                                             .base = (uint8_t)b, .first = (uint16_t)i, .last = (uint16_t)i};
                 e->gid[i] = (int8_t)cur[b], e->grole[i] = 1, e->goff[i] = (int32_t)off;
+                /* Propagate this new group to pre-first-load aliases (e.g. mov x19, x0 or add x29, sp, #imm). */
+                for (int j = 0; j < 32; j++) {
+                    if (j == b || cur[j] >= 0 || alias_id[j] != alias_id[b]) continue;
+                    int64_t ad = alias_off[j] - alias_off[b];
+                    if (ad >= -max_span && ad <= max_span) {
+                        cur[j] = cur[b];
+                        delta[j] = ad;
+                    }
+                }
             } else if (!g) {
                 cur[b] = -1;
             }
-            if (op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST) delta[b] += op.imm;
+            if (op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST) {
+                delta[b] += op.imm;
+                alias_off[b] += op.imm;
+            }
             if (op.load && !op.vec) {
                 KILL(op.rt);
                 if (op.kind == HV_MEM_PAIR) KILL(op.rt2);
@@ -4044,6 +4105,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
         if (op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST) KILL(op.rn);
         if (op.kind == HV_MEM_VEC_MULTI || op.kind == HV_MEM_VEC_SINGLE) KILL(op.rn);
     }
+#undef RESET_ALIASES
 #undef KILL
     /* A group needs a second access. Determine whether x15 can ever be clobbered before g->last;
        if not, role 1 keeps the host base pinned in x15 for the whole stretch and skips gaddend. */
@@ -4275,6 +4337,8 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->page_host = (b->ram && b->pg < b->ram->npages)
                  ? (const uint32_t *)(const void *)(b->ram->host + (b->pg << HV_TLB_PAGE_BITS)) : NULL;
     e->extra_submask = 0;
+    e->win_cva_min = ~0ull;
+    e->win_cva_max = 0;
     e->tpl_ok = (uint8_t)(hv_knob[HV_K_PATPL] && m->tpl && compact(e) && !e->flat && !e->no_ijc &&
                           !e->slow_mem && !m->trace && m->log < 4 && m->stop_pc == ~0ull && m->stop_pc2 == ~0ull);
     memset(e->pool_va_mask, 0, sizeof e->pool_va_mask);
@@ -4641,6 +4705,7 @@ typedef struct { uint32_t at; uint64_t cva; uint8_t el_idx, reg; } HvTplConstTlb
 typedef struct {
     uint64_t va;
     uint64_t extra_submask;
+    uint64_t win_cva_min, win_cva_max;
     uint32_t ninsns;
     uint32_t nhot, pool_at, ncold;
     uint16_t npool, nrel, nisl, nback, nsite, ncall_hi;
@@ -4781,6 +4846,8 @@ void hv_tpl_record(HvMachine *m, const HvBlock *b) {
     HvTplHdr hdr = {
         .va = b->va,
         .extra_submask = e->extra_submask,
+        .win_cva_min = e->win_cva_min,
+        .win_cva_max = e->win_cva_max,
         .ninsns = b->ninsns,
         .nhot = e->nhot,
         .pool_at = e->pool_at,
@@ -5011,6 +5078,13 @@ static int tpl_try_clone_inner(HvMachine *m, HvBlock *b, uint32_t max_hot, uint3
     e->nconst_tlb = hdr.nconst_tlb;
 
     uint64_t delta = b->va - hdr.va;
+    if (hdr.win_cva_min <= hdr.win_cva_max) {
+        int wb = hv_window_enabled();
+        if (!wb || !va_in_win_safe(hdr.win_cva_min + delta, wb) || !va_in_win_safe(hdr.win_cva_max + delta, wb)) {
+            e->nsite = 0;
+            return 0;
+        }
+    }
     uint64_t xas[64];
     uint32_t xgens[64];
     HvCpu *tcpu = hv_self;
