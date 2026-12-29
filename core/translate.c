@@ -143,6 +143,7 @@ typedef struct {
     uint32_t insn_off[HV_MAX_BLOCK_INSNS];  /* hot word offset at start of guest instruction i */
     uint8_t insn_clean[HV_MAX_BLOCK_INSNS]; /* 1 if instruction i starts with no live pin_grp/pin_win/rc/group assumption */
     uint8_t is_merge[HV_MAX_BLOCK_INSNS];   /* 1 if an earlier inlined forward branch targets guest instruction i */
+    uint8_t is_loop_hdr[HV_MAX_BLOCK_INSNS]; /* 1 if a later inlined backward branch targets guest instruction i */
     uint8_t kind[HV_MAX_BLOCK_INSNS];       /* cached hv_classify(code[i]) for the current block */
     uint8_t gpr_fields[HV_MAX_BLOCK_INSNS]; /* cached hv_gpr_fields(code[i]) for HV_INSN_COPY */
     uint8_t in_grp[HV_MAX_BLOCK_INSNS];     /* 1 if instruction i lies inside (g->first, g->last] of a live group */
@@ -3176,7 +3177,7 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
                     e->val_kind[op.rs] = 0;
                     if (op.kind == HV_MEM_CASP && op.rs + 1 < 31) e->val_kind[op.rs + 1] = 0;
                 }
-                if (op.load && !op.vec) {
+                if ((op.load || op.kind == HV_MEM_CAS || op.kind == HV_MEM_CASP || op.kind == HV_MEM_ATOMIC) && !op.vec) {
                     if (op.rt < 31) e->val_kind[op.rt] = 0;
                     if (op.kind == HV_MEM_PAIR && op.rt2 < 31) e->val_kind[op.rt2] = 0;
                     if (op.kind == HV_MEM_CASP && op.rt + 1 < 31) e->val_kind[op.rt + 1] = 0;
@@ -3558,6 +3559,24 @@ static void pre_scan_merges(Emit *e, const uint32_t *code, uint32_t max, uint64_
     e->sb_safe_end = 0;
     e->inline_b_mask = 0;
     memset(e->is_merge, 0, clear_n);
+    memset(e->is_loop_hdr, 0, clear_n);
+    /* Backward conditional branch targets (try_inline_back_branch runs even when HV_SUPERBLOCKS=0)
+       are loop headers: clear val_kind there so ADRP/ADD base registers before a loop never hardcode
+       iteration-0's TLB slot across a page boundary. */
+    for (uint32_t i = 0; i < clear_n; i++) {
+        if ((HvInsnKind)e->kind[i] != HV_INSN_BRANCH) continue;
+        uint32_t insn = code[i];
+        int cond = (insn & 0x7c000000) != 0x14000000 &&
+                   ((insn & 0xff000000) != 0x54000000 || (insn & 0xf) < 14);
+        if (!cond) continue;
+        int64_t boff = (insn & 0xff000000u) == 0x54000000u ? (sext((insn >> 5) & 0x7ffff, 19) << 2)
+                     : (insn & 0x7e000000u) == 0x36000000u ? (sext((insn >> 5) & 0x3fff, 14) << 2)
+                                                           : (sext((insn >> 5) & 0x7ffff, 19) << 2);
+        if (boff <= 0) {
+            int64_t ti = (int64_t)i + (boff >> 2);
+            if (ti >= 0 && ti <= (int64_t)i) e->is_loop_hdr[(uint32_t)ti] = 1;
+        }
+    }
     if (!superblocks() || e->no_ijc || !e->m->chain || e->m->trace) return;
     uint32_t safe = 0;
     uint64_t cond_fwd = 0;
@@ -4059,10 +4078,13 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
             e->pin_win = 0;
             memset(e->val_kind, 0, sizeof e->val_kind);
         }
+        if (e->is_loop_hdr[i]) memset(e->val_kind, 0, sizeof e->val_kind);
         prev_inline_b = (i < 64 && ((e->inline_b_mask >> i) & 1ull)) ? 1 : 0;
         int in_grp = !e->nogroup && e->in_grp[i];
+        int any_val = 0;
+        for (int r = 0; r < 31; r++) any_val |= e->val_kind[r];
         e->insn_off[i] = e->n;
-        e->insn_clean[i] = (uint8_t)(!e->in_cold && !in_grp && !e->pin_win && e->pin_grp < 0 && e->pin_grp2 < 0 &&
+        e->insn_clean[i] = (uint8_t)(!e->in_cold && !in_grp && !e->pin_win && !any_val && e->pin_grp < 0 && e->pin_grp2 < 0 &&
                                      e->rc_guest[0] < 0 && e->rc_guest[1] < 0 && e->rc_guest[2] < 0);
         uint32_t n0 = e->n;
         ended = translate_one(e, code[i], pc);

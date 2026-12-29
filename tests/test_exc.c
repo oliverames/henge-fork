@@ -763,6 +763,48 @@ int main(void) {
         check("pa_tpl_smc", "x0 == 227 after SMC invalidation", c.x[0], 227);
         check("pa_tpl_smc", "ADRP x3 == va3", c.x[3], va3);
 
+        /* Regression test (Wave 44 backward-loop val_kind leak):
+           ADRP + ADD before a self-loop that steps [x0], #8 across a 16 KB page boundary
+           (va1+0x3ff0 -> va1+0x4008). Without clearing val_kind at backward loop headers,
+           has_cva hardcodes va1's TLB slot and livelocks forever on va1+0x4000. */
+        {
+            uint64_t *d0 = (uint64_t *)(void *)(tmem + 16384 * 5 + 0x3ff0);
+            uint64_t *d1 = (uint64_t *)(void *)(tmem + 16384 * 6 + 0x0000);
+            d0[0] = 11;
+            d0[1] = 22;
+            d1[0] = 33;
+            d1[1] = 44;
+            uint32_t *lp = (uint32_t *)(void *)(tmem + 16384 * 5 + 0x200);
+            lp[0] = 0x90000000u; /* adrp x0, va1 (page 0) */
+            lp[1] = 0x91400c00u; /* add  x0, x0, #0x3000 */
+            lp[2] = 0x913fc000u; /* add  x0, x0, #0xff0 */
+            lp[3] = 0xd2800081u; /* mov  x1, #4 */
+            lp[4] = 0xd2800003u; /* mov  x3, #0 */
+            lp[5] = 0xf8408402u; /* loop: ldr x2, [x0], #8 */
+            lp[6] = 0x8b020063u; /* add  x3, x3, x2 */
+            lp[7] = 0xf1000421u; /* subs x1, x1, #1 */
+            lp[8] = 0x54ffffa1u; /* b.ne -12 (lp[5]) */
+            lp[9] = 0xd503207fu; /* wfi */
+            hv_invalidate_code(&m, pg1_pa);
+            int saved_sb = hv_knob[HV_K_SUPERBLOCKS];
+            for (int sb = 0; sb <= 1; sb++) {
+                hv_knob[HV_K_SUPERBLOCKS] = sb;
+                hv_flush_blocks(&m);
+                hv_cpu_reset(&c, &m);
+                c.ttbr0_el1 = pt_l0;
+                c.tcr_el1 = tcr16k;
+                c.mair_el1 = 0xff;
+                c.vbar_el1 = va_vec;
+                c.sctlr_el1 |= 1;
+                c.sp = va_dat + 4096;
+                c.pc = va1 + 0x200;
+                hv_run(&c);
+                check(sb ? "cva_loop_sb1" : "cva_loop_sb0", "cross-page sum == 110", c.x[3], 110);
+                check(sb ? "cva_loop_sb1" : "cva_loop_sb0", "x0 == va1+0x4010", c.x[0], va1 + 0x4010);
+            }
+            hv_knob[HV_K_SUPERBLOCKS] = saved_sb;
+        }
+
         m.stats_interval = 0;
         hv_knob[HV_K_PATPL] = prev_tpl;
     }
