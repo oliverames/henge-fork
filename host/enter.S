@@ -353,10 +353,12 @@ Lht_refill_fail:
     sub x0, x28, #CPU_BASE_PAGES, lsl #12
     ldr x1, [x28, #0x130]
     b Lcall_hv_helper
-3:  // Zero-NEON fast path for MSR (3), SYS (4), SVC (5), and ERET (6) without touching NZCV.
+3:  // Zero-NEON fast path for MRS (2), MSR (3), SYS (4), SVC (5), and ERET (6) without touching NZCV.
     ldr w15, [x6, #12]
     and w15, w15, #0xff
-    sub w15, w15, #3
+    sub w15, w15, #2
+    cbz w15, Lfast_el
+    sub w15, w15, #1
     lsr w15, w15, #2
     cbz w15, Lfast_el
     stp x0, x1, [x28]

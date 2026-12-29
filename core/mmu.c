@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "exception.h"
+#include "gicv3.h"
 #include "machine.h"
 #include "translate.h"
 
@@ -1863,7 +1864,44 @@ static inline uint64_t fast_host_now(void) {
 #endif
 }
 
-/* Zero-NEON fast path for MSR TTBR0_EL1, SVC, ERET, DC ZVA, AT S1E*, and single/range TLBI
+/* Local GICv3 fast helpers (zero libc, zero NEON): caller holds g->cpu[c].lock and spi_pending_cnt == 0. */
+static int fast_gic_hppi_local(HvGic *g, int c) {
+    HvGicCpu *k = &g->cpu[c];
+    uint32_t ctlr = __atomic_load_n(&g->ctlr, __ATOMIC_ACQUIRE);
+    int en0 = (ctlr & 1u) && (k->igrpen0 & 1u);
+    int en1 = (ctlr & 2u) && (k->igrpen1 & 1u);
+    int best = 1023, best_prio = 0x100;
+    for (uint32_t bits = k->ppi_on; bits; bits &= bits - 1) {
+        int i = __builtin_ctz(bits);
+        if (!k->enabled[i] || k->active[i]) continue;
+        if (!k->latch[i] && (k->edge[i] || !k->level[i])) continue;
+        if (!(k->group[i] ? en1 : en0)) continue;
+        if (k->priority[i] < best_prio) {
+            best = i;
+            best_prio = k->priority[i];
+        }
+    }
+    if (best == 1023) return 1023;
+    int run_prio = k->depth ? k->stack[k->depth - 1].prio : 0x100;
+    if (best_prio >= (int)(k->pmr & 0xffu) || best_prio >= run_prio) return 1023;
+    return best;
+}
+
+static void fast_gic_update_local_self(HvGic *g, HvCpu *cpu, int c) {
+    HvPerCpu *p = cpu->pc_state;
+    HvGicCpu *k = &g->cpu[c];
+    int i = fast_gic_hppi_local(g, c);
+    int grp = i != 1023 ? k->group[i] : -1;
+    int irq = grp == 1, fiq = grp == 0;
+    p->irq_line = irq;
+    p->fiq_line = fiq;
+    if ((irq && !(cpu->daif & HV_PSTATE_I)) || (fiq && !(cpu->daif & HV_PSTATE_F))) {
+        __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_RELAXED);
+        if (cpu->m->stats_interval) cpu->m->stats.kick_src[4]++;
+    }
+}
+
+/* Zero-NEON fast path for MRS ICC_IAR0/1, MSR ICC_EOIR0/1, TTBR0, CNTV_TVAL/CVAL, SYS, SVC, and ERET
    (compiled with -mgeneral-regs-only, zero libc calls). Guest Xt is passed in x2 by put_helper.
    Returns:
      0   : not handled (caller falls back to full hv_helper)
@@ -1875,6 +1913,39 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
     HvPerCpu *p = cpu->pc_state;
     if (!m || !p || !m->chain || m->trace || m->log >= 2 || cpu->halted || cpu->off) return 0;
     uint32_t op = info->op & 0xffu;
+    if (op == HV_OP_MRS) {
+        if (cpu->el == 0 || !m->gic || cpu->index >= HV_MAX_CPUS) return 0;
+        uint32_t insn = info->insn;
+        uint32_t reg = (insn >> 5) & 0xffffu;
+        int grp;
+        if (reg == (3u << 14 | 0u << 11 | 12u << 7 | 12u << 3 | 0u)) grp = 1;      /* ICC_IAR1_EL1 */
+        else if (reg == (3u << 14 | 0u << 11 | 12u << 7 | 8u << 3 | 0u)) grp = 0;  /* ICC_IAR0_EL1 */
+        else return 0;
+        uint32_t rt = insn & 31u;
+        /* Only write registers reloaded by AFTER_C or resident in HvCpu (x0..x8, x15..x18, x28, x30, xzr). */
+        if (!((0xd00781ffu >> rt) & 1u)) return 0;
+        HvGic *g = m->gic;
+        int c = (int)cpu->index;
+        HvGicCpu *k = &g->cpu[c];
+        hv_gic_cpu_lock(k);
+        if (atomic_load_explicit(&k->spi_pending_cnt, memory_order_acquire) != 0) {
+            hv_gic_cpu_unlock(k);
+            return 0;
+        }
+        int i = fast_gic_hppi_local(g, c);
+        uint64_t v = 1023;
+        if (i != 1023 && k->group[i] == grp) {
+            k->active[i] = 1;
+            k->latch[i] = 0;
+            if (k->depth < 32) k->stack[k->depth++] = (HvGicActive){(uint16_t)i, k->priority[i], (uint8_t)grp};
+            fast_gic_update_local_self(g, cpu, c);
+            v = (uint64_t)i;
+        }
+        hv_gic_cpu_unlock(k);
+        if (rt != 31u) cpu->x[rt] = v;
+        if (m->stats_interval) m->stats.helper[HV_OP_MRS]++;
+        return cpu->helper_ret;
+    }
     if (op == HV_OP_MSR) {
         uint32_t insn = info->insn;
         if (((insn >> 19) & 3u) == 0) return 0; /* MSR (immediate) */
@@ -1892,17 +1963,54 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
                 if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
                 return cpu->helper_ret;
             }
-            /* Enabled, unmasked virtual timer re-armed in the future while PPI line is low and physical timer is off. */
-            if (!(cpu->cntv_ctl & 2u) && !(cpu->cntp_ctl & 1u) && p->vtimer_level &&
-                (now - cpu->cntvoff) < new_cval && !__atomic_load_n(p->vtimer_level, __ATOMIC_RELAXED)) {
-                cpu->cntv_cval = new_cval;
-                cpu->timer_due = new_cval + cpu->cntvoff;
-                if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
-                return cpu->helper_ret;
+            /* Enabled, unmasked virtual timer re-armed in the future while physical timer is off. */
+            if (!(cpu->cntv_ctl & 2u) && !(cpu->cntp_ctl & 1u) && p->vtimer_level && (now - cpu->cntvoff) < new_cval) {
+                if (!__atomic_load_n(p->vtimer_level, __ATOMIC_RELAXED)) {
+                    cpu->cntv_cval = new_cval;
+                    cpu->timer_due = new_cval + cpu->cntvoff;
+                    if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
+                    return cpu->helper_ret;
+                }
+                HvGic *g = m->gic;
+                if (g && cpu->index < HV_MAX_CPUS) {
+                    int c = (int)cpu->index;
+                    HvGicCpu *k = &g->cpu[c];
+                    hv_gic_cpu_lock(k);
+                    if (atomic_load_explicit(&k->spi_pending_cnt, memory_order_acquire) == 0) {
+                        k->level[27] = 0; /* HV_PPI_VTIMER */
+                        fast_gic_update_local_self(g, cpu, c);
+                        hv_gic_cpu_unlock(k);
+                        cpu->cntv_cval = new_cval;
+                        cpu->timer_due = new_cval + cpu->cntvoff;
+                        if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
+                        return cpu->helper_ret;
+                    }
+                    hv_gic_cpu_unlock(k);
+                }
             }
             return 0;
         }
         if (cpu->el == 0) return 0;
+        /* ICC_EOIR1_EL1 (S3_0_C12_C12_1) / ICC_EOIR0_EL1 (S3_0_C12_C8_1) for local SGI/PPIs (< 32). */
+        if (reg == (3u << 14 | 0u << 11 | 12u << 7 | 12u << 3 | 1u) ||
+            reg == (3u << 14 | 0u << 11 | 12u << 7 | 8u << 3 | 1u)) {
+            HvGic *g = m->gic;
+            uint32_t intid = (uint32_t)(xt & 0xffffffu);
+            if (!g || cpu->index >= HV_MAX_CPUS || intid >= 32u) return 0;
+            int c = (int)cpu->index;
+            HvGicCpu *k = &g->cpu[c];
+            hv_gic_cpu_lock(k);
+            if (atomic_load_explicit(&k->spi_pending_cnt, memory_order_acquire) != 0) {
+                hv_gic_cpu_unlock(k);
+                return 0;
+            }
+            if (k->depth) k->depth--;
+            if (!(k->icc_ctlr & 2u)) k->active[intid] = 0;
+            fast_gic_update_local_self(g, cpu, c);
+            hv_gic_cpu_unlock(k);
+            if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
+            return cpu->helper_ret;
+        }
         /* TTBR0_EL1 (S3_0_C2_C0_0): process switch without saving/restoring NEON q0..q31. */
         if (reg != (3u << 14 | 0u << 11 | 2u << 7 | 0u << 3 | 0u)) return 0;
         if (hv_knob[HV_K_EL0WINDOW] || hv_knob[HV_K_SHAREDKEEP] >= 2 || hv_knob[HV_K_NOSTASH] ||

@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include "sysreg.h"
+#include "timer.h"
 #include "vmapple.h"
 
 DECLARE_PROGRAM(p_timer_irq);
@@ -572,8 +573,46 @@ static void test_guest_programs(void) {
         check("not absurdly long (< 50 ms)", hv_counter() - t0 < 24000 * 50, 1);
         check("no stray exceptions", cpu.x[23], 0);
         check("RPR idle after EOI", cpu.x[12], 0xff);
+        int v_ok = 1;
+        for (int vi = 0; vi < 32; vi++)
+            if (cpu.v[vi] != init.v[vi]) v_ok = 0;
+        check("timer IRQ preserves SIMD v0..v31", v_ok, 1);
     } else {
         failures++;
+    }
+
+    /* Wave 34: zero-NEON fast path for local ICC_IAR1_EL1, CNTV_TVAL_EL0 clearing vtimer_level, and ICC_EOIR1_EL1. */
+    {
+        static const uint32_t fast_gic_prog[] = {
+            0xd538cc00u, /* mrs x0, icc_iar1_el1 */
+            0xd51be301u, /* msr cntv_tval_el0, x1 */
+            0xd518cc20u, /* msr icc_eoir1_el1, x0 */
+            0xd503201fu, /* nop (stop) */
+        };
+        uint64_t prog_pa = VMAPPLE_MEM + 0x20000;
+        hv_phys_write(&m, prog_pa, fast_gic_prog, sizeof fast_gic_prog);
+        hv_invalidate_code(&m, prog_pa);
+        hv_cpu_reset(&cpu, &m);
+        seed_cpu(&cpu, 11, VMAPPLE_MEM + 0x10000);
+        HvCpu vref = cpu;
+        cpu.el = 1;
+        cpu.daif = 0x3c0;
+        cpu.cntv_ctl = 1; /* enabled, unmasked */
+        cpu.cntp_ctl = 0;
+        cpu.x[1] = 24000000ull; /* 1s in the future */
+        hv_gicv3_set_ppi(g, 0, HV_PPI_VTIMER, 1);
+        check("fast_gic vtimer_level armed", g->cpu[0].level[HV_PPI_VTIMER], 1);
+        cpu.pc = prog_pa;
+        m.stop_pc = prog_pa + 12;
+        hv_run(&cpu);
+        check("fast_gic ICC_IAR1 returned PPI 27", cpu.x[0], HV_PPI_VTIMER);
+        check("fast_gic CNTV_TVAL cleared vtimer_level", g->cpu[0].level[HV_PPI_VTIMER], 0);
+        check("fast_gic EOIR1 cleared active + depth", g->cpu[0].active[HV_PPI_VTIMER] | (uint64_t)g->cpu[0].depth, 0);
+        int v_ok = 1;
+        for (int vi = 0; vi < 32; vi++)
+            if (cpu.v[vi] != vref.v[vi]) v_ok = 0;
+        check("fast_gic SIMD v0..v31 preserved untouched", v_ok, 1);
+        m.stop_pc = 0;
     }
 
     board.uart->output = capture_uart;

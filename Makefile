@@ -76,7 +76,7 @@ $(B)/hengevm: host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/
 	    -framework AppKit -framework QuartzCore -o $@
 
 # mmu.c and window.c (which its TLB drops call): no SIMD (hv_tlb_refill runs with the guest's SIMD registers live).
-$(B)/mmu.o: core/mmu.c core/*.h host/*.h | $(B)
+$(B)/mmu.o: core/mmu.c core/*.h host/*.h devices/gicv3.h | $(B)
 	$(CC) $(CFLAGS) -mgeneral-regs-only -c $< -o $@
 $(B)/window.o: core/window.c core/*.h host/*.h | $(B)
 	$(CC) $(CFLAGS) -mgeneral-regs-only -c $< -o $@
@@ -401,7 +401,7 @@ SANITIZE = -fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize-re
 ASAN_OBJ = $(patsubst $(B)/%,$(AB)/%,$(ENGINE) $(DEV))
 
 # As plain objects: the sanitizers' run-time uses SIMD registers, which are the guest's while this code runs.
-$(AB)/mmu.o $(AB)/window.o: $(AB)/%.o: core/%.c core/*.h host/*.h | $(AB)
+$(AB)/mmu.o $(AB)/window.o: $(AB)/%.o: core/%.c core/*.h host/*.h devices/gicv3.h | $(AB)
 	$(CC) $(CFLAGS) -mgeneral-regs-only -c $< -o $@
 $(AB)/%.o: core/%.c core/*.h host/*.h | $(AB)
 	$(CC) $(CFLAGS) $(SANITIZE) -c $< -o $@

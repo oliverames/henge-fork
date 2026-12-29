@@ -1,7 +1,6 @@
 #ifndef HENGEVM_GICV3_H
 #define HENGEVM_GICV3_H
 
-#include <os/lock.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -21,7 +20,7 @@ typedef struct HvGicActive {
 /* One CPU's redistributor (its SGIs and PPIs) and CPU interface.
    Aligned to 128 bytes so adjacent vCPUs never false-share cache lines. */
 typedef struct HvGicCpu {
-    _Alignas(128) os_unfair_lock lock; /* protects banked per-CPU state; lock order: g->mu -> cpu[c].lock */
+    _Alignas(128) _Atomic uint32_t lock; /* protects banked per-CPU state; lock order: g->mu -> cpu[c].lock */
     _Atomic uint32_t spi_pending_cnt;  /* pending (enabled & !active) SPIs currently routed to this CPU */
     uint8_t group[32], grpmod[32], enabled[32], latch[32], level[32], active[32], priority[32], edge[32];
     uint32_t waker;
@@ -50,6 +49,20 @@ typedef struct HvGic {
     uint64_t spi_on[(HV_GIC_NUM_IRQS + 63) / 64]; /* SPIs that may be enabled (a superset: hppi checks each) */
     HvGicCpu cpu[HV_MAX_CPUS];
 } HvGic;
+
+static inline void hv_gic_cpu_lock(HvGicCpu *k) {
+    while (atomic_exchange_explicit(&k->lock, 1u, memory_order_acquire)) {
+        while (atomic_load_explicit(&k->lock, memory_order_relaxed)) {
+#if defined(__aarch64__)
+            __asm__ volatile("yield");
+#endif
+        }
+    }
+}
+
+static inline void hv_gic_cpu_unlock(HvGicCpu *k) {
+    atomic_store_explicit(&k->lock, 0u, memory_order_release);
+}
 
 HvGic *hv_gicv3_create(HvMachine *m, uint64_t dist_pa, uint64_t redist_pa);
 /* Drive an SPI's input line (32+). */

@@ -3785,9 +3785,9 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
             else {
                 uint64_t pa = (b->pa & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | (t & ((1ull << HV_TLB_PAGE_BITS) - 1));
                 HvBlock *tb = hv_block_find(m, hv_block_hash(t, pa, b->flags), t, pa, b->flags, b->gen);
-                /* Only to this CPU's own blocks: one another CPU just wrote must be
-                   entered through an isb first (the dispatcher, a light lookup). */
-                if (tb && tb->maker == b->maker) code = tb->code;
+                /* Cross-CPU targets are ISB-safe: hv_jit_finish2 runs dsb ish + isb on this CPU,
+                   and other CPUs entering b see jit_pub_seq advanced (after tb) and run isb first. */
+                if (tb) code = tb->code;
             }
         } else {
             uint64_t tpage = t & ~((1ull << HV_TLB_PAGE_BITS) - 1);
@@ -3799,7 +3799,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
                 uint64_t tpa = page_pa | (t & ((1ull << HV_TLB_PAGE_BITS) - 1));
                 uint32_t tgen = __atomic_load_n(&tram->page_gen[tpg], __ATOMIC_ACQUIRE);
                 HvBlock *tb = hv_block_find(m, hv_block_hash(t, tpa, b->flags), t, tpa, b->flags, tgen);
-                if (tb && tb->maker == b->maker) {
+                if (tb) {
                     code = tb->code;
                     e->site[k].xram = tram;
                     e->site[k].xpg = tpg;
