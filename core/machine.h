@@ -334,7 +334,8 @@ typedef struct HvMachine {
        block (0: a same-page exit), and once chained, the target's physical page
        (| 1) so that invalidating its code can unchain it. Doubly linked on HvRam.xhead
        through slot_xnext/slot_xprev (slot + 1, 0 at the ends) for O(1) removal on eviction. */
-    uint64_t *slot_xa, *slot_xpa;
+    uint64_t *slot_xa;
+    uint32_t *slot_xpa; /* compact (pa >> 11) + 1: covers 8 TB guest PA + 2 KB slice in 4 B/slot (~96 MiB saved) */
     uint32_t *slot_xnext, *slot_xprev, nxchained;
     HvExitInfo *slot_info;   /* where each exit goes, for its stub's thunk */
     /* Incoming chain list per target JIT segment (slot_tseg = seg + 1 when chained, 0 otherwise)
@@ -514,10 +515,19 @@ static inline void hv_slot_xlist_insert(HvMachine *m, HvRam *ram, uint64_t pg, u
     m->nxchained++;
 }
 
+static inline uint32_t hv_xpa_enc(uint64_t pa) {
+    return (uint32_t)((pa >> 11) + 1u);
+}
+
+static inline uint64_t hv_xpa_dec(uint32_t enc) {
+    return ((uint64_t)(enc - 1u)) << 11;
+}
+
 static inline void hv_slot_xlist_unlink(HvMachine *m, uint32_t idx) {
-    uint64_t xpa = m->slot_xpa[idx];
-    if (!xpa) return;
-    HvRam *ram = hv_ram_lookup(m, xpa & ~1ull);
+    uint32_t xpa_enc = m->slot_xpa[idx];
+    if (!xpa_enc) return;
+    uint64_t xpa = hv_xpa_dec(xpa_enc);
+    HvRam *ram = hv_ram_lookup(m, xpa);
     if (ram) {
         uint64_t pg = (xpa - ram->pa) >> HV_TLB_PAGE_BITS;
         uint32_t prev = m->slot_xprev[idx], next = m->slot_xnext[idx];

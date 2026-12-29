@@ -505,6 +505,7 @@ static uint32_t hint_slot(uint64_t key) {
 static inline uint64_t ijc_none(uint32_t index) { return index ? 0 : 4; }
 
 void hv_ijc_empty(HvPerCpu *p, uint32_t tables) {
+    if (!p || !p->ijc) return;
     for (int t = 0; t < HV_IJC_TABLES; t++) {
         uint64_t *tab = p->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8);
         if (tables & p->ijc_tables_used & 1u << t) memset(tab, 0, HV_IJC_TABLE_BYTES);
@@ -1761,6 +1762,20 @@ uint64_t hv_itlb_lookup_only(HvCpu *cpu, uint64_t va, int el) {
     return 0;
 }
 
+/* Lookup iTLB or WalkCache-backed page walk WITHOUT polluting the iTLB (for cold cross-page edges and PA-template clones). */
+uint64_t hv_itlb_lookup_or_walk(HvCpu *cpu, uint64_t va, int el) {
+    uint64_t ekey_va = (va & ~PAGE_MASK) | (uint64_t)(el != 0);
+    HvTlbEntry *te = hv_tlb_ent(cpu, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 3);
+    if (te->tag == hv_exec_key(ekey_va, te->addend)) return (uint64_t)te->addend;
+    HvWalk w;
+    mmu_walk(cpu, va, HV_ACC_EXEC, el, &w, hv_knob[HV_K_WALKCACHE]);
+    if (w.fsc || w.block_size < (1ull << HV_TLB_PAGE_BITS)) return 0;
+    uint64_t page_pa = w.pa & ~PAGE_MASK;
+    HvRam *ram = ram_of(cpu->m, page_pa);
+    if (!ram || page_pa < ram->pa || page_pa + PAGE_MASK + 1 - ram->pa > ram->size) return 0;
+    return (uint64_t)(uintptr_t)(ram->host + (page_pa - ram->pa)) - (va & ~PAGE_MASK);
+}
+
 uint64_t hv_itlb_lookup_or_fill(HvCpu *cpu, uint64_t va, int el) {
     uint64_t ekey_va = (va & ~PAGE_MASK) | (uint64_t)(el != 0);
     HvTlbEntry *te = hv_tlb_ent(cpu, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 3);
@@ -2746,14 +2761,21 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
                         k->level[27] = 0; /* HV_PPI_VTIMER */
                         fast_gic_update_local_self(g, cpu, c);
                         hv_gic_cpu_unlock(k);
-                        cpu->cntv_cval = new_cval;
-                        uint64_t due = new_cval + cpu->cntvoff;
-                        cpu->timer_due = due;
-                        if (due && due < __atomic_load_n(&m->kicker_next_wake, __ATOMIC_RELAXED)) hv_kicker_wake(m);
-                        if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
-                        return cpu->helper_ret;
+                    } else {
+                        hv_gic_cpu_unlock(k);
+                        hv_gic_dist_lock(g);
+                        hv_gic_cpu_lock(k);
+                        k->level[27] = 0;
+                        fast_gic_update_full_self(g, cpu, c);
+                        hv_gic_cpu_unlock(k);
+                        hv_gic_dist_unlock(g);
                     }
-                    hv_gic_cpu_unlock(k);
+                    cpu->cntv_cval = new_cval;
+                    uint64_t due = new_cval + cpu->cntvoff;
+                    cpu->timer_due = due;
+                    if (due && due < __atomic_load_n(&m->kicker_next_wake, __ATOMIC_RELAXED)) hv_kicker_wake(m);
+                    if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
+                    return cpu->helper_ret;
                 }
             }
             return 0;
@@ -2783,13 +2805,20 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
                     k->level[27] = 0; /* HV_PPI_VTIMER */
                     fast_gic_update_local_self(g, cpu, c);
                     hv_gic_cpu_unlock(k);
-                    cpu->cntv_ctl = nv;
-                    cpu->timer_due = due;
-                    if (due && due < __atomic_load_n(&m->kicker_next_wake, __ATOMIC_RELAXED)) hv_kicker_wake(m);
-                    if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
-                    return cpu->helper_ret;
+                } else {
+                    hv_gic_cpu_unlock(k);
+                    hv_gic_dist_lock(g);
+                    hv_gic_cpu_lock(k);
+                    k->level[27] = 0;
+                    fast_gic_update_full_self(g, cpu, c);
+                    hv_gic_cpu_unlock(k);
+                    hv_gic_dist_unlock(g);
                 }
-                hv_gic_cpu_unlock(k);
+                cpu->cntv_ctl = nv;
+                cpu->timer_due = due;
+                if (due && due < __atomic_load_n(&m->kicker_next_wake, __ATOMIC_RELAXED)) hv_kicker_wake(m);
+                if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
+                return cpu->helper_ret;
             }
             return 0;
         }
@@ -2834,7 +2863,7 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
             return cpu->helper_ret;
         }
-        /* ICC_PMR_EL1 (S3_0_C4_C6_0): zero-NEON GIC priority mask write when no SPI pending. */
+        /* ICC_PMR_EL1 (S3_0_C4_C6_0): zero-NEON GIC priority mask write (local + SPI pending). */
         if (reg == (3u << 14 | 0u << 11 | 4u << 7 | 6u << 3 | 0u)) {
             HvGic *g = m->gic;
             if (!g || cpu->index >= HV_MAX_CPUS) return 0;
@@ -2845,11 +2874,17 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
                 k->pmr = xt & 0xffu;
                 fast_gic_update_local_self(g, cpu, c);
                 hv_gic_cpu_unlock(k);
-                if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
-                return cpu->helper_ret;
+            } else {
+                hv_gic_cpu_unlock(k);
+                hv_gic_dist_lock(g);
+                hv_gic_cpu_lock(k);
+                k->pmr = xt & 0xffu;
+                fast_gic_update_full_self(g, cpu, c);
+                hv_gic_cpu_unlock(k);
+                hv_gic_dist_unlock(g);
             }
-            hv_gic_cpu_unlock(k);
-            return 0;
+            if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
+            return cpu->helper_ret;
         }
         /* ICC_SGI1R_EL1 / ICC_ASGI1R_EL1 / ICC_SGI0R_EL1: zero-NEON fast path for single or multi-target SGIs
            including lock-free ulock wakeup of sleeping WFI targets (when no target has a pending SPI). */

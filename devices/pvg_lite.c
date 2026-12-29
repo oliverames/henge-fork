@@ -90,7 +90,7 @@ struct HvPvgLite {
     uint32_t task_root[512]; /* page of each task's root, by the id in commands */
     uint64_t task_objects[512], task_placement[512]; /* task offsets of its object lists */
     int old_driver; /* macOS 14's (and older?) GPU driver: object lists at a fixed place, compact surface descriptions */
-    uint8_t obj_seen[512][8192];
+    uint8_t (*obj_seen)[8192]; /* lazily allocated only when HV_PVG_TALLY is enabled (saves 4 MiB) */
     int tally;
     uint64_t counts[6][256];
     uint64_t execs, bad;
@@ -633,7 +633,12 @@ int hv_pvg_lite_frame(HvPvgLite *p, const uint8_t **pixels, uint32_t *width, uin
 }
 
 static void tally_object(HvPvgLite *p, uint32_t task, uint32_t ref, const char *why) {
-    if (task >= 512 || ref >= 8192 || !ref || p->obj_seen[task][ref]) return;
+    if (task >= 512 || ref >= 8192 || !ref) return;
+    if (!p->obj_seen) {
+        p->obj_seen = calloc(512, sizeof *p->obj_seen);
+        if (!p->obj_seen) return;
+    }
+    if (p->obj_seen[task][ref]) return;
     p->obj_seen[task][ref] = 1;
     uint32_t e[3] = {0}, pl[6] = {0};
     if (task_read(p, task, p->task_objects[task] + ref * 12ull, e, 12)) return;
@@ -1176,6 +1181,7 @@ void hv_pvg_lite_destroy(HvPvgLite *p) {
     if (!p) return;
     hv_pvg_metal_destroy(atomic_exchange(&p->metal, NULL));
     if (p->layer) CFRelease(p->layer);
+    free(p->obj_seen);
     pthread_mutex_destroy(&p->pvg_mu);
     free(p);
 }

@@ -315,6 +315,7 @@ typedef struct Gpu Gpu;
     id<MTLCommandQueue> present_queue;
     id<MTLEvent> present_event;
     uint64_t present_event_val; /* worker only: latest value signaled on r->queue */
+    uint64_t last_present_signal_seq; /* worker only: commit_seq covered by present_event_val */
     uint64_t screen_event_val;  /* protected by screen_lock: value present_queue waits for */
     os_unfair_lock defer_lock;
     uint64_t commit_seq;    /* worker + defer_lock: monotonic real-CB commit counter */
@@ -3470,10 +3471,6 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
     os_unfair_lock_lock(&defer_lock);
     uint64_t my_seq = ++commit_seq;
     os_unfair_lock_unlock(&defer_lock);
-    if (present_event && present_queue) {
-        uint64_t ev = ++present_event_val;
-        [cb encodeSignalEvent:present_event value:ev];
-    }
     atomic_fetch_add(&inflight, 1);
     dispatch_group_enter(completions);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
@@ -4026,6 +4023,28 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         if (linear_texture_fits(device, t, surface->first, surface->row, ((id<MTLBuffer>)surface->object).length))
             surface->scanout = [(id<MTLBuffer>)surface->object newTextureWithDescriptor:t offset:surface->first bytesPerRow:surface->row];
         if (!surface->scanout) { [self complain:[NSString stringWithFormat:@"no scanout for surface %llu, row %llu", mapping, surface->row]]; return; }
+    }
+    /* Signal present_event lazily once per displayed frame instead of on every offscreen GPU command buffer. */
+    if (present_event && present_queue) {
+        if (batch_cb) {
+            uint64_t ev = ++present_event_val;
+            [batch_cb encodeSignalEvent:present_event value:ev];
+            [self flushBatchCb];
+            last_present_signal_seq = commit_seq;
+        } else {
+            os_unfair_lock_lock(&defer_lock);
+            uint64_t cseq = commit_seq, dseq = completed_seq;
+            os_unfair_lock_unlock(&defer_lock);
+            if (cseq > dseq && cseq > last_present_signal_seq) {
+                id<MTLCommandBuffer> sig = [queue commandBufferWithUnretainedReferences];
+                if (sig) {
+                    uint64_t ev = ++present_event_val;
+                    [sig encodeSignalEvent:present_event value:ev];
+                    [sig commit];
+                    last_present_signal_seq = cseq;
+                }
+            }
+        }
     }
     os_unfair_lock_lock(&screen_lock);
     screen_tex = surface->scanout, screen_half = half, screen_w = surface->surface_w, screen_h = surface->surface_h;

@@ -187,18 +187,8 @@ static int init_rest(HvMachine *m) {
     hv_jit_ring(&m->jit, hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : 8);
     if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa ||
         !m->slot_xnext || !m->slot_xprev || !m->slot_tseg || !m->slot_tprev || !m->slot_tnext) return -1;
-    for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
-        HvPerCpu *p = &m->percpu[i];
-        p->ijc = calloc(HV_IJC_TABLES * HV_IJC_TABLE_BYTES / 8, 8);
-        p->ucode = calloc(1u << HV_UCODE_BITS, 8);
-        p->cid_chunks = calloc(65536, sizeof *p->cid_chunks);
-        if (!p->ijc || !p->ucode || !p->cid_chunks) return -1;
-        for (int k = 0; k < HV_STASHES; k++) {
-            p->stash[k].slot = calloc(HV_STASH_CAP, sizeof *p->stash[k].slot);
-            p->stash[k].ent = calloc(HV_STASH_CAP, sizeof *p->stash[k].ent);
-            if (!p->stash[k].slot || !p->stash[k].ent) return -1;
-        }
-    }
+    /* Per-CPU IJC, ucode, cid_chunks, and TLB stashes are allocated lazily in hv_cpu_reset_index so unused
+       slots out of HV_MAX_CPUS=8 consume zero memory (~140-210 MiB saved on 2-4 vCPU iPhone Duo configs). */
     hv_tpl_init(m, bytes);
     return 0;
 }
@@ -687,7 +677,7 @@ static void invalidate_code_impl(HvMachine *m, uint64_t pa, int slice) {
     for (uint32_t k = r->xhead[pg]; k;) {
         uint32_t idx = k - 1;
         uint32_t next_k = m->slot_xnext[idx];
-        if (partial && (int)((m->slot_xpa[idx] >> 11) & 7u) != slice) {
+        if (partial && (int)((m->slot_xpa[idx] - 1u) & 7u) != slice) {
             k = next_k;
             continue;
         }
@@ -879,6 +869,17 @@ void hv_cpu_reset(HvCpu *cpu, HvMachine *m) {
     hv_cpu_reset_index(cpu, m, 0);
 }
 
+static void hv_percpu_ensure(HvPerCpu *p) {
+    if (p->ijc) return;
+    p->ijc = calloc(HV_IJC_TABLES * HV_IJC_TABLE_BYTES / 8, 8);
+    p->ucode = calloc(1u << HV_UCODE_BITS, 8);
+    p->cid_chunks = calloc(65536, sizeof *p->cid_chunks);
+    for (int k = 0; k < HV_STASHES; k++) {
+        p->stash[k].slot = calloc(HV_STASH_CAP, sizeof *p->stash[k].slot);
+        p->stash[k].ent = calloc(HV_STASH_CAP, sizeof *p->stash[k].ent);
+    }
+}
+
 void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     /* Everything but m and pc_state: other CPUs' TLBIs read those of a CPU
        being started (PSCI CPU_ON) at any time. */
@@ -895,6 +896,7 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     if (m->ncpus <= (int)index) m->ncpus = (int)index + 1;
     if (index == 0) m->cpu = cpu;
     HvPerCpu *p = cpu->pc_state;
+    hv_percpu_ensure(p);
     /* Ids start over, so entries tagged with the old ones must go. */
     hv_ijc_empty(p, 0xffff);
     memset(p->ijc_keyed, 0, sizeof p->ijc_keyed);

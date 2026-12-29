@@ -747,7 +747,7 @@ static uint64_t cross_addend_cold(Emit *e, uint64_t target, int cold) {
     HvCpu *cpu = hv_self;
     if (off || !cpu || e->no_ijc || !e->m->chain) return 0;
     int el = (e->flags & HV_BLOCK_EL1) ? 1 : 0;
-    if (cold) return hv_itlb_lookup_only(cpu, target, el);
+    if (cold) return hv_itlb_lookup_or_walk(cpu, target, el);
     return hv_itlb_lookup_or_fill(cpu, target, el);
 }
 
@@ -1548,7 +1548,7 @@ static int try_unroll_back_branch(Emit *e, uint32_t bare, uint64_t target, uint6
     uint32_t ti = (uint32_t)((target - e->block_va) >> 2);
     if (ti >= e->cur_i || !e->insn_clean[ti]) return 0;
     uint32_t body_n = e->cur_i - ti;
-    if (body_n < 1u || body_n > 6u) return 0;
+    if (body_n < 1u || body_n > 8u) return 0;
     for (uint32_t k = ti; k <= e->cur_i; k++) {
         uint64_t kpc = e->block_va + 4ull * k;
         if (kpc == e->m->stop_pc || kpc == e->m->stop_pc2) return 0;
@@ -1630,9 +1630,7 @@ static int try_inline_fwd_branch(Emit *e, uint32_t bare, uint64_t target, uint64
         } else {
             e->merge_win[ti] &= (uint8_t)e->pin_win;
         }
-        if ((bare & 0xfc000000u) == B_OP) {
-            e->merge_pin_kill[ti] = 1;
-        } else if (!e->merge_pin_seen[ti]) {
+        if (!e->merge_pin_seen[ti]) {
             e->merge_pin1[ti] = (int8_t)e->pin_grp;
             e->merge_pin2[ti] = (int8_t)e->pin_grp2;
             e->merge_pin_seen[ti] = 1;
@@ -3179,6 +3177,16 @@ static void put_load_field(Emit *e, int rt, uint32_t off) {
         put(e, LDR_X(rt, 28, off));
         return;
     }
+    if (use_rc(e)) {
+        uint8_t avoid = (uint8_t)((e->pin_grp >= 0 ? 4u : 0u) | ((e->pin_grp2 >= 0 || e->pin_win) ? 2u : 0u));
+        int existed = 0;
+        int s = rc_alloc(e, rt, avoid, &existed);
+        if (s >= 0) {
+            put(e, LDR_X(rc_host[s], 28, off));
+            e->rc_dirty |= (uint8_t)(1u << s);
+            return;
+        }
+    }
     rc_flush_all(e);
     uint8_t s = 15; /* free scratch: the spill below is empty */
     spill(e, &s, 1);
@@ -3191,6 +3199,21 @@ static void put_store_field(Emit *e, int rt, uint32_t off) {
     if (!is_stolen(rt)) {
         put(e, STR_X(rt, 28, off)); /* 31 stores XZR */
         return;
+    }
+    if (use_rc(e)) {
+        int s = rc_find(e, rt);
+        if (s >= 0) {
+            put(e, STR_X(rc_host[s], 28, off));
+            return;
+        }
+        uint8_t avoid = (uint8_t)((e->pin_grp >= 0 ? 4u : 0u) | ((e->pin_grp2 >= 0 || e->pin_win) ? 2u : 0u));
+        int existed = 0;
+        s = rc_alloc(e, rt, avoid, &existed);
+        if (s >= 0) {
+            put(e, LDR_X(rc_host[s], 28, slot_of(rt)));
+            put(e, STR_X(rc_host[s], 28, off));
+            return;
+        }
     }
     rc_flush_all(e);
     uint8_t s = 15; /* free scratch: the spill below is empty */
@@ -4504,7 +4527,17 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                 int64_t boff = sext(insn & 0x3ffffff, 26) << 2;
                 if (boff > 4) {
                     uint32_t ti = i + (uint32_t)(boff >> 2);
-                    if (ti < 64) m_kill[ti] = 1;
+                    if (ti < 64 && ti < e->sb_safe_end && e->is_merge[ti]) {
+                        if (!m_has[ti]) {
+                            for (int r = 0; r < 32; r++) m_cur[ti][r] = (int8_t)cur[r], m_delta[ti][r] = (int32_t)delta[r];
+                            m_has[ti] = 1;
+                        } else {
+                            for (int r = 0; r < 32; r++)
+                                if (m_cur[ti][r] != cur[r] || m_delta[ti][r] != delta[r]) m_cur[ti][r] = -1;
+                        }
+                    } else if (ti < 64) {
+                        m_kill[ti] = 1;
+                    }
                 }
                 for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
                 fallthrough_dead = 1;
@@ -4959,6 +4992,10 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
             } else if (kk == HV_INSN_BRANCH) {
                 if ((code[k] & 0x7c000000u) == 0x14000000u || (code[k] & 0xfe000000u) == 0xd6000000u)
                     live = 0;
+            } else if (kk == HV_INSN_SYSREG && m->log < 3 &&
+                       ((code[k] & 0xffffffe0u) == 0xd53bd060u || (code[k] & 0xffffffe0u) == 0xd53bd040u) &&
+                       !is_stolen((int)(code[k] & 31u))) {
+                /* Non-stolen MRS TPIDRRO_EL0 / TPIDR_EL0 emits a single LDR without touching x7. */
             } else if (kk != HV_INSN_COPY && kk != HV_INSN_PCREL && kk != HV_INSN_PAC &&
                        kk != HV_INSN_PREFETCH && kk != HV_INSN_BARRIER) {
                 live = 0;
@@ -5299,7 +5336,7 @@ int hv_translate_commit_slots(HvMachine *m) {
                     }
                     continue;
                 }
-                m->slot_xpa[idx] = e->site[k].xpa | 1;
+                m->slot_xpa[idx] = hv_xpa_enc(e->site[k].xpa);
                 hv_slot_xlist_insert(m, tram, tpg, idx);
                 if (m->stats_interval) m->stats.xchained++;
             }
@@ -6160,7 +6197,7 @@ int hv_translate_batch_commit_slots(HvMachine *m, uint32_t seg) {
                     }
                     continue;
                 }
-                m->slot_xpa[idx] = BS.s[k].xpa | 1;
+                m->slot_xpa[idx] = hv_xpa_enc(BS.s[k].xpa);
                 hv_slot_xlist_insert(m, tram, tpg, idx);
                 if (m->stats_interval) m->stats.xchained++;
             }
