@@ -2711,7 +2711,7 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
         put(e, 0x12000400u | (7u << 5) | 7u);                    /* and w7, w7, #3 */
         put(e, 0x0a000000u | (7u << 16) | (6u << 5) | 6u);       /* and w6, w6, w7 (enable & ge) */
         put(e, 0x2a000000u | (6u << 16) | (2u << 10) | (7u << 5) | (uint32_t)dst); /* orr wdst, w7, w6, lsl #2 */
-        if (dst != rt) put(e, STR_X(dst, 28, slot_of(rt)));
+        if (is_stolen(rt)) put(e, STR_X(dst, 28, slot_of(rt)));
         return 1;
     }
     case SR(3, 0, 1, 0, 0):  /* SCTLR_EL1 (writes use translate_msr_inline) */

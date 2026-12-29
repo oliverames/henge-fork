@@ -216,6 +216,7 @@ int main(void) {
         const TestProgram *p = smc_progs[i];
         size_t len = (const char *)p->end - (const char *)p->start + 4;
         memcpy(code, p->start, len);
+        hv_invalidate_code(&m, ADDR(code));
         TestProgram copy = {p->name, NULL, code, code + ((const char *)p->end - (const char *)p->start)};
         if (!run(&copy, &c, 0)) check(p->name, "1 then 2 after patching", c.x[1], 3);
     }
@@ -231,6 +232,7 @@ int main(void) {
             0xd503201fu, /* nop (stop) */
         };
         memcpy(code, isr_prog, sizeof isr_prog);
+        hv_invalidate_code(&m, ADDR(code));
         TestProgram tp = {"isr_inline", NULL, code, code + sizeof isr_prog - 4};
         m.stats_interval = 1000000;
         static const int cases[4][3] = {{0, 0, 0}, {1, 0, 0x80}, {0, 1, 0x40}, {3, 2, 0xc0}};
@@ -360,7 +362,7 @@ int main(void) {
             check("smc_prune", "mutated x0 matches", c.x[0], v);
         }
         check("smc_prune", "page_gen bumped 10 times", ram->page_gen[pg] - gen0, 10);
-        uint32_t h = hv_block_hash(ADDR(code), ADDR(code), HV_BLOCK_EL1 | HV_BLOCK_SPX);
+        uint32_t h = hv_block_hash(ADDR(code), ADDR(code), HV_BLOCK_EL1 | HV_BLOCK_SPX | HV_BLOCK_FPOFF);
         int stale_in_bucket = 0;
         for (HvBlock *b = m.hash[h]; b; b = b->next)
             if (b->va == ADDR(code) && b->pa == ADDR(code) && b->gen != ram->page_gen[pg]) stale_in_bucket++;
