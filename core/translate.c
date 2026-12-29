@@ -168,6 +168,8 @@ typedef struct {
     uint8_t rc_dirty, rc_lru;           /* dirty bit per slot (0..2) and round-robin eviction cursor */
     uint8_t val_kind[32];               /* 0: unknown, 1: const VA (ADR/ADRP/ADD#imm), 2: 64-bit load from const VA */
     uint64_t val_addr[32];
+    const uint32_t *page_host;          /* host 16 KB page for same-page leaf BL inlining, or NULL */
+    uint64_t extra_submask;             /* extra 256-byte code_sub bits covered by inlined same-page leaves */
     int overflow;
 } Emit;
 
@@ -781,7 +783,9 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
             xkind = (uint8_t)prep_kind;
             xgen = prep_gen;
             xcheck_at = e->n;
-            uint32_t off = prep_kind == 2 ? HV_CPU_KERN_XGEN : HV_CPU_SHARED_XGEN;
+            uint32_t off = prep_kind == 2 ? HV_CPU_KERN_XGEN
+                         : prep_kind == 3 ? HV_CPU_SHARED_XGEN
+                                          : HV_CPU_USER_XGEN;
             put(e, 0xb9400000u | (off / 4u) << 10 | 28u << 5 | 7u); /* ldr w7, [x28, #kern/shared_xgen] */
             put(e, 0x51000000u | (prep_gen << 10) | (7u << 5) | 7u); /* sub w7, w7, #g */
             to_miss = e->n;
@@ -1103,7 +1107,7 @@ static int rc_alloc(Emit *e, int greg, uint8_t avoid, int *existed) {
 /* ---- instruction groups ---- */
 
 static void translate_copy(Emit *e, uint32_t insn) {
-    uint32_t fields = e->gpr_fields[e->cur_i];
+    uint32_t fields = e->cur_i < HV_MAX_BLOCK_INSNS ? e->gpr_fields[e->cur_i] : (uint32_t)hv_gpr_fields(insn);
     if (!fields) {
         /* Data processing (100x and x101 in bits 28..25) always names registers: one without known
            fields must not run, for it would use the host's own x18 and x28. */
@@ -1534,11 +1538,97 @@ static int try_inline_fwd_branch(Emit *e, uint32_t bare, uint64_t target, uint64
     return 1;
 }
 
+static int translate_one(Emit *e, uint32_t insn, uint64_t pc);
+static int is_fp_insn(uint32_t insn);
+
+/* Inline a short straight-line same-page leaf callee (0..12 non-branching insns ending in RET x30,
+   none modifying x30). Eliminates put_call_begin/end, ret_tab write+read, and indirect RET x6 while
+   preserving exact architectural x30 and faulting ELR inside the callee. */
+static int try_inline_leaf_call(Emit *e, uint64_t target, uint64_t pc) {
+    if (!superblocks() || !e->page_host || e->in_cold || e->flat || e->no_ijc || !e->m->chain || e->m->trace ||
+        hv_knob[HV_K_TEST3])
+        return 0;
+    uint64_t pmask = (1ull << HV_TLB_PAGE_BITS) - 1;
+    if ((target & ~pmask) != e->page || target == e->m->stop_pc || target == e->m->stop_pc2) return 0;
+    uint32_t c_off = (uint32_t)((target & pmask) >> 2);
+    uint32_t c_lim = (1u << (HV_TLB_PAGE_BITS - 2)) - c_off;
+    uint32_t leaf[12];
+    uint32_t n = 0;
+    int found = 0;
+    for (; n <= 12 && n < c_lim; n++) {
+        uint64_t cpc = target + 4ull * n;
+        if (cpc == e->m->stop_pc || cpc == e->m->stop_pc2) return 0;
+        uint32_t ci = __atomic_load_n(&e->page_host[c_off + n], __ATOMIC_RELAXED);
+        if (ci == 0xd65f03c0u) { /* RET x30 */
+            found = 1;
+            break;
+        }
+        if (n == 12) return 0;
+        HvInsnKind ck = hv_classify(ci);
+        if ((e->flags & HV_BLOCK_FPOFF) && ck != HV_INSN_UNDEFINED && is_fp_insn(ci)) return 0;
+        if (ck == HV_INSN_COPY) {
+            uint32_t f = (uint32_t)hv_gpr_fields(ci);
+            if ((f & HV_FIELD_RD) && (ci & 31u) == 30u) return 0;
+        } else if (ck == HV_INSN_PCREL || ck == HV_INSN_LOAD_LITERAL) {
+            if ((ci & 31u) == 30u) return 0;
+        } else if (ck == HV_INSN_PREFETCH) {
+            /* ok */
+        } else if (ck == HV_INSN_BARRIER) {
+            uint32_t op2 = (ci >> 5) & 7u;
+            if (op2 != 2 && op2 != 4 && op2 != 5 && op2 != 7) return 0;
+        } else if (ck == HV_INSN_MEMORY) {
+            HvMemOp cop;
+            if (hv_mem_decode(ci, &cop) != 0) return 0;
+            if (cop.load && !cop.vec && (cop.rt == 30 || (cop.kind == HV_MEM_PAIR && cop.rt2 == 30))) return 0;
+            if ((cop.mode == HV_ADDR_PRE || cop.mode == HV_ADDR_POST) && cop.rn == 30) return 0;
+            if (cop.kind == HV_MEM_CAS && cop.rs == 30) return 0;
+            if (cop.kind == HV_MEM_CASP && (cop.rs == 30 || cop.rs == 29)) return 0;
+            if (cop.kind == HV_MEM_EXCL && cop.store && cop.rs == 30) return 0;
+        } else {
+            return 0;
+        }
+        leaf[n] = ci;
+    }
+    if (!found) return 0;
+    if (e->n + (n + 3u) * WORDS_PER_INSN_MAX >= MAX_WORDS || e->other_n + (n + 3u) * WORDS_PER_INSN_MAX >= MAX_WORDS ||
+        e->npool + 16u >= MAX_LITS || e->nool + 16u >= MAX_OOL || e->nrel + 32u >= MAX_RELS)
+        return 0;
+    uint32_t slo = (uint32_t)((target & pmask) >> 8);
+    uint32_t shi = (uint32_t)(((target + (uint64_t)n * 4u) & pmask) >> 8);
+    uint64_t sm = ~0ull << slo;
+    if (shi < 63u) sm &= (1ull << (shi + 1u)) - 1ull;
+    e->extra_submask |= sm;
+    rc_reset(e);
+    e->pin_grp = -1;
+    e->pin_grp2 = -1;
+    put_va_const_to(e, 30, pc + 4);
+    memset(e->val_kind, 0, sizeof e->val_kind);
+    uint64_t saved_pc = e->cur_pc;
+    uint32_t saved_i = e->cur_i;
+    int saved_nogroup = e->nogroup;
+    e->nogroup = 1;
+    e->cur_i = HV_MAX_BLOCK_INSNS;
+    for (uint32_t k = 0; k < n; k++) {
+        e->cur_pc = target + 4ull * k;
+        translate_one(e, leaf[k], e->cur_pc);
+    }
+    e->cur_pc = saved_pc;
+    e->cur_i = saved_i;
+    e->nogroup = saved_nogroup;
+    rc_flush_all(e);
+    e->pin_grp = -1;
+    e->pin_grp2 = -1;
+    memset(e->val_kind, 0, sizeof e->val_kind);
+    put_branch_exit(e, pc + 4, 1);
+    return 1;
+}
+
 /* Ends the block (returns 1), or 0 for a conditional branch the block goes on past. */
 static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     rc_flush(e, 7u, 0);
     if ((insn & 0x7c000000) == 0x14000000) { /* B, BL */
         uint64_t target = pc + (sext(insn & 0x3ffffff, 26) << 2);
+        if ((insn >> 31) && try_inline_leaf_call(e, target, pc)) return 1;
         if (!(insn >> 31) && e->cur_i < 64 && ((e->inline_b_mask >> e->cur_i) & 1ull) &&
             try_inline_fwd_branch(e, B_OP, target, pc)) {
             rc_reset(e);
@@ -2006,8 +2096,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         }
         int rt = op.rt, rt2 = op.rt2;
         int rt_slot = -1, rt2_slot = -1, rt_existed = 0, rt2_existed = 0;
-        uint8_t avoid = (uint8_t)(((!use_pin2 || e->pin_grp >= 0) ? 4u : 0u) |
-                                  ((use_pin2 && pinned) ? 2u : 0u) |
+        uint8_t avoid = (uint8_t)(((host == 15 || e->pin_grp >= 0) ? 4u : 0u) |
+                                  (host == 7 ? 2u : 0u) |
                                   (host == 6 ? 1u : 0u));
         if (use_rc(e) && !(both_stolen && !pinned)) {
             if (rt_stolen) {
@@ -3205,7 +3295,7 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         put_helper(e, pc, insn, HV_OP_COMPAT);
         return 0;
     }
-    HvInsnKind kind = (HvInsnKind)e->kind[e->cur_i];
+    HvInsnKind kind = e->cur_i < HV_MAX_BLOCK_INSNS ? (HvInsnKind)e->kind[e->cur_i] : hv_classify(insn);
     if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) {
         rc_flush_all(e);
         put_helper(e, pc, insn, HV_OP_FPTRAP);
@@ -3216,7 +3306,7 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         if (insn == 0xd503201fu || (insn & 0xffffff3fu) == 0xd503241fu) return 0; /* elide NOP and BTI hints */
         translate_copy(e, insn);
         {
-            uint32_t fields = e->gpr_fields[e->cur_i];
+            uint32_t fields = e->cur_i < HV_MAX_BLOCK_INSNS ? e->gpr_fields[e->cur_i] : (uint32_t)hv_gpr_fields(insn);
             if (!fields) {
                 if ((insn & 0x1c000000) == 0x10000000 || (insn & 0x0e000000) == 0x0a000000)
                     memset(e->val_kind, 0, sizeof e->val_kind);
@@ -4182,6 +4272,9 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->no_ijc = !m->chain;
     e->m = m;
     e->nogroup = nogroup;
+    e->page_host = (b->ram && b->pg < b->ram->npages)
+                 ? (const uint32_t *)(const void *)(b->ram->host + (b->pg << HV_TLB_PAGE_BITS)) : NULL;
+    e->extra_submask = 0;
     e->tpl_ok = (uint8_t)(hv_knob[HV_K_PATPL] && m->tpl && compact(e) && !e->flat && !e->no_ijc &&
                           !e->slow_mem && !m->trace && m->log < 4 && m->stop_pc == ~0ull && m->stop_pc2 == ~0ull);
     memset(e->pool_va_mask, 0, sizeof e->pool_va_mask);
@@ -4306,6 +4399,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
 }
 
 uint32_t hv_translate_last_words(void) { return E.flat ? E.pool_at : E.nhot; } /* hot words (no pool) of this thread's last block */
+uint64_t hv_translate_extra_submask(void) { return E.extra_submask; }
 
 /* A B, TBZ/TBNZ, B.cond, CBZ or CBNZ now going off words away, if it reaches. 1 if it does. */
 int hv_branch_retarget(uint32_t *w, int64_t off) {
@@ -4546,6 +4640,7 @@ typedef struct { uint32_t at; uint64_t cva; uint8_t el_idx, reg; } HvTplConstTlb
 
 typedef struct {
     uint64_t va;
+    uint64_t extra_submask;
     uint32_t ninsns;
     uint32_t nhot, pool_at, ncold;
     uint16_t npool, nrel, nisl, nback, nsite, ncall_hi;
@@ -4685,6 +4780,7 @@ void hv_tpl_record(HvMachine *m, const HvBlock *b) {
 
     HvTplHdr hdr = {
         .va = b->va,
+        .extra_submask = e->extra_submask,
         .ninsns = b->ninsns,
         .nhot = e->nhot,
         .pool_at = e->pool_at,
@@ -4902,6 +4998,7 @@ static int tpl_try_clone_inner(HvMachine *m, HvBlock *b, uint32_t max_hot, uint3
     e->no_ijc = 0;
     e->m = m;
     e->tpl_ok = 0;
+    e->extra_submask = hdr.extra_submask;
     e->nhot = hdr.nhot;
     e->pool_at = hdr.pool_at;
     e->ncold = hdr.ncold;
@@ -5105,6 +5202,7 @@ int hv_tpl_plan_batch(HvMachine *m, uint64_t va0, uint64_t pa0, uint32_t flags, 
     out->pa[0] = pa0;
     out->nhot[0] = hdr0.nhot;
     out->ncold[0] = hdr0.ncold;
+    out->extra_submask[0] = hdr0.extra_submask;
     ents[0] = hit0;
     out->n = 1;
     out->total_hot = hdr0.nhot;
@@ -5155,6 +5253,7 @@ int hv_tpl_plan_batch(HvMachine *m, uint64_t va0, uint64_t pa0, uint32_t flags, 
                 out->pa[idx] = tpa;
                 out->nhot[idx] = thdr.nhot;
                 out->ncold[idx] = thdr.ncold;
+                out->extra_submask[idx] = thdr.extra_submask;
                 ents[idx] = thit;
                 out->total_hot += thdr.nhot;
                 out->total_cold += thdr.ncold;

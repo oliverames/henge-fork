@@ -804,6 +804,67 @@ int main(void) {
             }
             hv_knob[HV_K_SUPERBLOCKS] = saved_sb;
         }
+        /* Regression: pin_grp2 (host x7) with !fits offset and stolen rt (x15) must not let
+           rc_alloc clobber x7 (core/translate.c avoid mask); plus same-page leaf BL inlining. */
+        {
+            uint32_t *lp = (uint32_t *)(void *)(tmem + 16384 * 5 + 0x300);
+            /* Group 0 on sp (lo=0x54, hi=0x838, unaligned gimm=0x7dc -> !fits); Group 1 on x10 stays pinned in x15. */
+            lp[0] = 0xb90057e9u; /* str  w9,  [sp, #0x54]  (group 0, role 1, lo=0x54) */
+            lp[1] = 0xf940014bu; /* ldr  x11, [x10]        (group 1, role 1 -> pin_grp = 1 in x15) */
+            lp[2] = 0xf940054cu; /* ldr  x12, [x10, #8]    (group 1, role 2 -> keeps pin_grp = 1) */
+            lp[3] = 0xf9041befu; /* str  x15, [sp, #0x830] (group 0, role 2 -> pin_grp2 in x7, gimm=0x7dc !fits, rt=x15 stolen) */
+            lp[4] = 0x94000004u; /* bl   +0x10 (lp[8] same-page leaf callee) */
+            lp[5] = 0xd503207fu; /* wfi */
+            lp[6] = 0xd503201fu; /* nop */
+            lp[7] = 0xd503201fu; /* nop */
+            /* Same-page leaf callee at va1+0x320 (lp[8]): */
+            lp[8] = 0x91003400u; /* add  x0, x0, #13 */
+            lp[9] = 0xf9400041u; /* ldr  x1, [x2] */
+            lp[10] = 0xd65f03c0u; /* ret */
+            hv_invalidate_code(&m, pg1_pa);
+            hv_flush_blocks(&m);
+            uint64_t *dat = (uint64_t *)(void *)(tmem + 16384 * 7);
+            dat[0] = 0x1111222233334444ull;
+            dat[1] = 0x5555666677778888ull;
+            dat[2] = 0xabcdef0123456789ull;
+            /* Run 1: normal execution (pin_grp2 !fits stolen x15 store + inlined leaf BL) */
+            hv_cpu_reset(&c, &m);
+            c.ttbr0_el1 = pt_l0;
+            c.tcr_el1 = tcr16k;
+            c.mair_el1 = 0xff;
+            c.vbar_el1 = va_vec;
+            c.sctlr_el1 |= 1;
+            c.sp = va_dat + 0x100;
+            c.x[0] = 29;
+            c.x[2] = va_dat + 16;
+            c.x[9] = 0x12345678u;
+            c.x[10] = va_dat;
+            c.x[15] = 0x3f8000003d506372ull;
+            c.pc = va1 + 0x300;
+            hv_run(&c);
+            uint64_t stored_x15 = 0;
+            memcpy(&stored_x15, tmem + 16384 * 7 + 0x100 + 0x830, 8);
+            check("pin_grp2_stolen", "stored x15 at [sp+0x830]", stored_x15, 0x3f8000003d506372ull);
+            check("leaf_bl_inline", "x0 == 42", c.x[0], 42);
+            check("leaf_bl_inline", "x1 == dat[2]", c.x[1], 0xabcdef0123456789ull);
+            check("leaf_bl_inline", "x30 == va1+0x314", c.x[30], va1 + 0x314);
+            /* Run 2: faulting load inside inlined leaf must report exact callee ELR and caller LR */
+            hv_cpu_reset(&c, &m);
+            c.ttbr0_el1 = pt_l0;
+            c.tcr_el1 = tcr16k;
+            c.mair_el1 = 0xff;
+            c.vbar_el1 = va_vec;
+            c.sctlr_el1 |= 1;
+            c.sp = va_dat + 0x100;
+            c.x[0] = 29;
+            c.x[2] = va1 + 0x80000; /* unmapped */
+            c.x[10] = va_dat;
+            c.x[15] = 0xfeedfacecafebeefull;
+            c.pc = va1 + 0x300;
+            hv_run(&c);
+            check("leaf_bl_fault", "fault ELR x20 == va1+0x324", c.x[20], va1 + 0x324);
+            check("leaf_bl_fault", "caller LR x30 == va1+0x314", c.x[30], va1 + 0x314);
+        }
 
         m.stats_interval = 0;
         hv_knob[HV_K_PATPL] = prev_tpl;

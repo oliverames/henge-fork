@@ -348,6 +348,18 @@ typedef struct HvMachine {
     uint64_t sx_attrs;
     uint64_t sx_avail[4];           /* 256-bit mask of 32 MB chunks in [6 GB, 14 GB) verified across switches */
     uint64_t sx_l2[256];            /* canonical L2 descriptors for sx_avail chunks */
+    /* Per-process EL0 cross-page chaining gen (1..4095) for non-shared EL0 regions (main binary, JSC JIT). */
+#define HV_UX_SLOTS 32
+    struct {
+        uint64_t ttbr0_base;
+        uint64_t tcr;
+        uint64_t mair;
+        uint32_t gen;
+        uint16_t asid;
+    } ux_tab[HV_UX_SLOTS];
+    uint32_t ux_next;
+    uint32_t ux_clock;
+    uint64_t ux_pages[1024];        /* 65536-bit hash bitmap of EL0 pages targeted by user_xgen exits */
     uint32_t nslots;         /* slots ever handed out since the last full flush (may run past max_slots) */
     /* Slots freed when a code-cache segment was taken back (their exits went with it), handed out again before new
        ones: slot_free[slot_take++] while slot_take < nslot_free. Only changed with every CPU stopped. */

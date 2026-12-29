@@ -124,7 +124,8 @@ typedef struct HvCpu {
     uint64_t cntvoff;        /* 0x4f8: the virtual counter is the host's less this (m->cntvoff), read inline */
     uint32_t kern_xgen __attribute__((aligned(128))); /* 0x500: kernel cross-page chaining gen (0 = inactive) */
     uint32_t shared_xgen;      /* 0x504: EL0 dyld shared-region cross-page chaining gen (0 = inactive) */
-    uint64_t xgen_pad;         /* 0x508 */
+    uint32_t user_xgen;        /* 0x508: per-process EL0 cross-page chaining gen (0 = inactive) */
+    uint32_t xgen_pad;         /* 0x50c */
     uint64_t helper_came_from; /* 0x510: where hv_helper_entry was called from, to tell if it goes back there */
     uint64_t win_base;       /* 0x518: HV_EL0_WINDOW: host address of guest user VA 0 (window.c), or 0 */
     /* 0x520..0x578: 12 inline-accessible sysregs fitting in the alignment gap before tlb (0x580). */
@@ -286,6 +287,7 @@ typedef struct HvCpu {
 #define HV_CPU_CNTVOFF     0x4f8
 #define HV_CPU_KERN_XGEN   0x500
 #define HV_CPU_SHARED_XGEN 0x504
+#define HV_CPU_USER_XGEN   0x508
 #define HV_CPU_WIN_BASE    0x518
 #define HV_CPU_TTBR0_EL1   0x520
 #define HV_CPU_TTBR1_EL1   0x528
@@ -351,6 +353,7 @@ _Static_assert(offsetof(HvCpu, tcr_el1) - HV_CPU_BASE == HV_CPU_TCR_EL1, "HvCpu 
 _Static_assert(offsetof(HvCpu, cntvoff) - HV_CPU_BASE == HV_CPU_CNTVOFF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, kern_xgen) - HV_CPU_BASE == HV_CPU_KERN_XGEN, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, shared_xgen) - HV_CPU_BASE == HV_CPU_SHARED_XGEN, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, user_xgen) - HV_CPU_BASE == HV_CPU_USER_XGEN, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, win_base) - HV_CPU_BASE == HV_CPU_WIN_BASE, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ttbr0_el1) - HV_CPU_BASE == HV_CPU_TTBR0_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ttbr1_el1) - HV_CPU_BASE == HV_CPU_TTBR1_EL1, "HvCpu layout");

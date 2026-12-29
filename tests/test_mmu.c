@@ -1193,6 +1193,27 @@ int main(void) {
                 printf("  FAIL kern_xgen missed targeted kernel code TLBI\n");
                 failures++;
             }
+            /* Wave 59: user_xgen covers non-shared EL0 regions (main binary / JSC JIT), survives
+               untargeted user data TLBI, invalidates on targeted user code TLBI, and isolates TTBR0. */
+            uint32_t ug0 = 0;
+            int uk0 = hv_xgen_prepare(&cpu, 0x2000000000ull, 0x2000004000ull, 0, &ug0);
+            hv_tlb_flush_va_page_leaf(&cpu, 0x2000010000ull, (int)(cpu.ttbr0_el1 >> 48), 1); /* untargeted user data page */
+            int u_still_ok = hv_xgen_still_valid(&cpu, uk0, ug0);
+            hv_tlb_flush_va_page_leaf(&cpu, 0x2000004000ull, (int)(cpu.ttbr0_el1 >> 48), 1); /* targeted user code page */
+            int u_bumped = !hv_xgen_still_valid(&cpu, uk0, ug0);
+            checks += 3;
+            if (uk0 != 4 || !ug0) {
+                printf("  FAIL user_xgen_prepare returned k=%d g=%u\n", uk0, ug0);
+                failures++;
+            }
+            if (!u_still_ok) {
+                printf("  FAIL user_xgen bumped on untargeted user data TLBI\n");
+                failures++;
+            }
+            if (!u_bumped) {
+                printf("  FAIL user_xgen missed targeted user code TLBI\n");
+                failures++;
+            }
         }
 
         m.stats_interval = 0;

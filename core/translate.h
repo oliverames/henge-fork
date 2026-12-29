@@ -43,6 +43,7 @@ uint32_t hv_translate_placed_seg(void);
 void hv_translate_discard_slots(HvMachine *m);
 int hv_translate_commit_slots(HvMachine *m);
 uint32_t hv_translate_last_words(void);
+uint64_t hv_translate_extra_submask(void);
 
 #define HV_TPL_BATCH_MAX 8
 typedef struct HvTplBatch {
@@ -50,6 +51,7 @@ typedef struct HvTplBatch {
     uint64_t pa[HV_TPL_BATCH_MAX];
     uint32_t nhot[HV_TPL_BATCH_MAX];
     uint32_t ncold[HV_TPL_BATCH_MAX];
+    uint64_t extra_submask[HV_TPL_BATCH_MAX];
     uint32_t *dst[HV_TPL_BATCH_MAX];
     uint32_t *cold[HV_TPL_BATCH_MAX];
     uint32_t *hot_base, *cold_base;
