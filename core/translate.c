@@ -133,6 +133,7 @@ typedef struct {
     uint32_t insn_off[HV_MAX_BLOCK_INSNS];  /* hot word offset at start of guest instruction i */
     uint8_t insn_clean[HV_MAX_BLOCK_INSNS]; /* 1 if instruction i starts with no live pin_grp/pin_win/rc/group assumption */
     uint8_t is_merge[HV_MAX_BLOCK_INSNS];   /* 1 if an earlier inlined forward branch targets guest instruction i */
+    uint8_t kind[HV_MAX_BLOCK_INSNS];       /* cached hv_classify(code[i]) for the current block */
     struct { uint32_t at, ti; } fwd[MAX_OOL]; /* inlined forward conditional branches patched once insn_off[ti] is known */
     uint32_t nfwd;
     uint32_t sb_safe_end;                   /* exclusive upper bound of guest indices reachable for forward inlining */
@@ -1935,6 +1936,17 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         /* the address is in A already */
     } else if (literal) {
         put_lit(e, A, pc + op.imm);
+    } else if (sp_base && (op.mode == HV_ADDR_OFFSET || op.mode == HV_ADDR_PRE) && op.imm != 0) {
+        /* ADD/SUB (immediate) read SP directly as Rn=31: skip the redundant `add A, sp, #0`. */
+        put_add_imm(e, A, 31, op.imm);
+    } else if (sp_base && op.mode == HV_ADDR_REG) {
+        /* ADD (extended register) also reads SP directly as Rn=31. */
+        int rm = op.rm;
+        if (is_stolen(rm)) {
+            put(e, LDR_X(T, 28, slot_of(rm)));
+            rm = T;
+        }
+        put(e, ADD_EXT(A, 31, rm, op.ext, op.shift));
     } else {
         if (base_stolen) {
             put(e, sp_base ? ADD_SP_TO(A) : LDR_X(A, 28, slot_of(op.rn)));
@@ -2862,7 +2874,7 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         put_helper(e, pc, insn, HV_OP_COMPAT);
         return 0;
     }
-    HvInsnKind kind = hv_classify(insn);
+    HvInsnKind kind = (HvInsnKind)e->kind[e->cur_i];
     if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) {
         rc_flush_all(e);
         put_helper(e, pc, insn, HV_OP_FPTRAP);
@@ -3324,7 +3336,7 @@ static void pre_scan_merges(Emit *e, const uint32_t *code, uint32_t max, uint64_
         uint64_t pc = va + 4ull * safe;
         if (safe > 0 && (pc == e->m->stop_pc || pc == e->m->stop_pc2)) break;
         uint32_t insn = code[safe];
-        HvInsnKind k = hv_classify(insn);
+        HvInsnKind k = (HvInsnKind)e->kind[safe];
         if ((e->flags & HV_BLOCK_FPOFF) && k != HV_INSN_UNDEFINED && is_fp_insn(insn)) break;
         if (k == HV_INSN_COPY || k == HV_INSN_PCREL || k == HV_INSN_LOAD_LITERAL ||
             k == HV_INSN_MEMORY || k == HV_INSN_PREFETCH || k == HV_INSN_PAC) continue;
@@ -3349,7 +3361,7 @@ static void pre_scan_merges(Emit *e, const uint32_t *code, uint32_t max, uint64_
     e->sb_safe_end = end;
     for (uint32_t i = 0; i < safe; i++) {
         uint32_t insn = code[i];
-        if (hv_classify(insn) != HV_INSN_BRANCH) continue;
+        if ((HvInsnKind)e->kind[i] != HV_INSN_BRANCH) continue;
         int64_t boff = (insn & 0xff000000u) == 0x54000000u ? (sext((insn >> 5) & 0x7ffff, 19) << 2)
                      : (insn & 0x7e000000u) == 0x36000000u ? (sext((insn >> 5) & 0x3fff, 14) << 2)
                                                            : (sext((insn >> 5) & 0x7ffff, 19) << 2);
@@ -3380,7 +3392,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
         uint32_t insn = code[i];
         uint64_t pc = va + 4ull * i;
         if (i > 0 && (pc == e->m->stop_pc || pc == e->m->stop_pc2)) break;
-        HvInsnKind kind = hv_classify(insn);
+        HvInsnKind kind = (HvInsnKind)e->kind[i];
         if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) break;
         if (kind == HV_INSN_BRANCH) {
             /* Under HV_SUPERBLOCKS=1, forward conditional branches continue the block: keep active
@@ -3514,7 +3526,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                     need = 1;
             }
             if (i == g->first) continue;
-            HvInsnKind kind = hv_classify(insn);
+            HvInsnKind kind = (HvInsnKind)e->kind[i];
             if (kind == HV_INSN_MEMORY) {
                 if (e->gid[i] != (int)k) need = 1;
             } else if (kind == HV_INSN_LOAD_LITERAL) {
@@ -3636,10 +3648,11 @@ int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *guest, uint32_t 
     uint64_t page = b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
     while (max < limit) {
         uint32_t insn = __atomic_load_n(&guest[max], __ATOMIC_RELAXED);
+        HvInsnKind k = hv_classify(insn);
+        E.kind[max] = (uint8_t)k;
         code[max++] = insn;
         uint64_t next_pc = b->va + 4ull * max;
         if (next_pc == m->stop_pc || next_pc == m->stop_pc2) break;
-        HvInsnKind k = hv_classify(insn);
         if (k == HV_INSN_BRANCH_REG || k == HV_INSN_ERET || k == HV_INSN_WAIT || k == HV_INSN_UNDEFINED) break;
         if (k == HV_INSN_BRANCH) {
             int cond = (insn & 0x7c000000) != 0x14000000 &&
@@ -3718,7 +3731,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         uint32_t n0 = e->n;
         ended = translate_one(e, code[i], pc);
         if (m->stats_interval) {
-            HvInsnKind k = hv_classify(code[i]);
+            HvInsnKind k = (HvInsnKind)e->kind[i];
             m->stats.kind_insns[k & 15]++;
             m->stats.kind_words[k & 15] += e->n - n0;
         }
