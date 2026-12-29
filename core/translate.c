@@ -4540,7 +4540,7 @@ void hv_tpl_record(HvMachine *m, const HvBlock *b) {
     pthread_mutex_unlock(&c->mu);
 }
 
-int hv_tpl_try_clone(HvMachine *m, HvBlock *b) {
+static int tpl_try_clone_inner(HvMachine *m, HvBlock *b, uint32_t max_hot, uint32_t max_cold) {
     HvTplCache *c = m->tpl;
     if (!c || !hv_knob[HV_K_PATPL] || !m->chain || !hv_knob[HV_K_COMPACT] || !hv_tlb_tmajor ||
         hv_knob[HV_K_TEST2] || m->slow_mem || hv_knob[HV_K_PREDSTAT] || m->trace || m->log >= 4 ||
@@ -4571,7 +4571,8 @@ int hv_tpl_try_clone(HvMachine *m, HvBlock *b) {
     const uint8_t *p = base;
     memcpy(&hdr, p, sizeof hdr);
     p += sizeof hdr;
-    if (((b->va ^ hdr.va) & ((1ull << HV_TLB_PAGE_BITS) - 1)) != 0 || ((b->va >> 55) & 1) != ((hdr.va >> 55) & 1)) {
+    if (((b->va ^ hdr.va) & ((1ull << HV_TLB_PAGE_BITS) - 1)) != 0 || ((b->va >> 55) & 1) != ((hdr.va >> 55) & 1) ||
+        hdr.nhot > max_hot || hdr.ncold > max_cold) {
         pthread_mutex_unlock(&c->mu);
         return 0;
     }
@@ -4766,4 +4767,288 @@ int hv_tpl_try_clone(HvMachine *m, HvBlock *b) {
         m->stats.words_pool += e->npool * 2u;
     }
     return 1;
+}
+
+int hv_tpl_try_clone(HvMachine *m, HvBlock *b) {
+    return tpl_try_clone_inner(m, b, MAX_WORDS, MAX_WORDS);
+}
+
+int hv_tpl_try_clone_fit(HvMachine *m, HvBlock *b, uint32_t max_hot, uint32_t max_cold) {
+    return tpl_try_clone_inner(m, b, max_hot, max_cold);
+}
+
+/* ---- Same-page batch cloning on PA template hits (Wave 43b) ---- */
+
+typedef struct {
+    uint32_t slot, xgen;
+    uint64_t xpg, xpa;
+    HvRam *xram;
+    uint8_t xearly;
+} BatchSlot;
+
+static __thread struct {
+    BatchSlot s[HV_TPL_BATCH_MAX * 64];
+    uint32_t n;
+} BS;
+
+int hv_tpl_plan_batch(HvMachine *m, uint64_t va0, uint64_t pa0, uint32_t flags, uint32_t gen, HvTplBatch *out) {
+    HvTplCache *c = m->tpl;
+    out->n = 0;
+    if (!c || !hv_knob[HV_K_PATPL] || !m->chain || !hv_knob[HV_K_COMPACT] || !hv_tlb_tmajor ||
+        hv_knob[HV_K_TEST2] || m->slow_mem || hv_knob[HV_K_PREDSTAT] || m->trace || m->log >= 4 ||
+        m->stop_pc != ~0ull || m->stop_pc2 != ~0ull)
+        return 0;
+
+    uint64_t page_va = va0 & ~((1ull << HV_TLB_PAGE_BITS) - 1);
+    uint64_t page_pa = pa0 & ~((1ull << HV_TLB_PAGE_BITS) - 1);
+    uint32_t max_words = JIT_CHUNK_WORDS / 4u;
+    if (m->jit.seg_words && max_words > m->jit.seg_words / 4u) max_words = (uint32_t)(m->jit.seg_words / 4u);
+
+    pthread_mutex_lock(&c->mu);
+    const HvTplEnt *ents[HV_TPL_BATCH_MAX];
+    uint64_t key0 = tpl_key(pa0, flags);
+    uint32_t set0 = tpl_set(c, key0);
+    HvTplEnt *w0 = &c->sets[(size_t)set0 * 2u];
+    HvTplEnt *hit0 = NULL;
+    for (int i = 0; i < 2; i++) {
+        uint32_t si = w0[i].slab_idx & 1u;
+        if (w0[i].key == key0 && w0[i].page_gen == gen && w0[i].slab_gen == c->slab_gen[si]) {
+            hit0 = &w0[i];
+            break;
+        }
+    }
+    if (!hit0) {
+        pthread_mutex_unlock(&c->mu);
+        return 0;
+    }
+    HvTplHdr hdr0;
+    memcpy(&hdr0, c->slab[hit0->slab_idx & 1u] + hit0->off, sizeof hdr0);
+    if (((va0 ^ hdr0.va) & ((1ull << HV_TLB_PAGE_BITS) - 1)) != 0 || ((va0 >> 55) & 1) != ((hdr0.va >> 55) & 1)) {
+        pthread_mutex_unlock(&c->mu);
+        return 0;
+    }
+    out->va[0] = va0;
+    out->pa[0] = pa0;
+    out->nhot[0] = hdr0.nhot;
+    out->ncold[0] = hdr0.ncold;
+    ents[0] = hit0;
+    out->n = 1;
+    out->total_hot = hdr0.nhot;
+    out->total_cold = hdr0.ncold;
+
+    if (!hv_knob[HV_K_TEST1]) {
+        for (uint32_t qi = 0; qi < out->n && out->n < HV_TPL_BATCH_MAX; qi++) {
+            const uint8_t *base = c->slab[ents[qi]->slab_idx & 1u] + ents[qi]->off;
+            HvTplHdr hdr;
+            memcpy(&hdr, base, sizeof hdr);
+            uint64_t delta = out->va[qi] - hdr.va;
+            const uint8_t *p = base + sizeof hdr + (size_t)hdr.nhot * 4u + (size_t)hdr.pool_at * 4u;
+            p = base + tpl_align8((size_t)(p - base));
+            uint32_t vm_words = (hdr.npool + 63u) >> 6;
+            p += (size_t)hdr.npool * 8u + (size_t)vm_words * 8u;
+            for (uint32_t k = 0; k < hdr.nsite && out->n < HV_TPL_BATCH_MAX; k++) {
+                HvTplSite ts;
+                memcpy(&ts, p + (size_t)k * sizeof ts, sizeof ts);
+                if (ts.is_cross) continue;
+                uint64_t tva = ts.target + delta;
+                if ((tva & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != page_va) continue;
+                int dup = 0;
+                for (uint32_t j = 0; j < out->n; j++)
+                    if (out->va[j] == tva) { dup = 1; break; }
+                if (dup) continue;
+                uint64_t tpa = page_pa | (tva & ((1ull << HV_TLB_PAGE_BITS) - 1));
+                if (hv_block_find(m, hv_block_hash(tva, tpa, flags), tva, tpa, flags, gen)) continue;
+                uint64_t tkey = tpl_key(tpa, flags);
+                uint32_t tset = tpl_set(c, tkey);
+                HvTplEnt *tw = &c->sets[(size_t)tset * 2u];
+                HvTplEnt *thit = NULL;
+                for (int wi = 0; wi < 2; wi++) {
+                    uint32_t si = tw[wi].slab_idx & 1u;
+                    if (tw[wi].key == tkey && tw[wi].page_gen == gen && tw[wi].slab_gen == c->slab_gen[si]) {
+                        thit = &tw[wi];
+                        break;
+                    }
+                }
+                if (!thit) continue;
+                HvTplHdr thdr;
+                memcpy(&thdr, c->slab[thit->slab_idx & 1u] + thit->off, sizeof thdr);
+                if (((tva ^ thdr.va) & ((1ull << HV_TLB_PAGE_BITS) - 1)) != 0 ||
+                    ((tva >> 55) & 1) != ((thdr.va >> 55) & 1))
+                    continue;
+                if (out->total_hot + thdr.nhot + out->total_cold + thdr.ncold > max_words) continue;
+                uint32_t idx = out->n++;
+                out->va[idx] = tva;
+                out->pa[idx] = tpa;
+                out->nhot[idx] = thdr.nhot;
+                out->ncold[idx] = thdr.ncold;
+                ents[idx] = thit;
+                out->total_hot += thdr.nhot;
+                out->total_cold += thdr.ncold;
+            }
+        }
+    }
+    pthread_mutex_unlock(&c->mu);
+    return 1;
+}
+
+int hv_translate_batch_reserve(HvMachine *m, HvTplBatch *batch) {
+    BS.n = 0;
+    if (chunk_take(m, batch->total_hot, batch->total_cold, &batch->hot_base, &batch->cold_base) != 0) return -1;
+    batch->seg = m->jit.seg_words ? chunk.seg : 0u;
+    uint32_t *hp = batch->hot_base;
+    uint32_t *cp = batch->cold_base;
+    for (uint32_t i = 0; i < batch->n; i++) {
+        batch->dst[i] = hp;
+        batch->cold[i] = cp;
+        hp += batch->nhot[i];
+        cp += batch->ncold[i];
+    }
+    return 0;
+}
+
+void hv_translate_batch_place_one(HvMachine *m, HvBlock *b, uint32_t *dst, uint32_t *cold,
+                                  const uint64_t *bva, uint32_t *const *bcode, uint32_t bcount) {
+    Emit *e = &E;
+    for (uint32_t k = 0; k < e->nrel; k++) {
+        uint32_t at = e->rel[k].at, target = e->rel[k].target;
+        if (e->rel[k].from_cold) patch_branch(&e->cold[at], (dst + target) - (cold + at));
+        else patch_branch(&e->hot[at], (cold + target) - (dst + at));
+    }
+    for (uint32_t k = 0; k < e->nisl; k++) {
+        uint32_t at = e->isl[k].at, *from = (e->isl[k].cold ? cold : dst) + at;
+        patch_branch(&(e->isl[k].cold ? e->cold : e->hot)[at], chunk.islands + 2 * e->isl[k].island - from);
+    }
+    for (uint32_t k = 0; k < e->nback; k++) {
+        uint32_t at = e->back[k].at, *w = &e->cold[at];
+        uint32_t *join_p = (!e->back[k].cold ? dst : cold) + e->back[k].join;
+        *w = (*w & 0x3fff) | (uint32_t)((cold + at - 3) - join_p) << 14;
+    }
+    for (uint32_t k = 0; k < e->nsite && !m->trace; k++) {
+        uint32_t slot = e->site[k].slot;
+        uint64_t t = e->site[k].target;
+        uint64_t xa = m->slot_xa[slot];
+        if (e->site[k].flags != b->flags || t == m->stop_pc || t == m->stop_pc2) continue;
+        const uint32_t *code = NULL;
+        if (!xa) {
+            if (t == b->va) code = dst;
+            else {
+                for (uint32_t bi = 0; bi < bcount; bi++)
+                    if (bva[bi] == t) { code = bcode[bi]; break; }
+                if (!code) {
+                    uint64_t pa = (b->pa & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | (t & ((1ull << HV_TLB_PAGE_BITS) - 1));
+                    HvBlock *tb = hv_block_find(m, hv_block_hash(t, pa, b->flags), t, pa, b->flags, b->gen);
+                    if (tb) code = tb->code;
+                }
+            }
+        } else {
+            uint64_t tpage = t & ~((1ull << HV_TLB_PAGE_BITS) - 1);
+            const uint8_t *host = (const uint8_t *)(uintptr_t)(tpage + xa);
+            HvRam *tram = ram_of_host_tr(m, host);
+            if (tram) {
+                uint64_t page_pa = tram->pa + (uint64_t)(host - tram->host);
+                uint64_t tpg = (page_pa - tram->pa) >> HV_TLB_PAGE_BITS;
+                uint64_t tpa = page_pa | (t & ((1ull << HV_TLB_PAGE_BITS) - 1));
+                uint32_t tgen = __atomic_load_n(&tram->page_gen[tpg], __ATOMIC_ACQUIRE);
+                HvBlock *tb = hv_block_find(m, hv_block_hash(t, tpa, b->flags), t, tpa, b->flags, tgen);
+                if (tb) {
+                    code = tb->code;
+                    e->site[k].xram = tram;
+                    e->site[k].xpg = tpg;
+                    e->site[k].xpa = page_pa;
+                    e->site[k].xgen = tgen;
+                    e->site[k].xearly = 1;
+                }
+            }
+        }
+        if (!code) continue;
+        m->slots[slot] = (uint64_t)(uintptr_t)code;
+        uint32_t at = e->site[k].at;
+        int64_t off = code - ((e->site[k].cold ? cold : dst) + at);
+        if (off >= -(1 << 25) && off < (1 << 25)) {
+            uint32_t *warr = e->site[k].cold ? e->cold : e->hot;
+            warr[at] = (off == 1 || (off == 2 && !e->site[k].cold && at + 1 < e->nhot && warr[at + 1] == 0xd503201fu))
+                     ? 0xd503201fu
+                     : (0x14000000u | (uint32_t)(off & 0x3ffffff));
+        }
+        if (!xa && e->site[k].has_cond) hv_branch_retarget(&e->hot[e->site[k].cond_at], code - (dst + e->site[k].cond_at));
+        if (m->stats_interval) m->stats.chained_early++;
+    }
+    hv_jit_write(&m->jit, dst, e->hot, e->nhot * 4);
+    hv_jit_write(&m->jit, cold, e->cold, e->pool_at * 4);
+    hv_jit_write(&m->jit, cold + e->pool_at, e->pool, e->npool * 8);
+    b->code = dst;
+    for (uint32_t k = 0; k < e->nsite; k++) {
+        uint32_t idx = e->site[k].slot;
+        m->slot_site[idx] = hv_slot_enc(m, (e->site[k].cold ? cold : dst) + e->site[k].at);
+        m->slot_stub[idx] = hv_slot_enc(m, (e->site[k].stub_cold ? cold : dst) + e->site[k].stub);
+        m->slot_cond[idx] = e->site[k].has_cond ? hv_slot_enc(m, dst + e->site[k].cond_at) : 0u;
+        BS.s[BS.n++] = (BatchSlot){
+            .slot = idx,
+            .xgen = e->site[k].xgen,
+            .xpg = e->site[k].xpg,
+            .xpa = e->site[k].xpa,
+            .xram = e->site[k].xram,
+            .xearly = e->site[k].xearly,
+        };
+    }
+    e->nsite = 0;
+}
+
+void hv_translate_batch_finish(HvMachine *m, const HvTplBatch *batch) {
+    hv_jit_finish2(&m->jit, batch->hot_base, batch->total_hot, batch->cold_base, batch->total_cold);
+}
+
+void hv_translate_batch_discard_slots(HvMachine *m) {
+    for (uint32_t k = 0; k < BS.n; k++) {
+        uint32_t idx = BS.s[k].slot;
+        m->slots[idx] = 0;
+        m->slot_site[idx] = 0;
+        m->slot_stub[idx] = 0;
+        m->slot_cond[idx] = 0;
+        m->slot_xa[idx] = 0;
+        m->slot_xpa[idx] = 0;
+        m->slot_tseg[idx] = 0;
+        hv_slot_trash_push(m, idx);
+    }
+    BS.n = 0;
+}
+
+int hv_translate_batch_commit_slots(HvMachine *m, uint32_t seg) {
+    if (!BS.n) return 0;
+    if (m->seg_slots_len[seg] + BS.n > m->seg_slots_cap[seg]) {
+        uint32_t cap = m->seg_slots_cap[seg] ? m->seg_slots_cap[seg] * 2u : 4096u;
+        while (cap < m->seg_slots_len[seg] + BS.n) cap *= 2u;
+        uint32_t *arr = realloc(m->seg_slots[seg], (size_t)cap * sizeof *arr);
+        if (!arr) return -1;
+        m->seg_slots[seg] = arr;
+        m->seg_slots_cap[seg] = cap;
+    }
+    for (uint32_t k = 0; k < BS.n; k++) {
+        uint32_t idx = BS.s[k].slot;
+        m->seg_slots[seg][m->seg_slots_len[seg]++] = idx;
+        if (m->slots[idx]) {
+            if (BS.s[k].xearly) {
+                HvRam *tram = BS.s[k].xram;
+                uint64_t tpg = BS.s[k].xpg;
+                if (__atomic_load_n(&tram->page_gen[tpg], __ATOMIC_ACQUIRE) != BS.s[k].xgen) {
+                    m->slots[idx] = 0;
+                    uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
+                    uint32_t *stub = hv_slot_dec(m, m->slot_stub[idx]);
+                    if (site && stub) {
+                        uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff);
+                        hv_jit_write(&m->jit, site, &insn, 4);
+                        hv_jit_finish_branch(&m->jit, site);
+                    }
+                    continue;
+                }
+                m->slot_xpa[idx] = BS.s[k].xpa | 1;
+                hv_slot_xlist_insert(m, tram, tpg, idx);
+                if (m->stats_interval) m->stats.xchained++;
+            }
+            uint32_t tseg = hv_jit_seg_of(m, (const uint32_t *)(uintptr_t)m->slots[idx]);
+            if (tseg != seg) hv_slot_tlist_insert(m, tseg, idx);
+        }
+    }
+    BS.n = 0;
+    return 0;
 }

@@ -44,11 +44,33 @@ void hv_translate_discard_slots(HvMachine *m);
 int hv_translate_commit_slots(HvMachine *m);
 uint32_t hv_translate_last_words(void);
 
+#define HV_TPL_BATCH_MAX 8
+typedef struct HvTplBatch {
+    uint64_t va[HV_TPL_BATCH_MAX];
+    uint64_t pa[HV_TPL_BATCH_MAX];
+    uint32_t nhot[HV_TPL_BATCH_MAX];
+    uint32_t ncold[HV_TPL_BATCH_MAX];
+    uint32_t *dst[HV_TPL_BATCH_MAX];
+    uint32_t *cold[HV_TPL_BATCH_MAX];
+    uint32_t *hot_base, *cold_base;
+    uint32_t total_hot, total_cold;
+    uint32_t seg;
+    uint32_t n;
+} HvTplBatch;
+
 void hv_tpl_init(HvMachine *m, size_t jit_bytes);
 void hv_tpl_clear(HvMachine *m);
 void hv_tpl_free(HvMachine *m);
 int hv_tpl_try_clone(HvMachine *m, HvBlock *b);
+int hv_tpl_try_clone_fit(HvMachine *m, HvBlock *b, uint32_t max_hot, uint32_t max_cold);
 void hv_tpl_record(HvMachine *m, const HvBlock *b);
+int hv_tpl_plan_batch(HvMachine *m, uint64_t va0, uint64_t pa0, uint32_t flags, uint32_t gen, HvTplBatch *out);
+int hv_translate_batch_reserve(HvMachine *m, HvTplBatch *batch);
+void hv_translate_batch_place_one(HvMachine *m, HvBlock *b, uint32_t *dst, uint32_t *cold,
+                                  const uint64_t *bva, uint32_t *const *bcode, uint32_t bcount);
+void hv_translate_batch_finish(HvMachine *m, const HvTplBatch *batch);
+void hv_translate_batch_discard_slots(HvMachine *m);
+int hv_translate_batch_commit_slots(HvMachine *m, uint32_t seg);
 
 int hv_branch_retarget(uint32_t *w, int64_t off);
 

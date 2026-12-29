@@ -447,6 +447,117 @@ retry_translate:
     uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
     uint8_t phase0 = cpu->pc_state ? cpu->pc_state->phase : 0;
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_TRANSLATE, __ATOMIC_RELAXED);
+
+    /* Wave 43b: When a PA template hits and has uncompiled same-page successor templates,
+       clone and place the whole reachable subgraph (up to HV_TPL_BATCH_MAX blocks) with
+       pre-chained internal edges, one hv_jit_finish2, and one tr_mu publish. */
+    HvTplBatch batch;
+    if (hv_tpl_plan_batch(m, va, pa, flags, gen, &batch) && batch.n >= 2) {
+        size_t used0_b = m->jit.used;
+        if (hv_translate_batch_reserve(m, &batch) != 0) {
+            if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, phase0, __ATOMIC_RELAXED);
+            pthread_mutex_lock(&m->tr_mu);
+            if (!m->jit.seg_words) m->stats.flush_full++;
+            goto evict;
+        }
+        HvBlock bblocks[HV_TPL_BATCH_MAX];
+        uint8_t valid[HV_TPL_BATCH_MAX];
+        uint64_t valid_va[HV_TPL_BATCH_MAX];
+        uint32_t *valid_code[HV_TPL_BATCH_MAX];
+        uint32_t nvalid = 0, total_insns = 0;
+        memset(valid, 0, sizeof valid);
+        /* Place reverse BFS order so forward same-page edges pre-chain directly before hv_jit_write. */
+        for (int k = (int)batch.n - 1; k >= 0; k--) {
+            HvBlock bk = {.va = batch.va[k], .pa = batch.pa[k], .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .jit_gen = nb.jit_gen};
+            if (!hv_tpl_try_clone_fit(m, &bk, batch.nhot[k], batch.ncold[k])) continue;
+            hv_translate_batch_place_one(m, &bk, batch.dst[k], batch.cold[k], valid_va, valid_code, nvalid);
+            bblocks[k] = bk;
+            valid[k] = 1;
+            valid_va[nvalid] = bk.va;
+            valid_code[nvalid] = bk.code;
+            nvalid++;
+            total_insns += bk.ninsns;
+        }
+        if (valid[0]) {
+            hv_translate_batch_finish(m, &batch);
+            if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, phase0, __ATOMIC_RELAXED);
+            tr_lock(m);
+            b = find_and_prune(m, h, va, pa, flags, gen);
+            if (b) {
+                hv_translate_batch_discard_slots(m);
+                pthread_mutex_unlock(&m->tr_mu);
+                jc[j].va = va, jc[j].b = b;
+                return b;
+            }
+            if (m->flush_pending) {
+                hv_translate_batch_discard_slots(m);
+                goto flush;
+            }
+            uint64_t smask = 0;
+            for (uint32_t k = 0; k < batch.n; k++) {
+                if (!valid[k]) continue;
+                uint32_t lo = (uint32_t)((bblocks[k].pa & ((1u << HV_TLB_PAGE_BITS) - 1)) >> 8);
+                uint32_t hi = (uint32_t)(((bblocks[k].pa + (uint64_t)(bblocks[k].ninsns ? bblocks[k].ninsns : 1) * 4 - 1) & ((1u << HV_TLB_PAGE_BITS) - 1)) >> 8);
+                uint64_t bm = ~0ull << lo;
+                if (hi < 63) bm &= (1ull << (hi + 1)) - 1;
+                smask |= bm;
+            }
+            if ((__atomic_load_n(&ram->code_sub[pg], __ATOMIC_ACQUIRE) & smask) != smask)
+                __atomic_fetch_or(&ram->code_sub[pg], smask, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&ram->write_seq[pg], __ATOMIC_SEQ_CST) != wseq ||
+                __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) != gen ||
+                !__atomic_load_n(&ram->code_pages[pg], __ATOMIC_SEQ_CST)) {
+                hv_translate_batch_discard_slots(m);
+                pthread_mutex_unlock(&m->tr_mu);
+                goto retry_translate;
+            }
+            uint32_t seg = batch.seg;
+            uint32_t tc = m->seg_chunk_tail[seg];
+            if ((tc == ~0u || m->chunk_len[tc] + nvalid > m->block_chunk) && m->free_chunk_head == ~0u) {
+                if (!m->jit.seg_words) m->stats.flush_full++;
+                hv_translate_batch_discard_slots(m);
+                goto evict;
+            }
+            if (hv_translate_batch_commit_slots(m, seg) != 0) {
+                hv_translate_batch_discard_slots(m);
+                goto evict;
+            }
+            HvBlock *b0 = NULL;
+            uint32_t published = 0;
+            for (uint32_t k = 0; k < batch.n; k++) {
+                if (!valid[k]) continue;
+                uint32_t hk = k == 0 ? h : hash_of(bblocks[k].va, bblocks[k].pa, flags);
+                if (k > 0 && find_and_prune(m, hk, bblocks[k].va, bblocks[k].pa, flags, gen)) continue;
+                HvBlock *pb = alloc_block_in_seg(m, seg);
+                *pb = bblocks[k];
+                pb->next = m->hash[hk];
+                __atomic_store_n(&m->hash[hk], pb, __ATOMIC_RELEASE);
+                m->nblocks++;
+                ram->code_blocks[pg]++;
+                published++;
+                if (k == 0) b0 = pb;
+            }
+            if (!(flags & HV_BLOCK_EL1)) {
+                uint32_t ub = (uint32_t)(va >> HV_TLB_PAGE_BITS) & 32767u;
+                __atomic_fetch_or(&m->uexec_bloom[ub >> 6], 1ull << (ub & 63u), __ATOMIC_RELAXED);
+            }
+            m->stats.translations += published;
+            if (m->stats_interval) {
+                m->stats.tpl_hits += published;
+                if (published > 1) m->stats.tpl_batch += published - 1;
+                m->stats.translate_ticks += mach_absolute_time() - t0;
+                m->stats.translated_insns += total_insns;
+                m->stats.translated_words += m->jit.used - used0_b;
+            }
+            uint64_t prev_pub = __atomic_fetch_add(&m->jit_pub_seq, 1, __ATOMIC_RELEASE);
+            if (cpu->pc_state && cpu->pc_state->seen_pub_seq == prev_pub) cpu->pc_state->seen_pub_seq = prev_pub + 1;
+            pthread_mutex_unlock(&m->tr_mu);
+            jc[j].va = va, jc[j].b = b0;
+            return b0;
+        }
+        hv_translate_batch_discard_slots(m);
+    }
+
     int cloned = hv_tpl_try_clone(m, &nb);
     if (!cloned) {
         failed = hv_translate_emit(m, &nb, code, avail) != 0;

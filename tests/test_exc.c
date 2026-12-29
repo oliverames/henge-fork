@@ -740,6 +740,7 @@ int main(void) {
         check("pa_tpl_va2", "SVC ELR x21 == va2+0x18", c.x[21], va2 + 0x18);
         check("pa_tpl_va2", "LR x30 == va2+0x10", c.x[30], va2 + 0x10);
         check("pa_tpl_va2", "relocated run hit PA templates", (m.stats.tpl_hits - hits1) >= 2, 1);
+        check("pa_tpl_va2", "same-page batch cloned follower block", m.stats.tpl_batch >= 1, 1);
 
         /* Run 3 after SMC on pg1_pa: page_gen bump must invalidate stale template. */
         p1[6] = 0x91032000u; /* add x0, x0, #200 (was #100) */
