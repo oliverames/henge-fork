@@ -367,6 +367,35 @@ int main(void) {
         check("smc_prune", "zero stale blocks left in hash bucket", stale_in_bucket, 0);
     }
 
+    /* Wave 29: direct in-block backward branch (self-loop) runs with zero chain slots and exact sum. */
+    {
+        static const uint32_t loop_prog[] = {
+            0x8b010000u, /* add x0, x0, x1 */
+            0xd1000421u, /* sub x1, x1, #1 */
+            0xb5ffffc1u, /* cbnz x1, -8 (back to insn 0) */
+            0xd503201fu, /* nop (stop) */
+        };
+        memcpy(code, loop_prog, sizeof loop_prog);
+        hv_invalidate_code(&m, ADDR(code));
+        int prev_sb = hv_knob[HV_K_SUPERBLOCKS];
+        int prev_hoist = hv_knob[HV_K_HOIST];
+        hv_knob[HV_K_SUPERBLOCKS] = 1;
+        hv_knob[HV_K_HOIST] = 1;
+        hv_flush_blocks(&m);
+        hv_cpu_reset(&c, &m);
+        c.x[0] = 0;
+        c.x[1] = 100;
+        c.pc = ADDR(code);
+        m.stop_pc = ADDR(code) + 12;
+        uint32_t slots0 = m.nslots;
+        hv_run(&c);
+        check("inline_back_branch", "sum 1..100 == 5050", c.x[0], 5050);
+        check("inline_back_branch", "x1 == 0", c.x[1], 0);
+        check("inline_back_branch", "zero chain slots allocated for back-edge", m.nslots - slots0, 0);
+        hv_knob[HV_K_SUPERBLOCKS] = prev_sb;
+        hv_knob[HV_K_HOIST] = prev_hoist;
+    }
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

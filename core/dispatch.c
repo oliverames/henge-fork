@@ -599,7 +599,19 @@ static void *fast_resume(HvCpu *cpu) {
         return NULL;
     }
     if ((p->irq_line && !(cpu->daif & HV_PSTATE_I)) || (p->fiq_line && !(cpu->daif & HV_PSTATE_F))) { if (m->stats_interval) m->stats.fr_fail[2]++; return NULL; }
-    if (cpu->timer_due && (!(cpu->daif & HV_PSTATE_I) || !(cpu->daif & HV_PSTATE_F)) && mach_absolute_time() >= cpu->timer_due) { if (m->stats_interval) m->stats.fr_fail[3]++; return NULL; }
+    if (cpu->timer_due && (!(cpu->daif & HV_PSTATE_I) || !(cpu->daif & HV_PSTATE_F)) && mach_absolute_time() >= cpu->timer_due) {
+        if (m->timer_tick) {
+            cpu->timer_due = m->timer_tick(m, cpu);
+            if ((p->irq_line && !(cpu->daif & HV_PSTATE_I)) || (p->fiq_line && !(cpu->daif & HV_PSTATE_F))) {
+                if (m->stats_interval) m->stats.fr_fail[3]++;
+                return NULL;
+            }
+        } else {
+            __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_RELAXED);
+            if (m->stats_interval) m->stats.fr_fail[3]++;
+            return NULL;
+        }
+    }
     uint32_t flags = block_flags(cpu);
     int kernel = flags & HV_BLOCK_EL1;
     uint64_t va = cpu->pc;

@@ -118,6 +118,7 @@ typedef struct {
     uint32_t flags;
     int slow_mem;
     uint64_t page;       /* guest VA of the 16 KB page the block is in */
+    uint64_t block_va;   /* guest VA of instruction 0 in this block */
     int no_ijc;          /* indirect branches always go to the dispatcher (breakpoints, tests' stop PC) */
     HvMachine *m;
     uint64_t cur_pc;     /* guest PC of the instruction being translated (or whose out-of-line exit is) */
@@ -129,6 +130,8 @@ typedef struct {
     int32_t goff[HV_MAX_BLOCK_INSNS];   /* the access's address minus the base at the group's first */
     uint8_t is_gend[HV_MAX_BLOCK_INSNS]; /* 1 if a live group's fallback copy rejoins at after[i] */
     uint32_t after[HV_MAX_BLOCK_INSNS + 1]; /* where each instruction's translation ends; [ntrans] is after trailing rc_flush */
+    uint32_t insn_off[HV_MAX_BLOCK_INSNS];  /* hot word offset at start of guest instruction i */
+    uint8_t insn_clean[HV_MAX_BLOCK_INSNS]; /* 1 if instruction i starts with no live pin_grp/pin_win/rc/group assumption */
     uint32_t cur_i;
     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
     int pin_grp;                        /* group index when host x15 holds base_at_first + lo + addend, else -1 */
@@ -1294,6 +1297,20 @@ static void put_hoisted_check(Emit *e, uint32_t bare, uint64_t target, uint64_t 
     if (!p0) cold_off(e);
 }
 
+static int try_inline_back_branch(Emit *e, uint32_t bare, uint64_t target, uint64_t pc, int hoist) {
+    /* A backward conditional branch to a clean instruction already emitted in this block (including
+       self-loops at i == 0) already ran put_hoisted_check for exit_req; emit the direct hot branch
+       now with zero chain slot, zero cold stub, and zero first-iteration dispatcher exit. */
+    if (!hoist || e->in_cold || e->no_ijc || !e->m->chain || target < e->block_va || target > pc) return 0;
+    if (target == e->m->stop_pc || target == e->m->stop_pc2 || ((target - e->block_va) & 3)) return 0;
+    uint32_t ti = (uint32_t)((target - e->block_va) >> 2);
+    if (ti > e->cur_i || !e->insn_clean[ti]) return 0;
+    uint32_t w = bare;
+    if (!hv_branch_retarget(&w, (int64_t)e->insn_off[ti] - (int64_t)e->n)) return 0;
+    put(e, w);
+    return 1;
+}
+
 /* Ends the block (returns 1), or 0 for a conditional branch the block goes on past. */
 static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     rc_flush(e, 7u, 0);
@@ -1322,12 +1339,13 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         int hoist = hoist_check(e, target, pc);
         if (hoist) {
             e->rc_guest[2] = -1;
-            e->pin_grp = -1;
-            e->pin_grp2 = -1;
+            e->pin_grp = -1; /* put_hoisted_check only touches x15; keep pin_grp2 (x7) live */
             put_hoisted_check(e, 0x54000000u | cond, target, pc);
         }
-        put(e, 0x54000000u | cond);
-        put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
+        if (!try_inline_back_branch(e, 0x54000000u | cond, target, pc, hoist)) {
+            put(e, 0x54000000u | cond);
+            put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
+        }
         if (superblocks() && go_on(e, pc)) {
             memset(e->val_kind, 0, sizeof e->val_kind);
             return 0;
@@ -1347,12 +1365,13 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         int hoist = hoist_check(e, target, pc);
         if (hoist) {
             e->rc_guest[2] = -1;
-            e->pin_grp = -1;
-            e->pin_grp2 = -1;
+            e->pin_grp = -1; /* put_hoisted_check only touches x15; keep pin_grp2 (x7) live */
             put_hoisted_check(e, bare, target, pc);
         }
-        put(e, bare);
-        put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
+        if (!try_inline_back_branch(e, bare, target, pc, hoist)) {
+            put(e, bare);
+            put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
+        }
         if (superblocks() && go_on(e, pc)) {
             memset(e->val_kind, 0, sizeof e->val_kind);
             return 0;
@@ -1376,12 +1395,13 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     }
     if (hoist) {
         e->rc_guest[2] = -1;
-        e->pin_grp = -1;
-        e->pin_grp2 = -1;
+        e->pin_grp = -1; /* put_hoisted_check only touches x15; keep pin_grp2 (x7) live */
         put_hoisted_check(e, (bare & ~0x1fu) | s, target, pc);
     }
-    put(e, (bare & ~0x1fu) | s);
-    put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
+    if (!try_inline_back_branch(e, (bare & ~0x1fu) | s, target, pc, hoist)) {
+        put(e, (bare & ~0x1fu) | s);
+        put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
+    }
     if (superblocks() && go_on(e, pc)) {
         memset(e->val_kind, 0, sizeof e->val_kind);
         return 0;
@@ -3581,6 +3601,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->flags = b->flags;
     e->slow_mem = m->slow_mem || hv_knob[HV_K_PREDSTAT]; /* HV_PREDSTAT (measuring): every access through hv_mem_emulate */
     e->page = b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
+    e->block_va = b->va;
     e->no_ijc = !m->chain;
     e->m = m;
     e->nogroup = nogroup;
@@ -3600,6 +3621,18 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         if (i > 0 && (pc == m->stop_pc || pc == m->stop_pc2)) break; /* so the dispatcher sees stop_pc at a block start */
         e->cur_pc = pc;
         e->cur_i = i;
+        int in_grp = 0;
+        if (!e->nogroup) {
+            for (uint32_t g = 0; g < e->ngrp; g++) {
+                if (i > e->grp[g].first && i <= e->grp[g].last) {
+                    in_grp = 1;
+                    break;
+                }
+            }
+        }
+        e->insn_off[i] = e->n;
+        e->insn_clean[i] = (uint8_t)(!e->in_cold && !in_grp && !e->pin_win && e->pin_grp < 0 && e->pin_grp2 < 0 &&
+                                     e->rc_guest[0] < 0 && e->rc_guest[1] < 0 && e->rc_guest[2] < 0);
         uint32_t n0 = e->n;
         ended = translate_one(e, code[i], pc);
         if (m->stats_interval) {

@@ -1821,6 +1821,8 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
         return 2;
     }
     if (cpu->timer_due && (!(cpu->daif & HV_PSTATE_I) || !(cpu->daif & HV_PSTATE_F)) && fast_host_now() >= cpu->timer_due) {
+        /* Force run_loop to service m->tick immediately instead of waiting for since_tick == 64. */
+        __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_RELAXED);
         if (m->stats_interval) m->stats.fr_fail[3]++;
         return 2;
     }
