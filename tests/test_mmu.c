@@ -1720,6 +1720,7 @@ int main(void) {
                         printf("  FAIL Wave 70A HV_EL0_WINDOW=2 reserve failed\n");
                         failures++;
                     } else {
+                        pt_next = 0; /* reclaim page-table arena below PT_PA + 1 MB */
                         uint64_t sw_va_ro  = 0x180004000ull; /* 6 GB + 16 KB (pure-RO chunk 0) */
                         uint64_t sw_va_rw  = 0x182008000ull; /* 6 GB + 32 MB + 32 KB (writable chunk 1) */
                         uint64_t sw_code_va = 0x100080000ull; /* 4 GB + 512 KB (in 2 GB win1) */
@@ -1804,7 +1805,8 @@ int main(void) {
                             failures++;
                         }
 
-                        /* Step 2: Switch to Process B (shares L2[0] -> confirms chunk 0 and maps into m->swin!). */
+                        /* Step 2: Switch to Process B (shares L2[0] -> confirms pure-RO chunk 0 on 1st refill,
+                           sets cpu->swin_mask[0], then 2nd read maps into m->swin with zero SIGBUS on rw chunk 1). */
                         uint64_t old_tt = wcpu.ttbr0_el1;
                         wcpu.ttbr0_el1 = ttB;
                         hv_tlb_switch_user(&wcpu, old_tt, ttB);
@@ -1816,10 +1818,22 @@ int main(void) {
                         wcpu.x[2] = wcpu.x[4] = 0;
                         wm.stop_pc = sw_code_va + 4 * 4;
                         hv_run(&wcpu);
-                        checks += 2;
+                        checks++;
                         if (wcpu.x[2] != v_shared || wcpu.x[4] != wcpu.x[3]) {
                             printf("  FAIL Wave 70A proc B swin got x2=%llx x4=%llx\n",
                                    (unsigned long long)wcpu.x[2], (unsigned long long)wcpu.x[4]);
+                            failures++;
+                        }
+                        /* Now chunk 0 is confirmed in cpu->swin_mask[0]: reading sw_va_ro takes m->swin directly! */
+                        wcpu.pc = sw_code_va + 0x100;
+                        wcpu.x[0] = sw_va_ro;
+                        wcpu.x[2] = 0;
+                        wm.stop_pc = sw_code_va + 0x104;
+                        hv_run(&wcpu);
+                        checks += 2;
+                        if (wcpu.x[2] != v_shared) {
+                            printf("  FAIL Wave 70A proc B swin mapped read got x2=%llx want %llx\n",
+                                   (unsigned long long)wcpu.x[2], (unsigned long long)v_shared);
                             failures++;
                         }
                         if (wm.stats.swin_maps == 0) {
@@ -1873,6 +1887,7 @@ int main(void) {
                         hv_window_pool_free(&wm);
                         hv_flush_blocks(&wm);
                         if (hv_window_reserve(&wm, 1) == 0 && wm.win_pool) {
+                            pt_next = 0;
                             uint64_t gcode_va = 0x100080200ull;
                             uint64_t gw1_va   = 0x100084000ull;
                             uint64_t gw2_va   = 0x1200004000ull;
