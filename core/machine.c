@@ -397,7 +397,7 @@ void hv_ret_clear(HvCpu *cpu) {
     memset(cpu->pic_tab, 0, sizeof cpu->pic_tab);
     memset(cpu->ret_tab, 0, sizeof cpu->ret_tab);
     for (int t = 0; t < HV_IJC_TABLES; t++) memcpy(cpu->ret_tab[t], &(uint64_t){4}, 8);
-    cpu->ret_salt[0] = cpu->ret_salt[1] = 1ull << 48;
+    cpu->ret_salt[0].v = cpu->ret_salt[1].v = 1ull << 48;
 }
 
 void hv_cpu_wake(HvCpu *cpu) {

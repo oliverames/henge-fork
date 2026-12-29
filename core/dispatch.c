@@ -442,7 +442,7 @@ retry_translate:
     uint32_t wseq = __atomic_load_n(&ram->write_seq[pg], __ATOMIC_ACQUIRE);
     gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
     /* Translate without the lock, into this thread's buffer... */
-    HvBlock nb = {.va = va, .pa = pa, .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)};
+    HvBlock nb = {.va = va, .pa = pa, .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_ACQUIRE)};
     uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
     uint8_t phase0 = cpu->pc_state ? cpu->pc_state->phase : 0;
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_TRANSLATE, __ATOMIC_RELAXED);

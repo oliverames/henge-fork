@@ -111,7 +111,7 @@ static int empty_entries(void) {
     return failures == before;
 }
 
-static void at_ret_salt(HvCpu *cpu) { cpu->x[9] = cpu->ret_salt[1]; }
+static void at_ret_salt(HvCpu *cpu) { cpu->x[9] = cpu->ret_salt[1].v; }
 static void at_ijc_salt(HvCpu *cpu) { cpu->x[9] = cpu->ijc_salt[1]; }
 static void at_el0(HvCpu *cpu) { cpu->el = 0, cpu->spsel = 0; }
 
@@ -124,7 +124,7 @@ static void odd_addresses(void) {
         check("unmapped", "data aborts at the address", c.x[11], 6);
     }
     if (!run(&ret, 0, 0, at_ret_salt)) {
-        check("ret", "the salt is still the address", c.ret_salt[1], c.x[9]);
+        check("ret", "the salt is still the address", c.ret_salt[1].v, c.x[9]);
         check("ret", "exceptions", c.x[24], 1);
         check("ret", "class", c.x[20] >> 26, 0x21);
         check("ret", "FAR", c.x[21], c.x[9]);

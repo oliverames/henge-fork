@@ -112,6 +112,7 @@ uint32_t hv_mmu_access(HvCpu *cpu, uint64_t va, HvAccess acc, int el, uint64_t *
 
 /* For cross-page chaining: look up va in table 3 (iTLB), or walk+fill it (plus empty 64 KB
    neighbors) inside walk_begin_group..walk_end. Returns host addend, or 0 if not executable RAM. */
+uint64_t hv_itlb_lookup_only(HvCpu *cpu, uint64_t va, int el);
 uint64_t hv_itlb_lookup_or_fill(HvCpu *cpu, uint64_t va, int el);
 
 /* For the dispatcher: host pointer to the guest instructions at va and how many

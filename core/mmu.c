@@ -529,17 +529,17 @@ static uint16_t fresh_cid(HvCpu *cpu) {
 /* Empty a half of the return tables by giving it a new salt. From the CPU's own thread;
    the salts run out here, and it is the only one that may clear the tables. */
 static void ret_new(HvCpu *cpu, int kernel) {
-    if (cpu->ret_salt[kernel] >> 48 >= 0xf000) {
+    if (cpu->ret_salt[kernel].v >> 48 >= 0xf000) {
         hv_ret_clear(cpu); /* both halves: nothing is left under any salt */
         return;
     }
-    __atomic_add_fetch(&cpu->ret_salt[kernel], 1ull << 48, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&cpu->ret_salt[kernel].v, 1ull << 48, __ATOMIC_RELAXED);
 }
 
 /* The same from another CPU's thread. 0 if it is too near running out to do it here. */
 static int ret_new_remote(HvCpu *cpu, int kernel) {
-    if (__atomic_load_n(&cpu->ret_salt[kernel], __ATOMIC_RELAXED) >> 48 >= 0xff00) return 0;
-    __atomic_add_fetch(&cpu->ret_salt[kernel], 1ull << 48, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&cpu->ret_salt[kernel].v, __ATOMIC_RELAXED) >> 48 >= 0xff00) return 0;
+    __atomic_add_fetch(&cpu->ret_salt[kernel].v, 1ull << 48, __ATOMIC_RELAXED);
     return 1;
 }
 
@@ -1360,6 +1360,13 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
     return hv_tlbi_drop_remote_range_leaf(target, va, npages, asid, 0);
 }
 
+uint64_t hv_itlb_lookup_only(HvCpu *cpu, uint64_t va, int el) {
+    uint64_t ekey_va = (va & ~PAGE_MASK) | (uint64_t)(el != 0);
+    HvTlbEntry *te = hv_tlb_ent(cpu, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 3);
+    if (te->tag == hv_exec_key(ekey_va, te->addend)) return (uint64_t)te->addend;
+    return 0;
+}
+
 uint64_t hv_itlb_lookup_or_fill(HvCpu *cpu, uint64_t va, int el) {
     uint64_t ekey_va = (va & ~PAGE_MASK) | (uint64_t)(el != 0);
     HvTlbEntry *te = hv_tlb_ent(cpu, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 3);
@@ -2143,7 +2150,7 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
         if (reg != (3u << 14 | 0u << 11 | 2u << 7 | 0u << 3 | 0u)) return 0;
         if (hv_knob[HV_K_EL0WINDOW] || hv_knob[HV_K_SHAREDKEEP] >= 2 || hv_knob[HV_K_NOSTASH] ||
             current_asid(cpu) < 0 || m->watch_va || m->watch_pa ||
-            (cpu->ret_salt[0] >> 48) >= 0xfffdu || cpu->next_cid >= 0xfffdu)
+            (cpu->ret_salt[0].v >> 48) >= 0xeff0u || cpu->next_cid >= 0xeff0u)
             return 0;
         uint64_t v = xt;
         uint64_t old = cpu->ttbr0_el1;
@@ -2188,7 +2195,7 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             int kernel = (int)((va >> 55) & 1);
             /* If TLBI hits the page currently executing, or ret_salt is about to wrap (which calls memset), fall back. */
             if ((va & 0x00ffffffffffc000ull) == (info->pc & 0x00ffffffffffc000ull)) return 0;
-            if ((cpu->ret_salt[kernel] >> 48) >= 0xfffdu) return 0;
+            if ((cpu->ret_salt[kernel].v >> 48) >= 0xeff0u) return 0;
             int asid = (int)(xt >> 48);
             int leaf = op2 == 5;
             if ((crm == 1 || crm == 3) && m->ncpus > 1) {
@@ -2220,7 +2227,7 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             uint64_t first = va & 0x00ffffffffffc000ull;
             uint64_t end = (va + len - 1) & 0x00ffffffffffc000ull;
             if (pc_page >= first && pc_page <= end) return 0;
-            if ((cpu->ret_salt[kernel] >> 48) >= 0xfffdu) return 0;
+            if ((cpu->ret_salt[kernel].v >> 48) >= 0xeff0u) return 0;
             int asid = (int)(xt >> 48);
             int leaf = op2 == 5;
             uint64_t npages = (((va + len) - (va & ~PAGE_MASK)) + PAGE_MASK) >> HV_TLB_PAGE_BITS;

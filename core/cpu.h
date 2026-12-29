@@ -122,9 +122,7 @@ typedef struct HvCpu {
     uint64_t tcr_el1;        /* 0x4e8: here, in reach of one load, for translated MRS (xnu reads it ~17K times a second at login) */
     uint64_t par_el1;        /* 0x4f0: likewise, read after each AT */
     uint64_t cntvoff;        /* 0x4f8: the virtual counter is the host's less this (m->cntvoff), read inline */
-    /* 0x500: what tags in the return tables (ret_tab) are xored with, [0] user, [1] kernel.
-       Bits 63..48, as ijc_salt; a new value empties that half of the tables. */
-    uint64_t ret_salt[2] __attribute__((aligned(128)));
+    uint64_t ret_salt_old_pad[2] __attribute__((aligned(128))); /* 0x500: retired to 0x700/0x780 to avoid false sharing */
     uint64_t helper_came_from; /* 0x510: where hv_helper_entry was called from, to tell if it goes back there */
     uint64_t win_base;       /* 0x518: HV_EL0_WINDOW: host address of guest user VA 0 (window.c), or 0 */
     /* 0x520..0x578: 12 inline-accessible sysregs fitting in the alignment gap before tlb (0x580). */
@@ -159,9 +157,12 @@ typedef struct HvCpu {
     uint64_t cntv_ctl;         /* 0x680: virtual timer control (ENABLE/IMASK), read inline by MRS CNTV_CTL_EL0 */
     uint64_t sp_tlb_pad;       /* 0x688: align sp_tlb to 16 bytes for single-copy atomic 16-byte LDP (FEAT_LSE2) */
     HvTlbEntry sp_tlb[3];      /* 0x690: 1-entry L1d-hot stack TLB per data table (0 EL0, 1 EL1, 2 EL1+PAN); tag==0 empty */
+    char ret_salt_pad_pre[0x700 - 0x6c0];
+    /* 0x700 (user) and 0x780 (kernel): separate 128 B cache lines so remote ret_salt bumps never bounce win_base/sysregs. */
+    struct { uint64_t v; uint64_t pad[15]; } ret_salt[2];
     /* Per-site L1d indirect-branch PIC (0x1000..0x4fff): bank 0 = EL0 normal (flags 0), bank 1 = EL1+SPX+PAN (flags 7).
-       Tags are VA ^ ret_salt[bank]; empty entries hold {0, 0}. */
-    char ret_pad[HV_CPU_PIC_TAB - 0x6c0];
+       Tags are VA ^ ret_salt[bank].v; empty entries hold {0, 0}. */
+    char ret_pad[HV_CPU_PIC_TAB - 0x800];
     uint64_t pic_tab[2][1u << HV_PIC_BITS][2];
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from x28, as the
@@ -269,7 +270,9 @@ typedef struct HvCpu {
 #define HV_CPU_SPSEL       0x3fc
 #define HV_CPU_SP_EL1      0x398
 #define HV_CPU_IJC_TAB     0x440
-#define HV_CPU_RET_SALT    0x500
+#define HV_CPU_RET_SALT0   0x700
+#define HV_CPU_RET_SALT1   0x780
+#define HV_CPU_RET_SALT(b) ((b) ? HV_CPU_RET_SALT1 : HV_CPU_RET_SALT0)
 #define HV_CPU_GADDEND     0x4c0
 #define HV_CPU_XJUMP_THUNK 0x4e0
 #define HV_CPU_TCR_EL1     0x4e8
@@ -330,7 +333,8 @@ _Static_assert((HV_CPU_SP_TLB & 15) == 0, "sp_tlb 16-byte alignment");
 _Static_assert(offsetof(HvCpu, commpage_tb) - HV_CPU_BASE == HV_CPU_COMMPAGE_TB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_info) - HV_CPU_BASE == 0x5a8 && offsetof(HvCpu, helper_join) - HV_CPU_BASE == 0x5b8 &&
                offsetof(HvCpu, slot_info) - HV_CPU_BASE == 0x5c0 && offsetof(HvCpu, slots) - HV_CPU_BASE == 0x5c8, "HvCpu layout"); /* host/enter.S */
-_Static_assert(offsetof(HvCpu, ret_salt) - HV_CPU_BASE == HV_CPU_RET_SALT, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ret_salt[0].v) - HV_CPU_BASE == HV_CPU_RET_SALT0, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ret_salt[1].v) - HV_CPU_BASE == HV_CPU_RET_SALT1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tcr_el1) - HV_CPU_BASE == HV_CPU_TCR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, cntvoff) - HV_CPU_BASE == HV_CPU_CNTVOFF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, win_base) - HV_CPU_BASE == HV_CPU_WIN_BASE, "HvCpu layout");
