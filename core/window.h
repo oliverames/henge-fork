@@ -43,6 +43,7 @@ int hv_kwindow_try_drop_fast(HvCpu *cpu, uint64_t va, uint64_t len);
 int hv_window_has_stale_asid_fast(HvCpu *cpu, int asid, uint64_t keep_ttbr0);
 void hv_window_drop_all(HvCpu *cpu);
 void hv_kwindow_drop_all(HvCpu *cpu);
+void hv_kwindow_reset_latch(HvCpu *cpu);
 void hv_kwindow_drop_range(HvCpu *cpu, uint64_t va, uint64_t len);
 void hv_window_drop_asid(HvCpu *cpu, int asid); /* asid < 0: all windows */
 void hv_window_drop_stale_asid(HvCpu *cpu, int asid, uint64_t keep_ttbr0);

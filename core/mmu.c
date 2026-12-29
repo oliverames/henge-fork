@@ -2941,9 +2941,11 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             if (m->watch_va || m->watch_pa) return 0;
             uint64_t va = xt & ~63ull;
             uint32_t table = (uint32_t)hv_tlb_table(cpu, (int)cpu->el);
-            if (hv_tlb_refill(cpu, va, 1u | (table << 1) | (63u << 3) | (1u << 10)) != 0) return 0;
             HvTlbEntry *e = hv_tlb_ent(cpu, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), (int)table);
-            if (!hv_tlb_is_rw(e->tag) || ((va - e->tag) >> HV_TLB_PAGE_BITS) != 0) return 0;
+            if (!hv_tlb_is_rw(e->tag) || ((va - e->tag) >> HV_TLB_PAGE_BITS) != 0) {
+                if (hv_tlb_refill(cpu, va, 1u | (table << 1) | (63u << 3) | (1u << 10)) != 0) return 0;
+                if (!hv_tlb_is_rw(e->tag) || ((va - e->tag) >> HV_TLB_PAGE_BITS) != 0) return 0;
+            }
             void *host = (void *)(uintptr_t)(va + (uint64_t)e->addend);
             __asm__ volatile("dc zva, %0" : : "r"(host) : "memory");
             if (m->stats_interval) m->stats.helper[HV_OP_SYS]++;

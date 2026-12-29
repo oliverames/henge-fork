@@ -1248,6 +1248,12 @@ static void print_stats(HvCpu *cpu, int force) {
                         RATE(win2_maps), m2_d > 0 ? (double)(s->win2_pages - last.win2_pages) / m2_d : 0.0,
                         (unsigned long long)s->win2_latches);
             }
+            if (s->swin_maps != last.swin_maps || s->swin_misses != last.swin_misses) {
+                double ms_d = (double)(s->swin_maps - last.swin_maps);
+                fprintf(stderr, "; swin %.0f/s (%.1f pg/f, fb %.0f)",
+                        RATE(swin_maps), ms_d > 0 ? (double)(s->swin_pages - last.swin_pages) / ms_d : 0.0,
+                        RATE(swin_misses));
+            }
             fprintf(stderr, "\n");
         }
         if (hv_kwindow_shift() || s->kwin_maps != last.kwin_maps || s->kwin_misses != last.kwin_misses) {

@@ -8,6 +8,7 @@
 #include "machine.h"
 #include "memop.h"
 #include "mmu.h"
+#include "window.h"
 #include <stdlib.h>
 
 /* System registers are named by op0:op1:CRn:CRm:op2, which is bits 20..5 of MRS/MSR. */
@@ -213,7 +214,11 @@ static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
     case R(3, 0, 2, 0, 1): { /* TTBR1: rewritten unchanged on context switches; its ASID field only counts with TCR.A1 */
         uint64_t changed = (cpu->ttbr1_el1 ^ v) & ((cpu->tcr_el1 >> 22) & 1 ? ~0ull : 0x0000ffffffffffffull);
         cpu->ttbr1_el1 = v;
-        if (changed) cpu->m->stats.flush_why[3]++, hv_tlb_flush(cpu);
+        if (changed) {
+            cpu->m->stats.flush_why[3]++;
+            hv_kwindow_reset_latch(cpu);
+            hv_tlb_flush(cpu);
+        }
         return 0;
     }
     case R(3, 0, 2, 0, 2):

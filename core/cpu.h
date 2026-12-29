@@ -151,7 +151,8 @@ typedef struct HvCpu {
     uint64_t slots;            /* 0x5c8: HvMachine.slots */
     uint64_t ret_miss_thunk;   /* 0x5d0: hv_ret_miss_thunk */
     uint64_t refill_thunk;     /* 0x5d8: hv_refill_thunk */
-    char exit_req_pad_pre[0x600 - 0x5e0];
+    uint64_t swin_base;        /* 0x5e0: HV_EL0_WINDOW=2: global RO shared-dyld [6,14GB) base - 6GB, or 0 */
+    char exit_req_pad_pre[0x600 - 0x5e8];
     uint32_t exit_req;         /* 0x600: set (by another thread too) to make chained blocks leave; isolated 128 B line */
     char exit_req_pad_post[0x680 - 0x604];
     /* 0x680..0x6df: 12 inline-accessible sysregs fitting cleanly between exit_req (0x600) and ret_salt (0x700). */
@@ -302,6 +303,7 @@ typedef struct HvCpu {
 #define HV_CPU_IJC_MISS    0x5a0
 #define HV_CPU_RET_MISS    0x5d0
 #define HV_CPU_REFILL_THUNK 0x5d8
+#define HV_CPU_SWIN_BASE   0x5e0
 #define HV_CPU_EXIT_REQ    0x600
 #define HV_CPU_TTBR0_EL1   0x680
 #define HV_CPU_TTBR1_EL1   0x688
@@ -348,6 +350,7 @@ _Static_assert(offsetof(HvCpu, xjump_slot_thunk) - HV_CPU_BASE == HV_CPU_XJUMP_S
 _Static_assert(offsetof(HvCpu, ijc_miss_thunk) - HV_CPU_BASE == HV_CPU_IJC_MISS, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_miss_thunk) - HV_CPU_BASE == HV_CPU_RET_MISS, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, refill_thunk) - HV_CPU_BASE == HV_CPU_REFILL_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, swin_base) - HV_CPU_BASE == HV_CPU_SWIN_BASE, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, sp_tlb) - HV_CPU_BASE == HV_CPU_SP_TLB, "HvCpu layout");
 _Static_assert((HV_CPU_SP_TLB & 15) == 0, "sp_tlb 16-byte alignment");
 _Static_assert(offsetof(HvCpu, kwin_tag) - HV_CPU_BASE == HV_CPU_KWIN_TAG, "HvCpu layout");

@@ -1687,9 +1687,186 @@ int main(void) {
                                    (unsigned long long)wcpu.pc, (unsigned long long)wcpu.esr_el1);
                             failures++;
                         }
+                        /* Wave 70D: hv_kwindow_reset_latch must clear kwin so a TTBR1 switch re-latches cleanly. */
+                        hv_kwindow_reset_latch(&wcpu);
+                        checks++;
+                        if (wcpu.kwin_tag != ~0ull || wcpu.kwin_base != 0) {
+                            printf("  FAIL Wave 70D hv_kwindow_reset_latch did not clear kwin_tag/base\n");
+                            failures++;
+                        }
                         wm.stats_interval = 0;
                     }
                     hv_knob[HV_K_EL1WINDOW] = saved_kw;
+                }
+
+                /* Wave 70A/70B: HV_EL0_WINDOW=2 (2 GB [4,6 GB) per-process pool + global 8 GB RO m->swin [6,14 GB))
+                   and HV_EL0_WINDOW=4 (4 GB [4,8 GB)). Verifies:
+                   1) Shared L2 chunk across 2 distinct real TTBR0s confirms m->swin and maps RO pages (swin_maps > 0).
+                   2) Process C with a private L2 at 6 GB is detached to HV_WINDOW_DUMMY_BASE and reads its OWN page
+                      (zero cross-process data leak!), while still running win1 at full speed.
+                   3) Writable CoW pages in [6,14 GB) never enter m->swin and read/write cleanly via SW-TLB.
+                   4) TLBI VAE1 drops mapped pages from m->swin so remapped RO data is immediately visible. */
+                {
+                    hv_knob[HV_K_EL0WINDOW] = 2;
+                    hv_knob[HV_K_WIN2] = 0;
+                    hv_knob[HV_K_EL1WINDOW] = 0;
+                    hv_window_pool_free(&wm);
+                    hv_flush_blocks(&wm);
+                    if (hv_window_reserve(&wm, 1) != 0 || !wm.swin || !wm.win_pool) {
+                        printf("  FAIL Wave 70A HV_EL0_WINDOW=2 reserve failed\n");
+                        failures++;
+                    } else {
+                        uint64_t sw_va_ro  = 0x180004000ull; /* 6 GB + 16 KB (chunk 0) */
+                        uint64_t sw_va_rw  = 0x180008000ull; /* 6 GB + 32 KB (writable in chunk 0) */
+                        uint64_t sw_code_va = 0x100080000ull; /* 4 GB + 512 KB (in 2 GB win1) */
+                        uint64_t sw_data_va = 0x100084000ull; /* 4 GB + 528 KB (in 2 GB win1) */
+                        uint64_t sw_code_pa = PT_PA + (1u << 20) + 0xa8000ull;
+                        uint64_t sw_data_pa = PT_PA + (1u << 20) + 0xac000ull;
+                        uint64_t sw_ro_pa   = PT_PA + (1u << 20) + 0xb0000ull;
+                        uint64_t sw_ro2_pa  = PT_PA + (1u << 20) + 0xb4000ull;
+                        uint64_t sw_rw_pa   = PT_PA + (1u << 20) + 0xb8000ull;
+                        uint64_t sw_priv_pa = PT_PA + (1u << 20) + 0xbc000ull;
+                        uint64_t v_shared = 0x70a170a270a370a4ull;
+                        uint64_t v_shared2 = 0x70b170b270b370b4ull;
+                        uint64_t v_priv   = 0xc0ffee00deadbeefull;
+                        memcpy(wmem + (sw_ro_pa - PT_PA), &v_shared, 8);
+                        memcpy(wmem + (sw_ro2_pa - PT_PA), &v_shared2, 8);
+                        memcpy(wmem + (sw_priv_pa - PT_PA), &v_priv, 8);
+
+                        /* Build 3 distinct TTBR0s: A & B share the EXACT same L3 table for chunk 0 at 6 GB;
+                           C has a completely separate L3 table mapping sw_va_ro -> sw_priv_pa. */
+                        uint64_t rA = alloc_table(), rB = alloc_table(), rC = alloc_table();
+                        map(rA, 14, 48, sw_code_va, 3, sw_code_pa | PAGE | AF | AP(1), 0);
+                        map(rA, 14, 48, sw_data_va, 3, sw_data_pa | PAGE | AF | AP(1) | UXN, 0);
+                        map(rA, 14, 48, sw_va_ro,   3, sw_ro_pa   | PAGE | AF | AP(3) | UXN, 0); /* EL0 RO */
+                        map(rA, 14, 48, sw_va_rw,   3, sw_rw_pa   | PAGE | AF | AP(1) | UXN, 0); /* EL0 RW */
+
+                        map(rB, 14, 48, sw_code_va, 3, sw_code_pa | PAGE | AF | AP(1), 0);
+                        map(rB, 14, 48, sw_data_va, 3, sw_data_pa | PAGE | AF | AP(1) | UXN, 0);
+                        /* Link rB's L2 entry for 6 GB directly to rA's L3 table (exactly how XNU shares dyld L2). */
+                        map(rB, 14, 48, sw_va_ro,   3, sw_ro_pa   | PAGE | AF | AP(3) | UXN, 0);
+                        {
+                            /* Copy rA's L2 descriptor for VA 0x180000000 into rB's L2 table so L2 desc PA matches! */
+                            uint64_t l1A = ((uint64_t *)(wmem + (rA - PT_PA)))[0] & 0x0000ffffffffc000ull;
+                            uint64_t l2A = ((uint64_t *)(wmem + (l1A - PT_PA)))[0] & 0x0000ffffffffc000ull;
+                            uint64_t l1B = ((uint64_t *)(wmem + (rB - PT_PA)))[0] & 0x0000ffffffffc000ull;
+                            uint64_t l2B = ((uint64_t *)(wmem + (l1B - PT_PA)))[0] & 0x0000ffffffffc000ull;
+                            uint32_t l2_idx = (uint32_t)((sw_va_ro >> 25) & 2047u);
+                            ((uint64_t *)(wmem + (l2B - PT_PA)))[l2_idx] = ((uint64_t *)(wmem + (l2A - PT_PA)))[l2_idx];
+                        }
+
+                        map(rC, 14, 48, sw_code_va, 3, sw_code_pa | PAGE | AF | AP(1), 0);
+                        map(rC, 14, 48, sw_data_va, 3, sw_data_pa | PAGE | AF | AP(1) | UXN, 0);
+                        map(rC, 14, 48, sw_va_ro,   3, sw_priv_pa | PAGE | AF | AP(3) | UXN, 0); /* private L2! */
+
+                        uint32_t sw_prog[] = {
+                            0xf9400002u, /* ldr x2, [x0]     (RO load from 6 GB via swin) */
+                            0xf9000023u, /* str x3, [x1]     (RW store to 6 GB+32K -> SW-TLB, never swin) */
+                            0xf9400024u, /* ldr x4, [x1]     (RW load from 6 GB+32K -> SW-TLB) */
+                            0xf90000a2u, /* str x2, [x5]     (win1 store at 4 GB) */
+                            0xd503201fu, /* nop (stop_pc) */
+                        };
+                        uint32_t sw_ro_only[] = {
+                            0xf9400002u, /* ldr x2, [x0] */
+                            0xd503201fu, /* nop (stop_pc) */
+                        };
+                        memcpy(wmem + (sw_code_pa - PT_PA), sw_prog, sizeof sw_prog);
+                        memcpy(wmem + (sw_code_pa - PT_PA) + 0x100, sw_ro_only, sizeof sw_ro_only);
+
+                        uint64_t ttA = (10ull << 48) | rA;
+                        uint64_t ttB = (11ull << 48) | rB;
+                        uint64_t ttC = (12ull << 48) | rC;
+                        wcpu.el = 0;
+                        wcpu.pstate_extra = 0;
+                        wcpu.ttbr0_el1 = ttA;
+                        hv_window_attach(&wcpu);
+                        hv_tlb_flush(&wcpu);
+                        wm.stats_interval = 1;
+                        wm.stats.swin_maps = 0;
+
+                        /* Step 1: Process A seeds chunk 0 (1st real TTBR0: misses to SW-TLB, seeds shared_l2[0]). */
+                        wcpu.pc = sw_code_va;
+                        wcpu.x[0] = sw_va_ro;
+                        wcpu.x[1] = sw_va_rw;
+                        wcpu.x[3] = 0x1111222233334444ull;
+                        wcpu.x[5] = sw_data_va;
+                        wcpu.x[2] = wcpu.x[4] = 0;
+                        wm.stop_pc = sw_code_va + 4 * 4;
+                        hv_run(&wcpu);
+                        checks++;
+                        if (wcpu.x[2] != v_shared || wcpu.x[4] != wcpu.x[3]) {
+                            printf("  FAIL Wave 70A proc A seed got x2=%llx x4=%llx\n",
+                                   (unsigned long long)wcpu.x[2], (unsigned long long)wcpu.x[4]);
+                            failures++;
+                        }
+
+                        /* Step 2: Switch to Process B (shares L2[0] -> confirms chunk 0 and maps into m->swin!). */
+                        uint64_t old_tt = wcpu.ttbr0_el1;
+                        wcpu.ttbr0_el1 = ttB;
+                        hv_tlb_switch_user(&wcpu, old_tt, ttB);
+                        wcpu.pc = sw_code_va;
+                        wcpu.x[0] = sw_va_ro;
+                        wcpu.x[1] = sw_va_rw;
+                        wcpu.x[3] = 0x5555666677778888ull;
+                        wcpu.x[5] = sw_data_va;
+                        wcpu.x[2] = wcpu.x[4] = 0;
+                        wm.stop_pc = sw_code_va + 4 * 4;
+                        hv_run(&wcpu);
+                        checks += 2;
+                        if (wcpu.x[2] != v_shared || wcpu.x[4] != wcpu.x[3]) {
+                            printf("  FAIL Wave 70A proc B swin got x2=%llx x4=%llx\n",
+                                   (unsigned long long)wcpu.x[2], (unsigned long long)wcpu.x[4]);
+                            failures++;
+                        }
+                        if (wm.stats.swin_maps == 0) {
+                            printf("  FAIL Wave 70A swin_maps stayed 0 after 2nd TTBR0 confirmed chunk 0\n");
+                            failures++;
+                        }
+
+                        /* Step 3: Switch to Process C (private L2 at 6 GB): MUST detach swin and read v_priv! */
+                        old_tt = wcpu.ttbr0_el1;
+                        wcpu.ttbr0_el1 = ttC;
+                        hv_tlb_switch_user(&wcpu, old_tt, ttC);
+                        wcpu.pc = sw_code_va + 0x100;
+                        wcpu.x[0] = sw_va_ro;
+                        wcpu.x[2] = 0;
+                        wm.stop_pc = sw_code_va + 0x104;
+                        hv_run(&wcpu);
+                        checks++;
+                        if (wcpu.x[2] != v_priv) {
+                            printf("  FAIL Wave 70A proc C private L2 leaked shared page (got %llx want %llx)\n",
+                                   (unsigned long long)wcpu.x[2], (unsigned long long)v_priv);
+                            failures++;
+                        }
+
+                        /* Step 4: Switch back to A, remap sw_va_ro -> sw_ro2_pa + TLBI VAE1, verify fresh read. */
+                        old_tt = wcpu.ttbr0_el1;
+                        wcpu.ttbr0_el1 = ttA;
+                        hv_tlb_switch_user(&wcpu, old_tt, ttA);
+                        map(rA, 14, 48, sw_va_ro, 3, sw_ro2_pa | PAGE | AF | AP(3) | UXN, 0);
+                        hv_tlb_flush_va_page(&wcpu, sw_va_ro, 10);
+                        wcpu.pc = sw_code_va + 0x100;
+                        wcpu.x[0] = sw_va_ro;
+                        wcpu.x[2] = 0;
+                        wm.stop_pc = sw_code_va + 0x104;
+                        hv_run(&wcpu);
+                        checks++;
+                        if (wcpu.x[2] != v_shared2) {
+                            printf("  FAIL Wave 70A stale m->swin after TLBI VAE1 (got %llx want %llx)\n",
+                                   (unsigned long long)wcpu.x[2], (unsigned long long)v_shared2);
+                            failures++;
+                        }
+                        wm.stats_interval = 0;
+                    }
+                    /* Quick smoke check for HV_EL0_WINDOW=4 ([4 GB, 8 GB)). */
+                    hv_knob[HV_K_EL0WINDOW] = 4;
+                    hv_window_pool_free(&wm);
+                    hv_flush_blocks(&wm);
+                    checks++;
+                    if (hv_window_reserve(&wm, 1) != 0 || wm.swin != NULL || !wm.win_pool) {
+                        printf("  FAIL Wave 70B HV_EL0_WINDOW=4 reserve failed\n");
+                        failures++;
+                    }
                 }
 
                 sigaction(SIGBUS, &old_bus, NULL);

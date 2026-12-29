@@ -97,6 +97,7 @@ typedef struct HvStats {
     uint64_t win_maps, win_misses; /* HV_EL0_WINDOW faults: pages mapped, accesses sent to their TLB path */
     uint64_t win_pages, win_switches, win_pool_hits, win_pool_misses, win_evicts; /* HV_EL0_WINDOW pool & batch stats */
     uint64_t win2_maps, win2_pages, win2_latches; /* HV_WIN2 secondary sliding heap window stats */
+    uint64_t swin_maps, swin_pages, swin_misses;  /* HV_EL0_WINDOW=2 global RO shared-dyld [6,14GB) window stats */
     uint64_t kwin_maps, kwin_pages, kwin_misses, kwin_latches; /* HV_EL1_WINDOW global kernel direct RAM window stats */
     uint64_t shared_keeps, shared_kept, shared_bad; /* HV_SHARED_KEEP: switches that kept shared-table entries live, entries kept, checks that found one stale */
     uint64_t shared_ijc_fills; /* HV_SHARED_IJC: dyld shared-region EL0 IJC fills placed under shared_ijc_salt */
@@ -358,8 +359,9 @@ typedef struct HvMachine {
     HvCpu *cpus[HV_MAX_CPUS]; /* every CPU, so device and invalidation code can ask them to leave */
     int ncpus;
     HvPerCpu percpu[HV_MAX_CPUS];
-    struct HvWindowPool *win_pool; /* HV_EL0_WINDOW: machine-wide ASID-pinned persistent window pool */
-    struct HvKernelWindow *kwin;   /* HV_EL1_WINDOW: single machine-wide TTBR1 kernel direct RAM window */
+    struct HvWindowPool *win_pool;   /* HV_EL0_WINDOW: machine-wide ASID-pinned persistent window pool */
+    struct HvSharedWindow *swin;     /* HV_EL0_WINDOW=2: global 8 GB RO shared-dyld [6,14GB) window */
+    struct HvKernelWindow *kwin;     /* HV_EL1_WINDOW: single machine-wide TTBR1 kernel direct RAM window */
     struct HvTplCache *tpl;        /* HV_PA_TPL: PA-keyed relocatable block template cache */
     /* With more than one CPU, only the holder of this runs guest code (a fair
        ticket lock, handed over at every kick and while a CPU sleeps). */
