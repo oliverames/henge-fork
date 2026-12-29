@@ -165,7 +165,7 @@ _Static_assert(sizeof(HvBlock) == 64, "HvBlock must stay 64 bytes (1 cache line)
    tagged by ASID keeps them. Any TLBI that could touch the address space
    (here or from another CPU) bumps gen; a stash whose gen moved is dropped. */
 #define HV_STASHES 16
-#define HV_STASH_CAP 2048
+#define HV_STASH_CAP 4096
 typedef struct HvTlbStash {
     uint64_t ttbr0;      /* the address space (0: empty); read by other CPUs */
     uint32_t gen;        /* bumped by TLBIs (atomic) */
@@ -264,7 +264,7 @@ typedef struct HvPerCpu {
     uint64_t shared_ijc_l2[256];    /* expected L2 descriptors for shared_ijc_avail chunks */
     _Alignas(64) HvWalkCacheEntry wc_ent[HV_WALK_CACHE_SIZE];
     uint64_t wc_tcr;
-    uint32_t wc_gen, wc_seen_gen;
+    uint32_t wc_gen[2], wc_seen_gen[2]; /* [0] user (TTBR0), [1] kernel (TTBR1) */
     uint64_t seen_pub_seq;   /* last m->jit_pub_seq this CPU synchronized with ISB */
     _Alignas(128) uint64_t seg_hits[HV_JIT_MAX_SEGS]; /* per-CPU block resolution hits per JIT segment (no cross-CPU atomic ping-pong) */
     uint64_t write_bloom[HV_WRITE_BLOOM_WORDS]; /* RAM pages mapped writable since last full TLB flush */

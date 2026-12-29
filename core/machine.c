@@ -936,7 +936,8 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     memset(p->jc, 0, sizeof p->jc);
     memset(p->wc_ent, 0, sizeof p->wc_ent);
     p->wc_tcr = 0;
-    p->wc_gen = p->wc_seen_gen = 0;
+    p->wc_gen[0] = p->wc_gen[1] = 0;
+    p->wc_seen_gen[0] = p->wc_seen_gen[1] = 0;
     p->shared_ttbr0 = 0;
     p->shared_ijc_cid = 0;
     p->shared_ijc_attrs = 0;

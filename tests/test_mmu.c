@@ -9,6 +9,7 @@
 #include "machine.h"
 #include "mmu.h"
 #include "sysreg.h"
+#include "translate.h"
 #include "window.h"
 
 #define PT_PA 0x80000000ull
@@ -1187,6 +1188,299 @@ int main(void) {
 
         m.stats_interval = 0;
         hv_knob[HV_K_WALKCACHE] = saved_wc;
+    }
+
+    /* Wave 76C: deduped user_fills[16384] + HV_STASH_CAP=4096 (no cliff >4096), split wc_gen[2],
+       shared_ttbr0 lock-free remote ASID drop + fast TLBI ASIDE1IS, and 8-page (128 KB) L3 prefill. */
+    {
+        int saved_wc = hv_knob[HV_K_WALKCACHE];
+        int saved_sk = hv_knob[HV_K_SHAREDKEEP];
+        int saved_wl = hv_knob[HV_K_WALKLOG];
+        int saved_ew = hv_knob[HV_K_EL0WINDOW];
+        hv_knob[HV_K_WALKCACHE] = 1;
+        hv_knob[HV_K_SHAREDKEEP] = 1;
+        hv_knob[HV_K_WALKLOG] = 1;
+        hv_knob[HV_K_EL0WINDOW] = 0;
+        hv_cpu_reset(&cpu, &m);
+        pt_next = 0;
+        uint64_t r0a = alloc_table(), r0b = alloc_table(), r1a = alloc_table();
+        const uint64_t leaf_pa = PT_PA + PT_SIZE - 0x4000;
+        const uint64_t sh_va = 0x180004000ull; /* slot 1, shared chunk 0 */
+        const uint64_t priv_base = 0x100040000ull; /* 128 KB aligned, slot 16 */
+        const uint64_t kva0 = 0xffffffc012340000ull, kva1 = 0xffffffc012344000ull;
+        const uint64_t tt_a = (30ull << 48) | r0a;
+        const uint64_t tt_b = (31ull << 48) | r0b;
+
+        /* Map shared page in A, share the L2 entry with B, and map kernel pages in r1a. */
+        map(r0a, 14, 48, sh_va, 3, leaf_pa | PAGE | AF | AP(1), 0);
+        map(r0b, 14, 48, 0x182004000ull, 3, leaf_pa | PAGE | AF | AP(1), 0); /* allocates r0b L1/L2 */
+        {
+            uint64_t l1a = host(r0a)[0] & 0x0000ffffffffc000ull;
+            uint64_t l2a = host(l1a)[0] & 0x0000ffffffffc000ull;
+            uint64_t l1b = host(r0b)[0] & 0x0000ffffffffc000ull;
+            uint64_t l2b = host(l1b)[0] & 0x0000ffffffffc000ull;
+            host(l2b)[sh_va >> 25] = host(l2a)[sh_va >> 25];
+        }
+        map(r1a, 14, 39, kva0, 3, leaf_pa | PAGE | AF, 0);
+        map(r1a, 14, 39, kva1, 3, leaf_pa | PAGE | AF, 0);
+
+        /* Map 5000 private pages in r0a (slots 16..5015 when HV_TLB_SIZE >= 6000). */
+        const uint32_t npriv = HV_TLB_SIZE >= 6000 ? 5000u : 64u;
+        for (uint32_t i = 0; i < npriv; i++)
+            map(r0a, 14, 48, priv_base + ((uint64_t)i << 14), 3, leaf_pa | PAGE | AF | AP(1), 0);
+
+        cpu.sctlr_el1 |= 1;
+        cpu.mair_el1 = 0x00ff;
+        cpu.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32;
+        cpu.ttbr0_el1 = tt_a;
+        cpu.ttbr1_el1 = r1a;
+        m.stats_interval = 1;
+
+        /* (a1) user_fills deduplication: repeated refills of the same private slot keep nuser_fills == 1. */
+        hv_tlb_flush(&cpu);
+        for (int rep = 0; rep < 20; rep++) {
+            hv_tlb_flush_va_page_leaf(&cpu, priv_base, 30, 1);
+            hv_mmu_access(&cpu, priv_base, HV_ACC_READ, 0, &pa);
+        }
+        checks++;
+        if (cpu.nuser_fills != 1) {
+            printf("  FAIL Wave 76C user_fills not deduplicated: nuser_fills=%u\n", cpu.nuser_fills);
+            failures++;
+        }
+
+        /* (a2) >4096 unique private refills preserve HV_SHARED_KEEP and stash HV_STASH_CAP (4096) recent entries. */
+        if (npriv > HV_STASH_CAP) {
+            hv_tlb_flush(&cpu);
+            hv_mmu_access(&cpu, sh_va, HV_ACC_READ, 0, &pa);
+            for (uint32_t i = 0; i < npriv; i++)
+                hv_mmu_access(&cpu, priv_base + ((uint64_t)i << 14), HV_ACC_READ, 0, &pa);
+            checks++;
+            if (cpu.nuser_fills != npriv || cpu.nshared_fills != 1) {
+                printf("  FAIL Wave 76C fill counts: nuser=%u nshared=%u\n", cpu.nuser_fills, cpu.nshared_fills);
+                failures++;
+            }
+            hv_tlb_switch_user(&cpu, tt_a, tt_b);
+            uint64_t sh_tag = hv_tlb_ent(&cpu, (uint32_t)(sh_va >> 14) & (HV_TLB_SIZE - 1), 0)->tag;
+            uint64_t p0_tag = hv_tlb_ent(&cpu, (uint32_t)(priv_base >> 14) & (HV_TLB_SIZE - 1), 0)->tag;
+            uint64_t plast_va = priv_base + ((uint64_t)(npriv - 1) << 14);
+            uint64_t plast_tag = hv_tlb_ent(&cpu, (uint32_t)(plast_va >> 14) & (HV_TLB_SIZE - 1), 0)->tag;
+            HvTlbStash *found = NULL;
+            for (int i = 0; i < HV_STASHES; i++)
+                if (cpu.pc_state->stash[i].ttbr0 == tt_a) found = &cpu.pc_state->stash[i];
+            checks += 4;
+            if (!hv_tlb_is_r(sh_tag) || hv_tlb_tag_va(sh_tag) != sh_va) {
+                printf("  FAIL Wave 76C >4096 refills wiped HV_SHARED_KEEP entry\n");
+                failures++;
+            }
+            if (!hv_tlb_is_none(p0_tag) || !hv_tlb_is_none(plast_tag)) {
+                printf("  FAIL Wave 76C switch left private entries live in TLB\n");
+                failures++;
+            }
+            if (!found || found->n != HV_STASH_CAP) {
+                printf("  FAIL Wave 76C >4096 switch stash: found=%d n=%u want %u\n",
+                       found != NULL, found ? found->n : 0u, (unsigned)HV_STASH_CAP);
+                failures++;
+            }
+            if (cpu.nuser_fills != 0) {
+                printf("  FAIL Wave 76C nuser_fills not reset on switch: %u\n", cpu.nuser_fills);
+                failures++;
+            }
+            /* Switching back B -> A restores the HV_STASH_CAP most recent private entries (including plast_va). */
+            hv_tlb_switch_user(&cpu, tt_b, tt_a);
+            p0_tag = hv_tlb_ent(&cpu, (uint32_t)(priv_base >> 14) & (HV_TLB_SIZE - 1), 0)->tag;
+            plast_tag = hv_tlb_ent(&cpu, (uint32_t)(plast_va >> 14) & (HV_TLB_SIZE - 1), 0)->tag;
+            checks += 3;
+            if (!hv_tlb_is_r(plast_tag) || hv_tlb_tag_va(plast_tag) != plast_va) {
+                printf("  FAIL Wave 76C stash restore missed most recent entry\n");
+                failures++;
+            }
+            if (!hv_tlb_is_none(p0_tag)) {
+                printf("  FAIL Wave 76C stash restore should have dropped oldest entry past HV_STASH_CAP\n");
+                failures++;
+            }
+            if (cpu.nuser_fills != HV_STASH_CAP) {
+                printf("  FAIL Wave 76C restored nuser_fills=%u want %u\n", cpu.nuser_fills, (unsigned)HV_STASH_CAP);
+                failures++;
+            }
+            hv_tlb_flush_user(&cpu);
+        }
+
+        /* (b) Split wc_gen[2]: remote user TLBIs preserve kernel WalkCache, remote kernel TLBIs preserve user WalkCache. */
+        cpu.ttbr0_el1 = tt_a;
+        hv_tlb_flush(&cpu);
+        expect("w76c wc prime user", &cpu, priv_base, HV_ACC_READ, 0, leaf_pa, 0);
+        expect("w76c wc prime kernel", &cpu, kva0, HV_ACC_READ, 1, leaf_pa, 0);
+        uint32_t g0_0 = cpu.pc_state->wc_gen[0], g1_0 = cpu.pc_state->wc_gen[1];
+        hv_tlbi_drop_remote_va(&cpu, priv_base, 30);
+        checks += 3;
+        if (cpu.pc_state->wc_gen[0] != g0_0 + 1 || cpu.pc_state->wc_gen[1] != g1_0) {
+            printf("  FAIL Wave 76C remote user VA TLBI gen mismatch: g0=%u->%u g1=%u->%u\n",
+                   g0_0, cpu.pc_state->wc_gen[0], g1_0, cpu.pc_state->wc_gen[1]);
+            failures++;
+        }
+        uint64_t kh0 = m.stats.wc_hits;
+        expect("w76c kernel wc survives remote user VA TLBI", &cpu, kva1, HV_ACC_READ, 1, leaf_pa, 0);
+        if (m.stats.wc_hits <= kh0) {
+            printf("  FAIL Wave 76C remote user VA TLBI invalidated kernel WalkCache\n");
+            failures++;
+        }
+        uint64_t um0 = m.stats.wc_misses;
+        expect("w76c user wc invalidated by remote user VA TLBI", &cpu, priv_base + 0x4000, HV_ACC_READ, 0, leaf_pa, 0);
+        if (m.stats.wc_misses <= um0) {
+            printf("  FAIL Wave 76C remote user VA TLBI did not invalidate user WalkCache\n");
+            failures++;
+        }
+        /* Remote ASID TLBI bumps only wc_gen[0] and keeps kernel WalkCache warm. */
+        g0_0 = cpu.pc_state->wc_gen[0], g1_0 = cpu.pc_state->wc_gen[1];
+        hv_tlbi_drop_remote_asid(&cpu, 31);
+        kh0 = m.stats.wc_hits;
+        expect("w76c kernel wc survives remote ASID TLBI", &cpu, kva1, HV_ACC_READ, 1, leaf_pa, 0);
+        checks += 2;
+        if (cpu.pc_state->wc_gen[0] != g0_0 + 1 || cpu.pc_state->wc_gen[1] != g1_0) {
+            printf("  FAIL Wave 76C remote ASID TLBI bumped kernel wc_gen[1]\n");
+            failures++;
+        }
+        if (m.stats.wc_hits <= kh0) {
+            printf("  FAIL Wave 76C remote ASID TLBI invalidated kernel WalkCache\n");
+            failures++;
+        }
+        /* Re-prime user WalkCache, then remote kernel VA TLBI must preserve user WalkCache and drop kernel WalkCache. */
+        expect("w76c wc re-prime user", &cpu, priv_base, HV_ACC_READ, 0, leaf_pa, 0);
+        g0_0 = cpu.pc_state->wc_gen[0], g1_0 = cpu.pc_state->wc_gen[1];
+        hv_tlbi_drop_remote_va(&cpu, kva0, -1);
+        uint64_t uh0 = m.stats.wc_hits, km0 = m.stats.wc_misses;
+        expect("w76c user wc survives remote kernel VA TLBI", &cpu, priv_base + 0x4000, HV_ACC_READ, 0, leaf_pa, 0);
+        expect("w76c kernel wc invalidated by remote kernel VA TLBI", &cpu, kva1, HV_ACC_READ, 1, leaf_pa, 0);
+        checks += 3;
+        if (cpu.pc_state->wc_gen[0] != g0_0 || cpu.pc_state->wc_gen[1] != g1_0 + 1) {
+            printf("  FAIL Wave 76C remote kernel VA TLBI gen mismatch\n");
+            failures++;
+        }
+        if (m.stats.wc_hits <= uh0) {
+            printf("  FAIL Wave 76C remote kernel VA TLBI invalidated user WalkCache\n");
+            failures++;
+        }
+        if (m.stats.wc_misses <= km0) {
+            printf("  FAIL Wave 76C remote kernel VA TLBI did not invalidate kernel WalkCache\n");
+            failures++;
+        }
+        /* Full hv_tlb_flush bumps both wc_gen[0] and wc_gen[1]. */
+        g0_0 = cpu.pc_state->wc_gen[0], g1_0 = cpu.pc_state->wc_gen[1];
+        hv_tlb_flush(&cpu);
+        checks++;
+        if (cpu.pc_state->wc_gen[0] != g0_0 + 1 || cpu.pc_state->wc_gen[1] != g1_0 + 1) {
+            printf("  FAIL Wave 76C hv_tlb_flush did not bump both wc_gen[0..1]\n");
+            failures++;
+        }
+
+        /* (c) shared_ttbr0 remote ASID drop returns 1 (no sync stall) and clears shared_ttbr0;
+           TLBI ASIDE1IS runs lock-free through hv_fast_el_helper. */
+        cpu.ttbr0_el1 = tt_a;
+        hv_tlb_flush(&cpu);
+        hv_mmu_access(&cpu, sh_va, HV_ACC_READ, 0, &pa);
+        hv_tlb_switch_user(&cpu, tt_a, 0); /* ProcA -> dummy TTBR0: holds shared_ttbr0 = tt_a */
+        checks += 2;
+        if (cpu.pc_state->shared_ttbr0 != tt_a) {
+            printf("  FAIL Wave 76C A->dummy did not record shared_ttbr0\n");
+            failures++;
+        }
+        int r_st = hv_tlbi_drop_remote_asid(&cpu, 30);
+        if (r_st != 1 || cpu.pc_state->shared_ttbr0 != 0) {
+            printf("  FAIL Wave 76C remote ASID drop on shared_ttbr0: r=%d shared_ttbr0=%llx\n",
+                   r_st, (unsigned long long)cpu.pc_state->shared_ttbr0);
+            failures++;
+        }
+        /* Leaving dummy for B must now drop the held shared entry rather than keeping it. */
+        hv_tlb_switch_user(&cpu, 0, tt_b);
+        checks++;
+        if (!hv_tlb_is_none(hv_tlb_ent(&cpu, (uint32_t)(sh_va >> 14) & (HV_TLB_SIZE - 1), 0)->tag)) {
+            printf("  FAIL Wave 76C dummy->B kept shared entry after remote ASID drop cleared shared_ttbr0\n");
+            failures++;
+        }
+        /* Test hv_fast_el_helper on TLBI ASIDE1IS (op1=0, crn=8, crm=3, op2=2) across 2 vCPUs. */
+        {
+            static HvCpu peer;
+            hv_cpu_reset_index(&peer, &m, 1);
+            peer.sctlr_el1 = cpu.sctlr_el1;
+            peer.mair_el1 = cpu.mair_el1;
+            peer.tcr_el1 = cpu.tcr_el1;
+            peer.ttbr0_el1 = tt_a;
+            hv_ijc_switch(&peer);
+            hv_mmu_access(&peer, sh_va, HV_ACC_READ, 0, &pa);
+            hv_tlb_switch_user(&peer, tt_a, 0); /* peer on dummy TTBR0 with shared_ttbr0 == tt_a */
+            cpu.ttbr0_el1 = tt_b;
+            cpu.el = 1;
+            cpu.helper_ret = 0x12340ull;
+            cpu.asid_cid[30] = 77;
+            HvHelperInfo hi = {.pc = kva0, .insn = 0xd5088340u, .op = HV_OP_SYS}; /* tlbi aside1is, x0 */
+            uint64_t fret = hv_fast_el_helper(&cpu, &hi, 30ull << 48);
+            checks += 4;
+            if (fret != cpu.helper_ret) {
+                printf("  FAIL Wave 76C hv_fast_el_helper TLBI ASIDE1IS fell back: ret=%llx\n", (unsigned long long)fret);
+                failures++;
+            }
+            if (peer.pc_state->shared_ttbr0 != 0) {
+                printf("  FAIL Wave 76C fast TLBI ASIDE1IS left peer shared_ttbr0 live\n");
+                failures++;
+            }
+            if (peer.asid_cid[30] != 0 || cpu.asid_cid[30] != 0) {
+                printf("  FAIL Wave 76C fast TLBI ASIDE1IS left asid_cid[30] live (local=%u peer=%u)\n",
+                       cpu.asid_cid[30], peer.asid_cid[30]);
+                failures++;
+            }
+            /* When peer IS currently running ASID 30, fast path must return 0 (fall back to sync). */
+            peer.ttbr0_el1 = tt_a;
+            if (hv_fast_el_helper(&cpu, &hi, 30ull << 48) != 0) {
+                printf("  FAIL Wave 76C fast TLBI ASIDE1IS did not fall back when peer ran ASID 30\n");
+                failures++;
+            }
+            peer.ttbr0_el1 = 0;
+        }
+
+        /* (d) 8-page (128 KB) L3 spatial prefill into empty slots only + 128 KB walks_elsewhere span. */
+        {
+            const uint64_t g128 = priv_base; /* 128 KB aligned, pages 0..7 mapped in r0a */
+            cpu.ttbr0_el1 = tt_a;
+            hv_tlb_flush(&cpu);
+            uint32_t s5 = (uint32_t)((g128 + (5ull << 14)) >> 14) & (HV_TLB_SIZE - 1);
+            const uint64_t sent_va = 0x200054000ull;
+            hv_tlb_ent(&cpu, s5, 0)->tag = sent_va - HV_TLB_ADJ;
+            hv_tlb_ent(&cpu, s5, 0)->addend = 0x5678;
+            hv_tlb_refill(&cpu, g128, (1u << 9) | (0u << 1) | (7u << 3) | 1u);
+            for (uint32_t k = 0; k < 8; k++) {
+                uint64_t v = g128 + ((uint64_t)k << 14);
+                uint64_t tag = hv_tlb_ent(&cpu, (uint32_t)(v >> 14) & (HV_TLB_SIZE - 1), 0)->tag;
+                checks++;
+                if (k == 5) {
+                    if (hv_tlb_tag_va(tag) != sent_va) {
+                        printf("  FAIL Wave 76C 8-page prefill evicted occupied slot 5\n");
+                        failures++;
+                    }
+                } else if (!hv_tlb_is_rw(tag) || hv_tlb_tag_va(tag) != v) {
+                    printf("  FAIL Wave 76C 8-page prefill missed neighbor %u: tag=%llx\n", k, (unsigned long long)tag);
+                    failures++;
+                }
+            }
+            /* Group-walk race check covers full 128 KB (page 7 races, page 8 passes). */
+            HvPerCpu *pc0 = cpu.pc_state;
+            uint32_t seq = __atomic_load_n(&pc0->walk_seq, __ATOMIC_SEQ_CST) & ~1u;
+            pc0->walk_page[(seq >> 1) & 7] = (g128 & 0x00fffffffffe0000ull) | 1ull;
+            __atomic_store_n(&pc0->walk_seq, seq + 1, __ATOMIC_SEQ_CST);
+            int r7 = hv_tlbi_drop_remote_va(&cpu, g128 + (7ull << 14), 30);
+            int r8 = hv_tlbi_drop_remote_va(&cpu, g128 + (8ull << 14), 30);
+            __atomic_store_n(&pc0->walk_seq, seq + 2, __ATOMIC_SEQ_CST);
+            checks += 2;
+            if (r7 != 0 || r8 != 1) {
+                printf("  FAIL Wave 76C 128 KB walks_elsewhere span: r7=%d (want 0) r8=%d (want 1)\n", r7, r8);
+                failures++;
+            }
+        }
+
+        m.stats_interval = 0;
+        hv_knob[HV_K_WALKCACHE] = saved_wc;
+        hv_knob[HV_K_SHAREDKEEP] = saved_sk;
+        hv_knob[HV_K_WALKLOG] = saved_wl;
+        hv_knob[HV_K_EL0WINDOW] = saved_ew;
     }
 
     /* Wave 64: dynamic sliding secondary EL0 heap window (HV_WIN2) — latching on >=64 GB UXN=1

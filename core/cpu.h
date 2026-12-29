@@ -198,9 +198,10 @@ typedef struct HvCpu {
     /* TLB slots (table << HV_TLB_BITS | index) filled with user addresses since the
        last user flush, so a context switch clears those instead of scanning all
        three tables. More than HV_USER_FILLS means: scan. */
-#define HV_USER_FILLS 4096
+#define HV_USER_FILLS 16384
     uint16_t user_fills[HV_USER_FILLS];
     uint32_t nuser_fills;
+    uint64_t user_fill_seen[HV_TLB_ENTRIES / 64]; /* 1-bit-per-slot dedup bitmap for user_fills */
 #define HV_SHARED_FILLS 16384
     uint16_t shared_fills[HV_SHARED_FILLS]; /* user fills in [0x180000000, +8GB) kept O(1) across process switches */
     uint32_t nshared_fills;
