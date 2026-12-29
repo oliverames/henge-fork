@@ -213,13 +213,21 @@ static void put(Emit *e, uint32_t w);
 /* T = pointer just past the TLB entry for the page of the address in register va, for table `table`
    (0 EL0, 1 EL1, 2 EL1 with PAN). Returns the small negative offset (-16..-64) from T to the entry's
    first field (tag), so LDP loads (tag, addend) at +0 in one op. */
-static int32_t put_tlb_slot(Emit *e, int T, int va, int table) {
-    put(e, UBFM_X(T, va, HV_TLB_PAGE_BITS, HV_TLB_PAGE_BITS + HV_TLB_BITS - 1));
+static int32_t put_tlb_slot(Emit *e, int T, int U, int va, int table) {
     if (hv_tlb_tmajor) {
+        if (table && U != va && U != T) {
+            /* Compute the table base off x28 (0-dep on va) in parallel with UBFX, shaving 1 cycle off EL1 TLB lookups. */
+            put(e, 0xd1400000u | (uint32_t)table * (HV_TLB_SIZE * 16 / 4096) << 10 | 28u << 5 | (uint32_t)T);
+            put(e, UBFM_X(U, va, HV_TLB_PAGE_BITS, HV_TLB_PAGE_BITS + HV_TLB_BITS - 1));
+            put(e, SUB_LSL(T, T, U, 4));
+            return -16;
+        }
+        put(e, UBFM_X(T, va, HV_TLB_PAGE_BITS, HV_TLB_PAGE_BITS + HV_TLB_BITS - 1));
         put(e, SUB_LSL(T, 28, T, 4));
         if (table) put(e, 0xd1400000u | (uint32_t)table * (HV_TLB_SIZE * 16 / 4096) << 10 | (uint32_t)T << 5 | (uint32_t)T); /* sub T, T, #table's offset */
         return -16;
     }
+    put(e, UBFM_X(T, va, HV_TLB_PAGE_BITS, HV_TLB_PAGE_BITS + HV_TLB_BITS - 1));
     put(e, SUB_LSL(T, 28, T, 6));
     return -16 - table * HV_CPU_TLB_EL;
 }
@@ -513,44 +521,50 @@ static void put_pic_ijc_jump_reg(Emit *e, int check, int src, uint64_t pc) {
     uint64_t site_pa = e->block_pa + (pc - e->block_va);
     uint32_t pic_id = (uint32_t)(((site_pa >> 2) ^ (site_pa >> 11)) & ((1u << HV_PIC_BITS) - 1u));
     uint32_t pic_off = HV_CPU_PIC_TAB + bank * HV_PIC_TAB_BYTES + pic_id * 16u;
-    uint32_t hi = pic_off >> 12, lo = pic_off & 0xfffu;
+    _Static_assert(HV_CPU_PIC_TAB + 2u * HV_PIC_TAB_BYTES <= 32768u, "pic_tab fits in direct LDR_X/STR_X imm12");
     uint32_t to_exit = 0;
     if (check) {
         put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 6); /* ldr w6, [x28, #exit_req] */
         to_exit = e->n;
         put(e, 0x35000000u | 6);                                         /* cbnz w6, exit */
     }
-    put(e, LDR_X(15, 28, HV_CPU_RET_SALT(bank)));
-    put(e, 0xca000000u | 15u << 16 | (uint32_t)src << 5 | 15u);          /* eor x15, src, ret_salt */
-    if (lo <= 504) {
-        put(e, 0x91400000u | hi << 10 | 28u << 5 | 6u);
-        put(e, LDP_X(7, 6, 6, (int)lo));
-    } else if (lo >= 3584) {
-        put(e, 0x91400000u | (hi + 1u) << 10 | 28u << 5 | 6u);
-        put(e, LDP_X_S(7, 6, 6, (int)lo - 4096));
+    uint32_t to_miss1, to_miss2;
+    if (src == 15) {
+        /* Keep exact VA in x15 across the check so a concurrent ret_salt bump can never corrupt the miss VA. */
+        put(e, LDR_X(6, 28, HV_CPU_RET_SALT(bank)));
+        put(e, LDR_X(7, 28, pic_off));                                   /* direct x28-indexed PIC tag (0 ALU dep) */
+        put(e, 0xca000000u | 6u << 16 | 15u << 5 | 6u);                  /* eor x6, x15, ret_salt = pic_tag */
+        put(e, 0xca000000u | 6u << 16 | 7u << 5 | 7u);                   /* eor x7, x7, x6 */
+        to_miss1 = e->n;
+        put(e, CBNZ_X(7));
+        put(e, LDR_X(7, 28, pic_off + 8u));                              /* direct x28-indexed PIC target (x6 still = pic_tag) */
+        to_miss2 = e->n;
+        put(e, CBZ_X(7));                                                /* guard empty {0, 0} if VA == ret_salt */
+        put(e, BR_X(7));
     } else {
-        put(e, 0x91400000u | hi << 10 | 28u << 5 | 6u);
-        put(e, 0x91000000u | lo << 10 | 6u << 5 | 6u);
-        put(e, LDP_X(7, 6, 6, 0));
+        put(e, LDR_X(15, 28, HV_CPU_RET_SALT(bank)));
+        put(e, 0xca000000u | 15u << 16 | (uint32_t)src << 5 | 15u);      /* eor x15, src, ret_salt */
+        put(e, LDR_X(7, 28, pic_off));                                   /* direct x28-indexed PIC tag + target (0 ALU dep) */
+        put(e, LDR_X(6, 28, pic_off + 8u));
+        put(e, 0xca000000u | 15u << 16 | 7u << 5 | 7u);                  /* eor x7, x7, x15 */
+        to_miss1 = e->n;
+        put(e, CBNZ_X(7));
+        to_miss2 = e->n;
+        put(e, CBZ_X(6));                                                /* guard empty {0, 0} if src == ret_salt */
+        put(e, BR_X(6));
     }
-    put(e, 0xca000000u | 15u << 16 | 7u << 5 | 7u);                      /* eor x7, x7, x15 */
-    uint32_t to_miss1 = e->n;
-    put(e, CBNZ_X(7));
-    uint32_t to_miss2 = e->n;
-    put(e, CBZ_X(6));                                                    /* guard empty {0, 0} if src == ret_salt */
-    put(e, BR_X(6));
     if (!p0) cold_on(e);
     link_here(e, to_miss1, p0);
     link_here(e, to_miss2, p0);
     /* Save pic_tag BEFORE reading the 2-way IJC so any concurrent ret_salt bump invalidates the fill. */
-    put(e, STR_X(15, 28, HV_CPU_SPILL(0)));
+    put(e, STR_X(src == 15 ? 6 : 15, 28, HV_CPU_SPILL(0)));
     if (compact(e)) {
         put(e, MOV_X(6, src));
         put_small(e, 7, pic_off | (e->flags & 15u));
         put_island(e, ISLAND_PIC_MISS);
         if (check) {
             link_here(e, to_exit, p0);
-            put(e, MOV_X(15, src));
+            if (src != 15) put(e, MOV_X(15, src));
             put_island(e, ISLAND_EXIT);
         }
         if (!p0) cold_off(e);
@@ -582,9 +596,8 @@ static void put_pic_ijc_jump_reg(Emit *e, int check, int src, uint64_t pc) {
     /* IJC hit (way 0 or way 1): populate PIC slot and branch to x6. */
     patch_branch(&e->w[hit0], (int64_t)e->n - hit0);
     put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
-    put(e, 0x91400000u | hi << 10 | 28u << 5 | 7u);
-    if (lo > 504) put(e, 0x91000000u | lo << 10 | 7u << 5 | 7u);
-    put(e, STP_X(15, 6, 7, lo > 504 ? 0 : (int)lo));
+    put(e, STR_X(15, 28, pic_off));
+    put(e, STR_X(6, 28, pic_off + 8u));
     put(e, BR_X(6));
     /* IJC miss: resolve via compact island or hv_ijc_thunk. */
     patch_branch(&e->w[to_ijc_miss], (int64_t)e->n - to_ijc_miss);
@@ -1678,7 +1691,8 @@ static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
         cold_off(e);
         return;
     }
-    if ((opc == 0 || opc == 1) && !e->no_ijc && !hv_knob[HV_K_NOPIC] && !hv_knob[HV_K_TEST3] && src != 15 &&
+    if ((opc == 0 || opc == 1) && !e->no_ijc && !hv_knob[HV_K_NOPIC] && !hv_knob[HV_K_TEST3] &&
+        (src != 15 || compact(e)) &&
         (e->flags == 0 || e->flags == (HV_BLOCK_EL1 | HV_BLOCK_SPX | HV_BLOCK_PAN))) {
         put_pic_ijc_jump_reg(e, 1, src, pc);
         return;
@@ -1860,7 +1874,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                     tbz_at = e->n;
                     put(e, TBZ_X(15, 0));         /* empty {0,0}, RO, or code-protected -> ool */
                 } else {
-                    int32_t gtlb = put_tlb_slot(e, 7, ch, g_el);
+                    int32_t gtlb = put_tlb_slot(e, 7, 15, ch, g_el);
                     put(e, LDP_X_S(15, 7, 7, gtlb)); /* x15 = tag, x7 = addend */
                     if (grp->store) {
                         tbz_at = e->n;
@@ -2072,7 +2086,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         } else {
             ch = op.rn;
         }
-        int32_t gtlb = put_tlb_slot(e, T, ch, g_el);
+        int32_t gtlb = put_tlb_slot(e, T, U, ch, g_el);
         put(e, LDP_X_S(U, T, T, gtlb)); /* U = tag, T = addend */
         uint32_t tbz_at = 0;
         if (grp->store) {
@@ -2227,7 +2241,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             put(e, ORR_X_IMM1(U, U));
         }
     } else {
-        int32_t tlb = put_tlb_slot(e, T, addr, el_idx);
+        int32_t tlb = put_tlb_slot(e, T, U, addr, el_idx);
         put(e, LDP_X_S(U, T, T, tlb)); /* U = tag (+0), T = addend (+8) */
         if (op.store) {
             tbz_at = e->n;
@@ -2405,7 +2419,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         uint32_t cold_full = e->n;
         plink(e, win_cbnz, 0, cold_full, 1);
         plink(e, win_adr, 0, cold_full, 1);
-        int32_t tlb = put_tlb_slot(e, T, addr, el_idx);
+        int32_t tlb = put_tlb_slot(e, T, U, addr, el_idx);
         put(e, LDP_X_S(U, T, T, tlb)); /* U = tag, T = addend */
         uint32_t tbz_at = 0;
         if (op.store) {
@@ -2498,7 +2512,7 @@ static void translate_ic_ivau(Emit *e, uint32_t insn, uint64_t pc) {
     if (is_stolen(rt)) put(e, LDR_X(A, 28, slot_of(rt)));
     else put(e, MOV_X(A, rt)); /* rt 31 is XZR here */
     int el_idx = (e->flags & HV_BLOCK_PAN) ? 2 : 1;
-    int32_t tlb = put_tlb_slot(e, T, A, el_idx);
+    int32_t tlb = put_tlb_slot(e, T, U, A, el_idx);
     put(e, LDP_X_S(U, T, T, tlb)); /* U = tag, T = addend */
     put(e, SUB_X(U, A, U));
     put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
@@ -2533,7 +2547,7 @@ static void translate_dc_zva(Emit *e, uint32_t insn, uint64_t pc) {
     else put(e, MOV_X(A, rt)); /* rt 31 is XZR here */
     put(e, 0x92400000u | 58u << 16 | 57u << 10 | A << 5 | A); /* and A, A, #~63 */
     int el_idx = !(e->flags & HV_BLOCK_EL1) ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1;
-    int32_t tlb = put_tlb_slot(e, T, A, el_idx);
+    int32_t tlb = put_tlb_slot(e, T, U, A, el_idx);
     put(e, LDP_X_S(U, T, T, tlb)); /* U = tag, T = addend */
     uint32_t tbz_at = e->n;
     put(e, TBZ_X(U, 0));
@@ -3449,7 +3463,7 @@ static void emit_ool(Emit *e) {
         if (o->has_at2) link_site(e, o->at2, o->cold);
         if (o->recheck) { /* the fast check refuses a page's last 15/16 bytes: check exactly, and go back if it fits */
             int store = o->flags & 1, el_idx = (o->flags >> 1) & 3;
-            int32_t tlb = put_tlb_slot(e, o->t, o->addr, el_idx);
+            int32_t tlb = put_tlb_slot(e, o->t, o->u, o->addr, el_idx);
             put(e, LDP_X_S(o->u, o->t, o->t, tlb)); /* u = tag, t = addend */
             uint32_t skip_recheck = 0;
             if (store) {

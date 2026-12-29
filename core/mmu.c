@@ -399,16 +399,40 @@ static inline void wr_slot_note(HvRam *r, uint64_t pg, uint32_t slot) {
 #define SHARED_LO 0x180000000ull
 #define SHARED_CHUNKS 256 /* 8 GB */
 
+static inline void shared_fill_clear_seen(HvCpu *cpu) {
+    for (uint32_t i = 0; i < HV_TLB_ENTRIES / 64; i++) cpu->shared_fill_seen[i] = 0;
+}
+
+static inline void shared_fill_clear_list(HvCpu *cpu, uint32_t ns) {
+    if (ns <= HV_SHARED_FILLS) {
+        for (uint32_t k = 0; k < ns; k++) {
+            uint16_t code = cpu->shared_fills[k];
+            cpu->shared_fill_seen[code >> 6] &= ~(1ull << (code & 63));
+        }
+    } else {
+        shared_fill_clear_seen(cpu);
+    }
+}
+
 static inline void note_user_fill(HvCpu *cpu, uint64_t page_va, uint16_t code) {
     uint64_t c = ((page_va & 0x00ffffffffffffffull) - SHARED_LO) >> 25;
     if (c < SHARED_CHUNKS) {
         cpu->shared_chunks_used[c >> 6] |= 1ull << (c & 63);
-        if (cpu->nshared_fills < HV_SHARED_FILLS) cpu->shared_fills[cpu->nshared_fills] = code;
-        if (cpu->nshared_fills <= HV_SHARED_FILLS) cpu->nshared_fills++;
+        uint64_t bit = 1ull << (code & 63);
+        if (!(cpu->shared_fill_seen[code >> 6] & bit)) {
+            cpu->shared_fill_seen[code >> 6] |= bit;
+            if (cpu->nshared_fills < HV_SHARED_FILLS) cpu->shared_fills[cpu->nshared_fills] = code;
+            if (cpu->nshared_fills <= HV_SHARED_FILLS) cpu->nshared_fills++;
+        }
         return;
     }
     if (cpu->nuser_fills < HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = code;
     if (cpu->nuser_fills <= HV_USER_FILLS) cpu->nuser_fills++;
+}
+
+static inline void note_kernel_fill(HvCpu *cpu, uint16_t code) {
+    if (cpu->nkernel_fills < HV_KERNEL_FILLS) cpu->kernel_fills[cpu->nkernel_fills] = code;
+    if (cpu->nkernel_fills <= HV_KERNEL_FILLS) cpu->nkernel_fills++;
 }
 void hv_tlb_flush(HvCpu *cpu) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
@@ -432,6 +456,7 @@ void hv_tlb_flush(HvCpu *cpu) {
     }
     cpu->nuser_fills = 0;
     cpu->nshared_fills = 0;
+    shared_fill_clear_list(cpu, ns);
     for (int w = 0; w < 4; w++) cpu->shared_chunks_used[w] = 0;
     cpu->nkernel_fills = 0;
     hv_tlb_stash_drop(cpu, -1);
@@ -738,6 +763,7 @@ static void tlb_flush_user_slots(HvCpu *cpu) {
     uint32_t n = cpu->nuser_fills, ns = cpu->nshared_fills;
     cpu->nuser_fills = 0;
     cpu->nshared_fills = 0;
+    shared_fill_clear_list(cpu, ns);
     for (int w = 0; w < 4; w++) cpu->shared_chunks_used[w] = 0;
     if (n <= HV_USER_FILLS && ns <= HV_SHARED_FILLS) {
         for (uint32_t k = 0; k < n; k++) {
@@ -1091,8 +1117,8 @@ void hv_tlb_flush_va_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid, int 
         if (hv_knob[HV_K_EL0WINDOW]) hv_window_drop_range_asid(cpu, first, npages << HV_TLB_PAGE_BITS, asid);
     }
     sp_tlb_clear_range(cpu, first, npages << HV_TLB_PAGE_BITS, kernel);
+    if (!leaf) wc_drop_range(cpu, first, npages << HV_TLB_PAGE_BITS, kernel);
     for (uint64_t p = first; p < end; p += 1ull << HV_TLB_PAGE_BITS) {
-        if (!leaf) wc_drop_va(cpu, p);
         hv_ijc_drop_va(cpu, p, asid);
         tlb_empty_va_tables(cpu, (uint32_t)(p >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), kernel);
     }
@@ -1300,11 +1326,7 @@ static void itlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
 static void prefill_l3_itlb_neighbors(HvCpu *cpu, uint64_t va, int el, const HvL3Ctx *ctx) {
     if (cpu->m->watch_va || cpu->m->watch_pa) return;
     int is_kern = ((va >> 55) & 1) != 0;
-    if (!is_kern) {
-        if (cpu->nuser_fills + 4 >= HV_USER_FILLS || cpu->nshared_fills + 4 >= HV_SHARED_FILLS) return;
-    } else {
-        if (cpu->nkernel_fills + 4 >= HV_KERNEL_FILLS) return;
-    }
+    if (!is_kern && cpu->nuser_fills >= HV_USER_FILLS - 4 && cpu->nuser_fills <= HV_USER_FILLS) return;
     uint32_t base_idx = ctx->l3_idx & ~3u;
     uint64_t base_va = va & ~(uint64_t)0xffffull;
     int ap_table = ctx->ap_table, pxn_table = ctx->pxn_table, uxn_table = ctx->uxn_table;
@@ -1331,7 +1353,36 @@ static void prefill_l3_itlb_neighbors(HvCpu *cpu, uint64_t va, int el, const HvL
         if (!rk || pa_k < rk->pa || pa_k + PAGE_MASK + 1 - rk->pa > rk->size) continue;
         if (is_kern) kva_note(va_k);
         if (!is_kern) note_user_fill(cpu, va_k, (uint16_t)hv_tlb_code(slot_k, 3));
-        else cpu->kernel_fills[cpu->nkernel_fills++] = (uint16_t)hv_tlb_code(slot_k, 3);
+        else note_kernel_fill(cpu, (uint16_t)hv_tlb_code(slot_k, 3));
+        int64_t addend_k = (int64_t)((uint64_t)(uintptr_t)(rk->host + (pa_k - rk->pa)) - va_k);
+        __atomic_store_n(&ek->addend, addend_k, __ATOMIC_RELAXED);
+        __atomic_store_n(&ek->tag, hv_exec_key(va_k | (uint64_t)(el != 0), addend_k), __ATOMIC_RELEASE);
+    }
+}
+
+/* Prefill up to 3 neighbor 16 KB pages in the same 64 KB aligned chunk for block mappings
+   (2 MB / 32 MB L2 blocks, 1 GB L1 blocks, MMU-off flat map) into EMPTY iTLB (table 3) slots.
+   Zero page-table reads. Runs inside walk_begin_group .. walk_end. */
+static void prefill_block_itlb_neighbors(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
+    if (cpu->m->watch_va || cpu->m->watch_pa || !w->x || w->block_size < (4ull << HV_TLB_PAGE_BITS)) return;
+    int is_kern = ((va >> 55) & 1) != 0;
+    if (!is_kern && cpu->nuser_fills >= HV_USER_FILLS - 4 && cpu->nuser_fills <= HV_USER_FILLS) return;
+    uint64_t base_va = va & ~(uint64_t)0xffffull;
+    uint64_t base_pa = w->pa & ~(uint64_t)0xffffull;
+    uint32_t self_k = (uint32_t)((va >> HV_TLB_PAGE_BITS) & 3u);
+    HvRam *r0 = ram_of(cpu->m, base_pa);
+    for (uint32_t k = 0; k < 4; k++) {
+        if (k == self_k) continue;
+        uint64_t va_k = base_va + ((uint64_t)k << HV_TLB_PAGE_BITS);
+        uint32_t slot_k = (uint32_t)(va_k >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+        HvTlbEntry *ek = hv_tlb_ent(cpu, slot_k, 3);
+        if (!hv_tlb_is_none(ek->tag)) continue;
+        uint64_t pa_k = base_pa + ((uint64_t)k << HV_TLB_PAGE_BITS);
+        HvRam *rk = (r0 && pa_k >= r0->pa && pa_k + PAGE_MASK + 1 - r0->pa <= r0->size) ? r0 : ram_of(cpu->m, pa_k);
+        if (!rk || pa_k < rk->pa || pa_k + PAGE_MASK + 1 - rk->pa > rk->size) continue;
+        if (is_kern) kva_note(va_k);
+        if (!is_kern) note_user_fill(cpu, va_k, (uint16_t)hv_tlb_code(slot_k, 3));
+        else note_kernel_fill(cpu, (uint16_t)hv_tlb_code(slot_k, 3));
         int64_t addend_k = (int64_t)((uint64_t)(uintptr_t)(rk->host + (pa_k - rk->pa)) - va_k);
         __atomic_store_n(&ek->addend, addend_k, __ATOMIC_RELAXED);
         __atomic_store_n(&ek->tag, hv_exec_key(va_k | (uint64_t)(el != 0), addend_k), __ATOMIC_RELEASE);
@@ -1659,6 +1710,7 @@ uint64_t hv_itlb_lookup_or_fill(HvCpu *cpu, uint64_t va, int el) {
     if (!w.fsc && w.block_size >= (1ull << HV_TLB_PAGE_BITS)) {
         itlb_fill(cpu, va, el, &w);
         if (l3ctx.l3_host) prefill_l3_itlb_neighbors(cpu, va, el, &l3ctx);
+        else if (w.block_size >= (4ull << HV_TLB_PAGE_BITS)) prefill_block_itlb_neighbors(cpu, va, el, &w);
     }
     walk_end(cpu);
     if (w.fsc || w.block_size < (1ull << HV_TLB_PAGE_BITS)) return 0;
@@ -1692,6 +1744,7 @@ const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *av
     if (!w.fsc) {
         itlb_fill(cpu, va, cpu->el, &w);
         if (l3ctx.l3_host) prefill_l3_itlb_neighbors(cpu, va, cpu->el, &l3ctx);
+        else if (w.block_size >= (4ull << HV_TLB_PAGE_BITS)) prefill_block_itlb_neighbors(cpu, va, cpu->el, &w);
     }
     walk_end(cpu);
     if (w.fsc) {
@@ -1725,11 +1778,7 @@ const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *av
 static void prefill_l3_neighbors(HvCpu *cpu, uint64_t va, int el, const HvL3Ctx *ctx) {
     if (cpu->m->watch_va || cpu->m->watch_pa) return;
     int is_kern = ((va >> 55) & 1) != 0;
-    if (!is_kern) {
-        if (cpu->nuser_fills + 4 >= HV_USER_FILLS || cpu->nshared_fills + 4 >= HV_SHARED_FILLS) return;
-    } else {
-        if (cpu->nkernel_fills + 4 >= HV_KERNEL_FILLS) return;
-    }
+    if (!is_kern && cpu->nuser_fills >= HV_USER_FILLS - 4 && cpu->nuser_fills <= HV_USER_FILLS) return;
     int table = hv_tlb_table(cpu, el);
     int pan_on = el != 0 && (cpu->pstate_extra & HV_PSTATE_PAN) != 0;
     uint32_t base_idx = ctx->l3_idx & ~3u;
@@ -1765,7 +1814,43 @@ static void prefill_l3_neighbors(HvCpu *cpu, uint64_t va, int el, const HvL3Ctx 
         if (!is_kern) {
             note_user_fill(cpu, va_k, (uint16_t)hv_tlb_code(slot_k, table));
         } else {
-            cpu->kernel_fills[cpu->nkernel_fills++] = (uint16_t)hv_tlb_code(slot_k, table);
+            note_kernel_fill(cpu, (uint16_t)hv_tlb_code(slot_k, table));
+        }
+        if (rw_k) write_bloom_set(cpu->pc_state, pg_k), wr_slot_note(rk, pg_k, slot_k);
+        int64_t addend = (int64_t)((uint64_t)(uintptr_t)(rk->host + (pa_k - rk->pa)) - va_k);
+        uint64_t tag = rw_k ? va_k - HV_TLB_ADJ : va_k - (HV_TLB_ADJ + 1);
+        __atomic_store_n(&ek->addend, addend, __ATOMIC_RELAXED);
+        __atomic_store_n(&ek->tag, tag, __ATOMIC_RELEASE);
+    }
+}
+
+/* Prefill up to 3 neighbor 16 KB pages in the same 64 KB aligned chunk for block mappings
+   (2 MB / 32 MB L2 kernel physmap blocks, 1 GB L1 blocks, MMU-off flat map) into EMPTY TLB
+   slots only. Zero guest page-table reads. Runs inside walk_begin_group .. walk_end. */
+static void prefill_block_neighbors(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
+    if (cpu->m->watch_va || cpu->m->watch_pa || !w->r || w->block_size < (4ull << HV_TLB_PAGE_BITS)) return;
+    int is_kern = ((va >> 55) & 1) != 0;
+    if (!is_kern && cpu->nuser_fills >= HV_USER_FILLS - 4 && cpu->nuser_fills <= HV_USER_FILLS) return;
+    int table = hv_tlb_table(cpu, el);
+    uint64_t base_va = va & ~(uint64_t)0xffffull;
+    uint64_t base_pa = w->pa & ~(uint64_t)0xffffull;
+    uint32_t self_k = (uint32_t)((va >> HV_TLB_PAGE_BITS) & 3u);
+    HvRam *r0 = ram_of(cpu->m, base_pa);
+    for (uint32_t k = 0; k < 4; k++) {
+        if (k == self_k) continue;
+        uint64_t va_k = base_va + ((uint64_t)k << HV_TLB_PAGE_BITS);
+        uint32_t slot_k = (uint32_t)(va_k >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+        HvTlbEntry *ek = hv_tlb_ent(cpu, slot_k, table);
+        if (!hv_tlb_is_none(ek->tag)) continue;
+        uint64_t pa_k = base_pa + ((uint64_t)k << HV_TLB_PAGE_BITS);
+        HvRam *rk = (r0 && pa_k >= r0->pa && pa_k + PAGE_MASK + 1 - r0->pa <= r0->size) ? r0 : ram_of(cpu->m, pa_k);
+        if (!rk || pa_k < rk->pa || pa_k + PAGE_MASK + 1 - rk->pa > rk->size) continue;
+        uint64_t pg_k = (pa_k - rk->pa) >> HV_TLB_PAGE_BITS;
+        int rw_k = w->w && !rk->readonly && !__atomic_load_n(&rk->code_pages[pg_k], __ATOMIC_RELAXED);
+        if (!is_kern) {
+            note_user_fill(cpu, va_k, (uint16_t)hv_tlb_code(slot_k, table));
+        } else {
+            note_kernel_fill(cpu, (uint16_t)hv_tlb_code(slot_k, table));
         }
         if (rw_k) write_bloom_set(cpu->pc_state, pg_k), wr_slot_note(rk, pg_k, slot_k);
         int64_t addend = (int64_t)((uint64_t)(uintptr_t)(rk->host + (pa_k - rk->pa)) - va_k);
@@ -1831,6 +1916,7 @@ HV_PRESERVE_MOST int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     if (!w.fsc) {
         tlb_fill(cpu, va, el, &w);
         if (l3ctx.l3_host) prefill_l3_neighbors(cpu, va, el, &l3ctx);
+        else if (w.block_size >= (4ull << HV_TLB_PAGE_BITS)) prefill_block_neighbors(cpu, va, el, &w);
         if (sp_tlb && table < 3) {
             HvTlbEntry *es = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
             uint64_t ts = __atomic_load_n(&es->tag, __ATOMIC_RELAXED);
@@ -3395,13 +3481,17 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
                 uint16_t code = cpu->shared_fills[i];
                 int table = hv_tlb_table_of(code);
                 HvTlbEntry *e = hv_tlb_at(cpu, code);
-                if (!user_entry(e, table)) continue;
+                if (!user_entry(e, table)) {
+                    cpu->shared_fill_seen[code >> 6] &= ~(1ull << (code & 63));
+                    continue;
+                }
                 if (keeping && entry_kept(e, table, keep)) {
                     uint64_t c = ((entry_va(e, table) & 0x00ffffffffffffffull) - SHARED_LO) >> 25;
                     if (c < SHARED_CHUNKS) new_used[c >> 6] |= 1ull << (c & 63);
                     cpu->shared_fills[nkept++] = code;
                     continue;
                 }
+                cpu->shared_fill_seen[code >> 6] &= ~(1ull << (code & 63));
                 if (s && k < HV_STASH_CAP) {
                     s->slot[k] = code;
                     s->ent[k++] = *e;
@@ -3413,6 +3503,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
         }
     } else {
         cpu->nshared_fills = 0;
+        shared_fill_clear_list(cpu, ns);
         for (int w = 0; w < 4; w++) cpu->shared_chunks_used[w] = 0;
         for (uint32_t i = 0; i < HV_TLB_SIZE; i++)
             for (int t = 0; t < 4; t++)

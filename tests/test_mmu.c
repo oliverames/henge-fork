@@ -1091,6 +1091,87 @@ int main(void) {
                 printf("  FAIL 2-slot wr_slot left kernel alias RW or invalid: tag=%llx\n", (unsigned long long)ek->tag);
                 failures++;
             }
+
+            /* Wave 52: 64 KB spatial prefill on 32 MB L2 blocks (data TLB + iTLB) and coalesced wc_drop_range in hv_tlb_flush_va_range. */
+            uint64_t blk_va = 0xffffffc080000000ull; /* 32 MB aligned, maps PT_PA (2 MB RAM) */
+            map(r1a, 14, 39, blk_va, 2, PT_PA | BLOCK | AF, 0);
+            hv_tlb_flush(&cpu);
+            uint64_t pg2 = (0x8000ull) >> HV_TLB_PAGE_BITS;
+            m.ram[0].code_pages[pg2] = 1;
+            /* Place a live entry in page 3's slot so prefill must not evict it. */
+            uint32_t s3 = (uint32_t)((blk_va + 0xc000) >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+            HvTlbEntry *e3 = hv_tlb_ent(&cpu, s3, 1);
+            uint64_t sentinel_va = 0xffffffc00000c000ull;
+            e3->tag = sentinel_va - HV_TLB_ADJ;
+            e3->addend = 0x1234;
+            int rblk = hv_tlb_refill(&cpu, blk_va, (1u << 9) | 1u | (1u << 1) | (7u << 3));
+            HvTlbEntry *eb0 = hv_tlb_ent(&cpu, (uint32_t)(blk_va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1);
+            HvTlbEntry *eb1 = hv_tlb_ent(&cpu, (uint32_t)((blk_va + 0x4000) >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1);
+            HvTlbEntry *eb2 = hv_tlb_ent(&cpu, (uint32_t)((blk_va + 0x8000) >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1);
+            checks += 5;
+            if (rblk != 0 || !hv_tlb_is_rw(eb0->tag) || hv_tlb_tag_va(eb0->tag) != blk_va) {
+                printf("  FAIL block refill page 0: rc=%d tag=%llx\n", rblk, (unsigned long long)eb0->tag);
+                failures++;
+            }
+            if (!hv_tlb_is_rw(eb1->tag) || hv_tlb_tag_va(eb1->tag) != blk_va + 0x4000 ||
+                (uint8_t *)(uintptr_t)(blk_va + 0x4000 + (uint64_t)eb1->addend) != m.ram[0].host + 0x4000) {
+                printf("  FAIL block prefill page 1: tag=%llx\n", (unsigned long long)eb1->tag);
+                failures++;
+            }
+            if (hv_tlb_is_rw(eb2->tag) || !hv_tlb_is_r(eb2->tag) || hv_tlb_tag_va(eb2->tag) != blk_va + 0x8000) {
+                printf("  FAIL block prefill code page 2 not RO: tag=%llx\n", (unsigned long long)eb2->tag);
+                failures++;
+            }
+            if (hv_tlb_tag_va(e3->tag) != sentinel_va || e3->addend != 0x1234) {
+                printf("  FAIL block prefill evicted live slot 3: tag=%llx\n", (unsigned long long)e3->tag);
+                failures++;
+            }
+            m.ram[0].code_pages[pg2] = 0;
+            hv_tlb_flush(&cpu);
+            uint64_t a0 = hv_itlb_lookup_or_fill(&cpu, blk_va, 1);
+            uint64_t a1 = hv_itlb_lookup_only(&cpu, blk_va + 0x4000, 1);
+            uint64_t a3 = hv_itlb_lookup_only(&cpu, blk_va + 0xc000, 1);
+            if (!a0 || a1 != a0 || a3 != a0) {
+                printf("  FAIL block iTLB prefill: a0=%llx a1=%llx a3=%llx\n",
+                       (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a3);
+                failures++;
+            }
+            /* hv_tlb_flush_va_range (leaf=0) drops matching WalkCache entry and preserves untouched L2 entry. */
+            cpu.ttbr0_el1 = tt_a;
+            expect("wc va_range prime A", &cpu, 0x100004000ull, HV_ACC_READ, 0, 0x40004000ull, 0);
+            expect("wc va_range prime B", &cpu, 0x200004000ull, HV_ACC_READ, 0, 0x40014000ull, 0);
+            hv_tlb_flush_va_range(&cpu, 0x100000000ull, 8ull << 14, 10, 0);
+            uint64_t wc_h1 = m.stats.wc_hits, wc_m1 = m.stats.wc_misses;
+            expect("wc va_range preserves B", &cpu, 0x200004000ull, HV_ACC_READ, 0, 0x40014000ull, 0);
+            expect("wc va_range drops A", &cpu, 0x100004000ull, HV_ACC_READ, 0, 0x40004000ull, 0);
+            checks += 2;
+            if (m.stats.wc_hits <= wc_h1 || m.stats.wc_misses <= wc_m1) {
+                printf("  FAIL hv_tlb_flush_va_range walk cache selective drop: hits +%llu misses +%llu\n",
+                       (unsigned long long)(m.stats.wc_hits - wc_h1), (unsigned long long)(m.stats.wc_misses - wc_m1));
+                failures++;
+            }
+            /* Wave 52: shared_fills deduplication prevents nshared_fills overflow and keeps prefill live after nkernel_fills > HV_KERNEL_FILLS. */
+            uint64_t sh_va = 0x180004000ull;
+            map(r0a, 14, 48, sh_va, 3, PT_PA | PAGE | AF | AP(1), 0);
+            hv_tlb_flush(&cpu);
+            for (int rep = 0; rep < 20; rep++) {
+                hv_tlb_flush_va_page_leaf(&cpu, sh_va, 10, 1);
+                hv_tlb_refill(&cpu, sh_va, (1u << 9) | (0u << 1) | (7u << 3));
+            }
+            checks += 2;
+            if (cpu.nshared_fills != 1) {
+                printf("  FAIL shared_fills not deduplicated: nshared_fills=%u\n", cpu.nshared_fills);
+                failures++;
+            }
+            cpu.nkernel_fills = HV_KERNEL_FILLS + 1;
+            hv_tlb_flush_va_range(&cpu, blk_va, 4ull << 14, -1, 1);
+            hv_tlb_refill(&cpu, blk_va, (1u << 9) | 1u | (1u << 1) | (7u << 3));
+            HvTlbEntry *eb1_ov = hv_tlb_ent(&cpu, (uint32_t)((blk_va + 0x4000) >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1);
+            if (!hv_tlb_is_rw(eb1_ov->tag) || hv_tlb_tag_va(eb1_ov->tag) != blk_va + 0x4000) {
+                printf("  FAIL kernel spatial prefill disabled when nkernel_fills > HV_KERNEL_FILLS: tag=%llx\n",
+                       (unsigned long long)eb1_ov->tag);
+                failures++;
+            }
         }
 
         m.stats_interval = 0;

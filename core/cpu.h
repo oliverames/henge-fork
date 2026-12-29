@@ -189,10 +189,11 @@ typedef struct HvCpu {
 #define HV_USER_FILLS 4096
     uint16_t user_fills[HV_USER_FILLS];
     uint32_t nuser_fills;
-#define HV_SHARED_FILLS 4096
+#define HV_SHARED_FILLS 16384
     uint16_t shared_fills[HV_SHARED_FILLS]; /* user fills in [0x180000000, +8GB) kept O(1) across process switches */
     uint32_t nshared_fills;
     uint64_t shared_chunks_used[4];         /* 256-bit mask of 32 MB shared chunks holding live entries */
+    uint64_t shared_fill_seen[HV_TLB_ENTRIES / 64]; /* 1-bit-per-slot dedup bitmap for shared_fills */
     /* The same for kernel entries, so a whole-TLB flush (macOS 27 asks for hundreds a second) clears
        what was filled since the last one instead of all four tables (2 MB). More than HV_KERNEL_FILLS: all. */
 #define HV_KERNEL_FILLS 4096
