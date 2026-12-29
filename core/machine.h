@@ -19,7 +19,7 @@ typedef struct HvRam {
     uint64_t *code_sub;  /* per 16 KB page: 64-bit bitmap of 256-byte chunks holding translated blocks */
     uint32_t *code_blocks; /* per 16 KB page: live translated blocks in cache; dropping to 0 unprotects recycled pages */
     uint32_t *write_seq; /* per 16 KB page: bumped by writes to code pages to synchronize with code_sub */
-    uint32_t *wr_slot;   /* per 16 KB page: 0 never mapped writable, slot+1 single writable TLB slot, ~0u multiple slots */
+    uint64_t *wr_slot;   /* per 16 KB page: up to 4 writable TLB slots (16-bit slot+1 each; top 0xffffu = overflow) */
     /* Per page: the VA page (| 2) its blocks have been cached as branch targets under since its code last changed;
        0 none, ~0 more than one. So a code change drops just those cached targets (hv_invalidate_code). */
     uint64_t *ijc_va;
@@ -218,6 +218,7 @@ typedef struct HvPerCpu {
     uint64_t blocks;
     uint64_t recent[16];
     uint32_t nrecent;
+    uint32_t last_mmio;          /* per-CPU last-hit m->mmio[] index for O(1) MMIO bursts */
     const uint8_t *vtimer_level; /* &gic->cpu[i].level[HV_PPI_VTIMER], for lock-free fast MSR CNTV_TVAL/CVAL */
     /* Work other CPUs ask of this one (only the owner may touch its TLB and
        branch cache while it runs). Posting bumps req_seq; the owner does the

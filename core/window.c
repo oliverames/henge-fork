@@ -351,8 +351,11 @@ retry_mode:;
     }
     if (guard != MAP_FAILED) munmap(guard, headroom);
     /* Never run with fewer windows than vCPUs: an unattached vCPU on HV_WINDOW_DUMMY_BASE takes a
-       SIGBUS fallback on every EL0 load/store. Step down from 16 GB to 8 GB, or disable windows. */
-    if (pool->nwin < min_win) {
+       SIGBUS fallback on every EL0 load/store. Also step 16 GB down to 8 GB when no spare pool window
+       fits above ncpus (e.g. 2 x 16 GB drops pool hit rate from ~75% to ~25%), unless explicitly pinned. */
+    const char *pool_env = getenv("HV_EL0_WINDOW_POOL");
+    int need_stepdown = pool->nwin < min_win || (mode == 16 && !(pool_env && *pool_env) && pool->nwin <= min_win);
+    if (need_stepdown) {
         int got = pool->nwin;
         for (int i = 0; i < pool->nwin; i++) {
             munmap(pool->win[i]->base, pool->win[i]->size + WGUARD);
@@ -361,8 +364,8 @@ retry_mode:;
         }
         pool->nwin = 0;
         if (mode == 16) {
-            fprintf(stderr, "henge: only %d x 16 GB window fit for %d CPUs; stepping down to 8 GB [4 GB, 12 GB)\n",
-                    got, min_win);
+            fprintf(stderr, "henge: only %d x 16 GB window%s fit for %d CPUs; stepping down to 8 GB [4 GB, 12 GB)\n",
+                    got, got == 1 ? "" : "s", min_win);
             mode = 8;
             hv_knob[HV_K_EL0WINDOW] = 8;
             window_layout(mode, &va_lo, &size);

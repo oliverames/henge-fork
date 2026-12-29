@@ -912,6 +912,11 @@ static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op) {
     e->fix[e->nfix++] = (LitFix){e->n, FIX_ADR, info, (uint8_t)(e->in_cold && !e->flat)};
     put(e, 0x10000006u); /* adr x6, info */
     put(e, BLR_X(15));
+    /* Zero-NEON MRS in hv_fast_el_helper writes cpu->x[rt]; reload callee-saved/non-AFTER_C dest regs. */
+    if (op == HV_OP_MRS) {
+        int rt = insn & 0x1f;
+        if (rt < 31 && !((0xd00781ffu >> rt) & 1u)) put(e, LDR_X(rt, 28, HV_CPU_X(rt)));
+    }
 }
 
 /* d = n + imm for |imm| < 2^24; n and d are general registers, never SP. */
@@ -1911,10 +1916,11 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 int use_sptlb = hv_knob[HV_K_SPTLB] && op.rn == 31 && !e->in_cold && !e->flat;
                 uint32_t tbz_at = 0;
                 if (use_sptlb) {
-                    put(e, 0x91000000u | (uint32_t)(HV_CPU_SP_TLB + g_el * 16) << 10 | 28u << 5 | 7u);
-                    put(e, LDP_X_S(15, 7, 7, 0)); /* x15 = tag, x7 = addend (L1d-hot, 0-dep on addr) */
+                    uint32_t sp_off = HV_CPU_SP_TLB + (uint32_t)g_el * 16u;
+                    put(e, LDR_X(15, 28, sp_off));     /* tag (0 ALU dep, L1d-hot) */
+                    put(e, LDR_X(7, 28, sp_off + 8u)); /* addend (parallel load; remote TLBI only zeroes tag) */
                     tbz_at = e->n;
-                    put(e, TBZ_X(15, 0));         /* empty {0,0}, RO, or code-protected -> ool */
+                    put(e, TBZ_X(15, 0));              /* empty {0,0}, RO, or code-protected -> ool */
                 } else {
                     int32_t gtlb = put_tlb_slot(e, 7, 15, ch, g_el);
                     put(e, LDP_X_S(15, 7, 7, gtlb)); /* x15 = tag, x7 = addend */
@@ -2254,8 +2260,9 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     }
     uint32_t tbz_at = 0;
     if (use_sptlb) {
-        put(e, 0x91000000u | (uint32_t)(HV_CPU_SP_TLB + el_idx * 16) << 10 | 28u << 5 | (uint32_t)T);
-        put(e, LDP_X_S(U, T, T, 0)); /* U = tag (+0), T = addend (+8); 0-dep on addr, L1d-hot */
+        uint32_t sp_off = HV_CPU_SP_TLB + (uint32_t)el_idx * 16u;
+        put(e, LDR_X(U, 28, sp_off));     /* tag (0 ALU dep, L1d-hot) */
+        put(e, LDR_X(T, 28, sp_off + 8u)); /* addend (parallel load; remote TLBI only zeroes tag) */
         tbz_at = e->n;
         put(e, TBZ_X(U, 0)); /* bit 0 == 0 (empty {0,0}, RO, or code-protected) -> slow */
     } else if (has_cva) {
@@ -2581,6 +2588,39 @@ static void translate_ic_ivau(Emit *e, uint32_t insn, uint64_t pc) {
 
 static void translate_dc_zva(Emit *e, uint32_t insn, uint64_t pc) {
     int rt = insn & 0x1f;
+    int win_bits = hv_window_enabled();
+    if (win_bits && !e->in_cold && !e->flat && !(e->flags & HV_BLOCK_EL1) && !hv_knob[HV_K_TEST3]) {
+        int had_win = e->pin_win;
+        e->pin_grp = -1;
+        e->pin_grp2 = -1;
+        e->pin_win = 0;
+        if (is_stolen(rt)) put(e, LDR_X(15, 28, slot_of(rt)));
+        else put(e, MOV_X(15, rt));
+        put(e, 0x92400000u | 58u << 16 | 57u << 10 | 15u << 5 | 15u); /* and x15, x15, #~63 */
+        put_win_check(e, 6, 15, win_bits);
+        uint32_t win_cbnz = e->n;
+        put(e, CBNZ_X(6));
+        if (!had_win) put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
+        put(e, ADD_LSL(15, 15, 7, 0));
+        put(e, 0xd50b7420u | 15u); /* dc zva, x15 */
+        uint32_t win_adr = e->n;
+        put(e, 0x1000001fu); /* adr xzr, cold_sys */
+        uint32_t join_hot = e->n;
+        cold_on(e);
+        uint32_t cold_at = e->n;
+        plink(e, win_cbnz, 0, cold_at, 1);
+        plink(e, win_adr, 0, cold_at, 1);
+        put_helper(e, pc, insn, HV_OP_SYS);
+        put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
+        put(e, B_OP);
+        plink(e, e->n - 1, 1, join_hot, 0);
+        cold_off(e);
+        e->pin_win = 1;
+        return;
+    }
+    e->pin_grp = -1;
+    e->pin_grp2 = -1;
+    e->pin_win = 0;
     uint32_t used = 1u << rt;
     uint8_t s[3];
     for (int i = 0; i < 3; i++) s[i] = pick(&used);

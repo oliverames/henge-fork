@@ -389,18 +389,23 @@ static inline void write_bloom_set(HvPerCpu *p, uint64_t pg) {
     if (!(cur & mask)) __atomic_store_n(&p->write_bloom[b >> 6], cur | mask, __ATOMIC_RELAXED);
 }
 
-/* Record up to two TLB slots (0..HV_TLB_SIZE-1) that mapped RAM page pg writable (packed into one u32:
-   0 = never writable, lo = slot0+1, hi = 0 or slot1+1, hi == 0xffffu = 3+ distinct slots -> full scan).
-   Two slots cover macOS's standard (kernel physmap VA, user VA) alias pair in O(1). */
+/* Record up to four TLB slots (0..HV_TLB_SIZE-1) that mapped RAM page pg writable (packed into one u64:
+   0 = never writable, 4 x 16-bit (slot+1) lanes, lane 3 == 0xffffu = 5+ distinct slots -> full scan).
+   Four slots cover physmap + kernel copy + user aliases/recycles without falling back to whole-TLB scans. */
 _Static_assert(HV_TLB_SIZE <= 0xfffdu, "wr_slot 16-bit packing");
 static inline void wr_slot_note(HvRam *r, uint64_t pg, uint32_t slot) {
     if (!r || !r->wr_slot) return;
-    uint32_t want = slot + 1u;
-    uint32_t cur = __atomic_load_n(&r->wr_slot[pg], __ATOMIC_RELAXED);
+    uint64_t want = (uint64_t)(slot + 1u);
+    uint64_t cur = __atomic_load_n(&r->wr_slot[pg], __ATOMIC_RELAXED);
     for (;;) {
-        uint32_t lo = cur & 0xffffu, hi = cur >> 16;
-        if (lo == want || hi == want || hi == 0xffffu) return;
-        uint32_t next = lo == 0 ? want : hi == 0 ? (lo | (want << 16)) : (lo | (0xffffu << 16));
+        uint64_t s0 = cur & 0xffffu, s1 = (cur >> 16) & 0xffffu, s2 = (cur >> 32) & 0xffffu, s3 = cur >> 48;
+        if (s0 == want || s1 == want || s2 == want || s3 == want || s3 == 0xffffu) return;
+        uint64_t next;
+        if (!s0) next = want;
+        else if (!s1) next = cur | (want << 16);
+        else if (!s2) next = cur | (want << 32);
+        else if (!s3) next = cur | (want << 48);
+        else next = (cur & 0x0000ffffffffffffull) | (0xffffull << 48);
         if (__atomic_compare_exchange_n(&r->wr_slot[pg], &cur, next, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
     }
 }
@@ -1033,7 +1038,7 @@ void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
    Uses per-page exact wr_slot (0 = never writable, slot+1 = O(1) 3-entry check) before falling back to a full TLB scan. */
 void hv_tlb_protect_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
     const uint8_t *host_page = ram->host + (pg << HV_TLB_PAGE_BITS);
-    uint32_t ws = ram->wr_slot ? __atomic_load_n(&ram->wr_slot[pg], __ATOMIC_ACQUIRE) : ~0u;
+    uint64_t ws = ram->wr_slot ? __atomic_load_n(&ram->wr_slot[pg], __ATOMIC_ACQUIRE) : ~0ull;
     if (ws == 0) {
         if (cpu->m && cpu->m->stats_interval) cpu->m->stats.protect_kind[0]++;
         return;
@@ -1046,8 +1051,9 @@ void hv_tlb_protect_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
             return;
         }
     }
-    uint32_t lo = ws & 0xffffu, hi = ws >> 16;
-    if (hi != 0xffffu) {
+    uint32_t slots[4] = {(uint32_t)(ws & 0xffffu), (uint32_t)((ws >> 16) & 0xffffu),
+                         (uint32_t)((ws >> 32) & 0xffffu), (uint32_t)(ws >> 48)};
+    if (slots[3] != 0xffffu) {
         for (int t = 0; t < 3; t++) {
             HvTlbEntry *se = &cpu->sp_tlb[t];
             uint64_t stag = __atomic_load_n(&se->tag, __ATOMIC_ACQUIRE);
@@ -1056,17 +1062,8 @@ void hv_tlb_protect_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
                 if ((const uint8_t *)(uintptr_t)(hv_tlb_tag_va(stag) + (uint64_t)saddend) == host_page)
                     __atomic_compare_exchange_n(&se->tag, &stag, 0, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
             }
-            if (lo) {
-                HvTlbEntry *e = hv_tlb_ent(cpu, lo - 1u, t);
-                uint64_t tag = __atomic_load_n(&e->tag, __ATOMIC_ACQUIRE);
-                if (hv_tlb_is_rw(tag)) {
-                    int64_t addend = __atomic_load_n(&e->addend, __ATOMIC_RELAXED);
-                    if ((const uint8_t *)(uintptr_t)(hv_tlb_tag_va(tag) + (uint64_t)addend) == host_page)
-                        __atomic_compare_exchange_n(&e->tag, &tag, tag & ~1ull, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
-                }
-            }
-            if (hi) {
-                HvTlbEntry *e = hv_tlb_ent(cpu, hi - 1u, t);
+            for (int lane = 0; lane < 4 && slots[lane]; lane++) {
+                HvTlbEntry *e = hv_tlb_ent(cpu, slots[lane] - 1u, t);
                 uint64_t tag = __atomic_load_n(&e->tag, __ATOMIC_ACQUIRE);
                 if (hv_tlb_is_rw(tag)) {
                     int64_t addend = __atomic_load_n(&e->addend, __ATOMIC_RELAXED);
@@ -2715,8 +2712,6 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
         else if (reg == (3u << 14 | 0u << 11 | 12u << 7 | 8u << 3 | 0u)) grp = 0;  /* ICC_IAR0_EL1 */
         else return 0;
         uint32_t rt = insn & 31u;
-        /* Only write registers reloaded by AFTER_C or resident in HvCpu (x0..x8, x15..x18, x28, x30, xzr). */
-        if (!((0xd00781ffu >> rt) & 1u)) return 0;
         HvGic *g = m->gic;
         int c = (int)cpu->index;
         HvGicCpu *k = &g->cpu[c];
