@@ -201,8 +201,8 @@
     AFTER_C_NO_X30
     ldr x30, [x28, #240]
 .endm
-// Save the remaining guest registers not saved by BEFORE_C (leaving CPU_NZCV and CPU_SP intact).
-.macro SAVE_REST_AFTER_BEFORE_C
+// Save/restore the remaining guest GPRs not saved by BEFORE_C (leaving CPU_NZCV, CPU_SP, and q0..q31 intact).
+.macro SAVE_GPRS_AFTER_BEFORE_C
 #if defined(__clang__) && defined(__aarch64__) && defined(__APPLE__)
     str x9, [x28, #72]
     stp x10, x11, [x28, #80]
@@ -215,6 +215,24 @@
     stp x25, x26, [x28, #200]
     str x27, [x28, #216]
     str x29, [x28, #232]
+.endm
+.macro LOAD_GPRS_AFTER_BEFORE_C
+#if defined(__clang__) && defined(__aarch64__) && defined(__APPLE__)
+    ldr x9, [x28, #72]
+    ldp x10, x11, [x28, #80]
+    ldp x12, x13, [x28, #96]
+    ldr x14, [x28, #112]
+#endif
+    ldp x19, x20, [x28, #152]
+    ldp x21, x22, [x28, #168]
+    ldp x23, x24, [x28, #184]
+    ldp x25, x26, [x28, #200]
+    ldr x27, [x28, #216]
+    ldr x29, [x28, #232]
+.endm
+// Save the remaining guest registers not saved by BEFORE_C (leaving CPU_NZCV and CPU_SP intact).
+.macro SAVE_REST_AFTER_BEFORE_C
+    SAVE_GPRS_AFTER_BEFORE_C
     SAVE_FP_ONLY
 .endm
 
@@ -512,13 +530,33 @@ _hv_slow_thunk:
     mov x1, x6
     ubfx w2, w7, #8, #11
     bl _hv_tlb_refill
-    cbnz x0, Lslow_refill_fail
+    cbz x0, Lslow_refill_ok
+    cmp x0, #2
+    b.eq Lslow_fast_mem
+    b Lslow_refill_fail
+Lslow_refill_ok:
     AFTER_C
     ldr w7, [x28, #CPU_INFO + 12] // filled: the access again, from the start of its translation
     ldr x15, [x28, #CPU_JOIN]
     lsr w7, w7, #25
     sub x15, x15, x7, lsl #2
     br x15
+Lslow_fast_mem:
+    // Page-crossing, page-end, or non-SMC code-page GPR access: save remaining GPRs only (zero NEON save/restore).
+    SAVE_GPRS_AFTER_BEFORE_C
+    sub x0, x28, #CPU_BASE_PAGES, lsl #12
+    bl _hv_fast_slow_mem
+    cbnz x0, Lslow_fast_mem_fail
+    LOAD_GPRS_AFTER_BEFORE_C
+    AFTER_C
+    ldr x15, [x28, #CPU_JOIN]
+    br x15
+Lslow_fast_mem_fail:
+    SAVE_FP_ONLY
+    sub x0, x28, #CPU_BASE_PAGES, lsl #12
+    add x1, x28, #CPU_INFO
+    bl Lslow_call_helper
+    b Lslow_after_helper
 Lslow_refill_fail:
     // Refill failed: BEFORE_C already saved x0..x5, x8, x16, x17, x30, NZCV, SP and switched to host SP.
     SAVE_REST_AFTER_BEFORE_C

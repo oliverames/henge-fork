@@ -1395,21 +1395,22 @@ HV_PRESERVE_MOST int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     int el = table ? 1 : 0;
     uint64_t off = va & PAGE_MASK;
     if ((flags & (1u << 10)) && (va & (bytes - 1))) return 1; /* aligned access (ordered/RMW): misaligned goes to helper */
-    if (off + bytes > PAGE_MASK + 1) return 1; /* crosses into the next page: the helper */
+    int fast_ok = !(flags & (1u << 10)) && table < 3 && cpu->m && !cpu->m->watch_va && !cpu->m->watch_pa && !hv_knob[HV_K_PREDSTAT];
+    if (off + bytes > PAGE_MASK + 1) return fast_ok ? 2 : 1; /* crosses into the next page */
     /* In the page, but where the fast check cannot pass (it allows HV_TLB_ADJ bytes of every access, so a small one in a
        page's last HV_TLB_ADJ bytes misses): a refill would come straight back here. Aligned accesses subtract HV_TLB_ADJ
        back off in their fast check, so any aligned offset inside the page passes. */
-    if (!(flags & (1u << 10)) && bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) return 1;
+    if (!(flags & (1u << 10)) && bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) return fast_ok ? 2 : 1;
     if (write && !(flags & (1u << 10)) && table < 3) {
         /* If the TLB already holds this page as RO because code_pages[pg] is set, skip the
-           redundant page-table walk + tlb_fill + prefill that is guaranteed to return 1. */
+           redundant page-table walk + tlb_fill + prefill; send to zero-NEON hv_fast_slow_mem. */
         HvTlbEntry *ec = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
         uint64_t tc = __atomic_load_n(&ec->tag, __ATOMIC_ACQUIRE);
         if (!hv_tlb_is_none(tc) && !(tc & 1) && hv_tlb_tag_va(tc) == (va & ~(uint64_t)PAGE_MASK)) {
             const uint8_t *hc = (const uint8_t *)(uintptr_t)(va + (uint64_t)ec->addend);
             HvRam *rc = ram_of_host(cpu->m, hc);
             if (rc && __atomic_load_n(&rc->code_pages[(uint64_t)(hc - rc->host) >> HV_TLB_PAGE_BITS], __ATOMIC_RELAXED))
-                return 1;
+                return fast_ok ? 2 : 1;
         }
     }
     HvWalk w;
@@ -1430,12 +1431,226 @@ HV_PRESERVE_MOST int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
         cpu->m->stats.refill_map[el][w.block_size <= (1ull << HV_TLB_PAGE_BITS) ? 0 : w.block_size <= (32ull << 20) ? 1 : 2]++;
     }
     if (hv_tlb_is_none(tag) || hv_tlb_tag_va(tag) != (va & ~(uint64_t)PAGE_MASK)) return 1;
-    if (write && !(tag & 1)) return 1;
+    if (write && !(tag & 1)) return fast_ok ? 2 : 1;
     if (!(flags & (1u << 10))) {
         /* Exact match for the fast check: RO tags are page_va - 16 (1 byte stricter than RW's page_va - 15). */
         uint64_t extra = bytes > HV_TLB_ADJ + 1 ? bytes - 1 - HV_TLB_ADJ : 0;
-        if (((va - tag + extra) >> HV_TLB_PAGE_BITS) != 0) return 1;
+        if (((va - tag + extra) >> HV_TLB_PAGE_BITS) != 0) return fast_ok ? 2 : 1;
     }
+    return 0;
+}
+
+static inline uint64_t fast_code_sub_mask(uint64_t off, uint64_t len) {
+    uint32_t lo = (uint32_t)((off & PAGE_MASK) >> 8);
+    uint32_t hi = (uint32_t)(((off + len - 1) & PAGE_MASK) >> 8);
+    uint64_t mask = ~0ull << lo;
+    if (hi < 63) mask &= (1ull << (hi + 1)) - 1;
+    return mask;
+}
+
+static int fast_resolve_page(HvCpu *cpu, uint64_t pva, uint32_t len, int write, int el, int table,
+                             uint8_t **host_out, HvRam **ram_out, uint64_t *pg_out) {
+    uint64_t page_va = pva & ~PAGE_MASK;
+    HvTlbEntry *e = hv_tlb_ent(cpu, (pva >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+    uint64_t tag = __atomic_load_n(&e->tag, __ATOMIC_ACQUIRE);
+    if (!hv_tlb_is_none(tag) && hv_tlb_tag_va(tag) == page_va) {
+        if (!write || (tag & 1)) {
+            *host_out = (uint8_t *)(uintptr_t)(pva + (uint64_t)e->addend);
+            *ram_out = NULL;
+            *pg_out = 0;
+            return 0;
+        }
+        /* Already in TLB as RO: verify guest write permission with a single walk (no tlb_fill). */
+        HvWalk w;
+        mmu_walk(cpu, pva, HV_ACC_WRITE, el, &w, hv_knob[HV_K_WALKCACHE]);
+        if (w.fsc || w.block_size < (1ull << HV_TLB_PAGE_BITS)) return 1;
+        HvRam *r = ram_of(cpu->m, w.pa);
+        if (!r || r->readonly || w.pa < r->pa || (w.pa - r->pa) + len > r->size) return 1;
+        *host_out = r->host + (w.pa - r->pa);
+        *ram_out = r;
+        *pg_out = (w.pa - r->pa) >> HV_TLB_PAGE_BITS;
+        return 0;
+    }
+    HvWalk w;
+    HvL3Ctx l3ctx;
+    walk_begin_group(cpu, pva);
+    mmu_walk_ctx(cpu, pva, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w, hv_knob[HV_K_WALKCACHE], &l3ctx);
+    if (!w.fsc) {
+        tlb_fill(cpu, pva, el, &w);
+        if (l3ctx.l3_host) prefill_l3_neighbors(cpu, pva, el, &l3ctx);
+    }
+    walk_end(cpu);
+    if (w.fsc || w.block_size < (1ull << HV_TLB_PAGE_BITS)) return 1;
+    HvRam *r = ram_of(cpu->m, w.pa);
+    if (!r || (write && r->readonly) || w.pa < r->pa || (w.pa - r->pa) + len > r->size) return 1;
+    *host_out = r->host + (w.pa - r->pa);
+    *ram_out = write ? r : NULL;
+    *pg_out = (w.pa - r->pa) >> HV_TLB_PAGE_BITS;
+    return 0;
+}
+
+/* Check whether writing `len` bytes from `src` to `dst` on a potentially code-protected page can proceed
+   without SMC invalidation. Returns 0 on safe (setting *mode: 0 plain RAM, 1 non-code sub-page needing
+   post-write write_seq bump, 2 byte-identical no-op), or 1 to fall back cleanly before touching RAM. */
+static int fast_check_code_sub(HvRam *r, uint64_t pg, const uint8_t *dst, const uint8_t *src, uint32_t len, int *mode) {
+    if (!r || !__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) {
+        *mode = 0;
+        return 0;
+    }
+    int diff = 0;
+    for (uint32_t i = 0; i < len; i++) {
+        if (dst[i] != src[i]) {
+            diff = 1;
+            break;
+        }
+    }
+    if (!diff) {
+        *mode = 2;
+        return 0;
+    }
+    uint64_t smask = fast_code_sub_mask((uint64_t)(dst - r->host), len);
+    if (__atomic_load_n(&r->code_sub[pg], __ATOMIC_ACQUIRE) & smask) return 1;
+    __atomic_add_fetch(&r->write_seq[pg], 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&r->code_sub[pg], __ATOMIC_SEQ_CST) & smask) return 1;
+    *mode = 1;
+    return 0;
+}
+
+static inline uint64_t fast_sext(uint64_t v, int bits) {
+    return (uint64_t)((int64_t)(v << (64 - bits)) >> (64 - bits));
+}
+
+/* Byte copy immune to Clang's loop-idiom _memcpy synthesis (which uses NEON q0..q3). */
+static inline void fast_copy_bytes(uint8_t *dst, const uint8_t *src, uint32_t n) {
+    volatile uint8_t *d = dst;
+    for (uint32_t i = 0; i < n; i++) d[i] = src[i];
+}
+
+int hv_fast_slow_mem(HvCpu *cpu) {
+    HvMachine *m = cpu->m;
+    if (!m || m->watch_va || m->watch_pa || hv_knob[HV_K_PREDSTAT]) return 1;
+    uint32_t insn = (uint32_t)cpu->helper_info[1];
+    int rt = (int)(insn & 31u), rn = (int)((insn >> 5) & 31u), rt2 = (int)((insn >> 10) & 31u);
+    int is_pair = 0, is_store = 0, sign64 = 0, sign32 = 0, addr_mode = 0;
+    uint32_t size = 0, esize = 0, bytes = 0;
+    uint64_t base = (rn == 31) ? cpu->sp : cpu->x[rn];
+    uint64_t va = base, wb = base;
+
+    if ((insn & 0x38000000u) == 0x28000000u) {
+        if ((insn >> 26) & 1u) return 1; /* SIMD pair */
+        uint32_t opc = insn >> 30, l = (insn >> 22) & 1u, mode = (insn >> 23) & 3u;
+        if (opc == 3u) return 1;
+        if (opc == 1u) {
+            if (!l || mode == 0u) return 1;
+            size = 2u;
+            sign64 = 1;
+        } else {
+            size = opc ? 3u : 2u;
+        }
+        is_pair = 1;
+        is_store = !l;
+        esize = 1u << size;
+        bytes = esize * 2u;
+        int64_t imm = (int64_t)((int32_t)(((insn >> 15) & 0x7fu) << 25) >> 25) << size;
+        addr_mode = mode == 1u ? 2 : mode == 3u ? 1 : 0;
+        va = addr_mode == 2 ? base : base + (uint64_t)imm;
+        wb = addr_mode == 1 ? va : addr_mode == 2 ? base + (uint64_t)imm : base;
+    } else if ((insn & 0x38000000u) == 0x38000000u) {
+        if ((insn >> 26) & 1u) return 1; /* SIMD single */
+        uint32_t opc = (insn >> 22) & 3u;
+        size = insn >> 30;
+        if (opc == 0u) {
+            is_store = 1;
+        } else if (opc == 2u) {
+            if (size == 3u) return 1; /* PRFM */
+            sign64 = 1;
+        } else if (opc == 3u) {
+            if (size >= 2u) return 1;
+            sign32 = 1;
+        }
+        esize = 1u << size;
+        bytes = esize;
+        if ((insn >> 24) & 1u) {
+            uint64_t uimm = (uint64_t)((insn >> 10) & 0xfffu) << size;
+            va = base + uimm;
+        } else if ((insn >> 21) & 1u) {
+            uint32_t option = (insn >> 13) & 7u;
+            if (((insn >> 10) & 3u) != 2u || !(option & 2u)) return 1; /* atomic / LDAPR / LDRA */
+            int rm = (int)((insn >> 16) & 31u);
+            uint32_t shift = ((insn >> 12) & 1u) ? size : 0u;
+            uint64_t mval = rm == 31 ? 0 : cpu->x[rm];
+            if (option == 2u) mval = (uint32_t)mval;
+            else if (option == 6u) mval = (uint64_t)(int64_t)(int32_t)mval;
+            va = base + (mval << shift);
+        } else {
+            uint32_t sub = (insn >> 10) & 3u;
+            if (sub == 2u) return 1; /* unprivileged LDTR/STTR */
+            int64_t imm = (int64_t)((int32_t)(((insn >> 12) & 0x1ffu) << 23) >> 23);
+            addr_mode = sub == 1u ? 2 : sub == 3u ? 1 : 0;
+            va = addr_mode == 2 ? base : base + (uint64_t)imm;
+            wb = addr_mode == 1 ? va : addr_mode == 2 ? base + (uint64_t)imm : base;
+        }
+    } else {
+        return 1;
+    }
+
+    if (va + bytes < va) return 1; /* 64-bit address wrap */
+    int el = (int)cpu->el;
+    int table = hv_tlb_table(cpu, el);
+    uint32_t n0 = (uint32_t)(PAGE_MASK + 1u - (va & PAGE_MASK));
+    if (n0 > bytes) n0 = bytes;
+    uint32_t n1 = bytes - n0;
+
+    uint8_t *p0 = NULL, *p1 = NULL;
+    HvRam *r0 = NULL, *r1 = NULL;
+    uint64_t pg0 = 0, pg1 = 0;
+    if (fast_resolve_page(cpu, va, n0, is_store, el, table, &p0, &r0, &pg0) != 0) return 1;
+    if (n1 && fast_resolve_page(cpu, va + n0, n1, is_store, el, table, &p1, &r1, &pg1) != 0) return 1;
+
+    uint8_t buf[16];
+    if (is_store) {
+        uint64_t a = rt == 31 ? 0 : cpu->x[rt];
+        uint64_t b = is_pair ? (rt2 == 31 ? 0 : cpu->x[rt2]) : 0;
+        for (uint32_t i = 0; i < esize; i++) buf[i] = (uint8_t)(a >> (8u * i));
+        if (is_pair)
+            for (uint32_t i = 0; i < esize; i++) buf[esize + i] = (uint8_t)(b >> (8u * i));
+        int mode0 = 0, mode1 = 0;
+        if (fast_check_code_sub(r0, pg0, p0, buf, n0, &mode0) != 0) return 1;
+        if (n1 && fast_check_code_sub(r1, pg1, p1, buf + n0, n1, &mode1) != 0) return 1;
+        if (mode0 != 2) {
+            fast_copy_bytes(p0, buf, n0);
+            if (mode0 == 1) __atomic_add_fetch(&r0->write_seq[pg0], 1, __ATOMIC_SEQ_CST);
+        }
+        if (n1 && mode1 != 2) {
+            fast_copy_bytes(p1, buf + n0, n1);
+            if (mode1 == 1) __atomic_add_fetch(&r1->write_seq[pg1], 1, __ATOMIC_SEQ_CST);
+        }
+        if (addr_mode) {
+            if (rn == 31) cpu->sp = wb;
+            else cpu->x[rn] = wb;
+        }
+        return 0;
+    }
+
+    fast_copy_bytes(buf, p0, n0);
+    if (n1) fast_copy_bytes(buf + n0, p1, n1);
+    uint64_t a = 0, b = 0;
+    for (uint32_t i = 0; i < esize; i++) a |= (uint64_t)buf[i] << (8u * i);
+    if (is_pair)
+        for (uint32_t i = 0; i < esize; i++) b |= (uint64_t)buf[esize + i] << (8u * i);
+    int bits = (int)(8u * esize);
+    if (sign64) {
+        a = fast_sext(a, bits);
+        if (is_pair) b = fast_sext(b, bits);
+    } else if (sign32) {
+        a = (uint32_t)fast_sext(a, bits);
+    }
+    if (addr_mode) {
+        if (rn == 31) cpu->sp = wb;
+        else cpu->x[rn] = wb;
+    }
+    if (rt != 31) cpu->x[rt] = a;
+    if (is_pair && rt2 != 31) cpu->x[rt2] = b;
     return 0;
 }
 

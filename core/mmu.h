@@ -78,6 +78,8 @@ void hv_ijc_drop_va(HvCpu *cpu, uint64_t va, int asid);
 
 /* Translated code's TLB miss: walk and fill without the full helper (see mmu.c). */
 HV_PRESERVE_MOST int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags);
+/* Zero-NEON fast path for page-crossing, page-end, and non-SMC code-page GPR loads/stores (0 = handled, 1 = fallback). */
+int hv_fast_slow_mem(HvCpu *cpu);
 struct HvBlock;
 void hv_ijc_fill(HvCpu *cpu, struct HvBlock *b);
 int hv_ijc_fill_checked(HvCpu *cpu, struct HvBlock *b); /* only if the TLB still maps it (0: not cached) */

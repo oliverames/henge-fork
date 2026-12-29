@@ -411,6 +411,64 @@ int main(void) {
         check("code_blocks", "code_pages cleared on flush", cram->code_pages[cpg], 0);
         check("code_blocks", "code_blocks == 0 on flush", cram->code_blocks[cpg], 0);
     }
+
+    /* Wave 33: zero-NEON hv_fast_slow_mem handles page-crossing GPR LDP/STP/LDR/STR and non-SMC code-page writes. */
+    {
+        static const uint32_t cross_prog[] = {
+            0xa9002c09u, /* stp x9, x11, [x0]          (page boundary 0x3ff8..0x4007) */
+            0xa9403c0cu, /* ldp x12, x15, [x0]         (page boundary, tests non-saved x12 + stolen x15) */
+            0xf8008c2eu, /* str x14, [x1, #8]!         (pre-index writeback crossing 0x7ffc..0x8003) */
+            0xf8408433u, /* ldr x19, [x1], #8          (post-index writeback on x1 -> x19) */
+            0xf9000054u, /* str x20, [x2]              (non-SMC store to code_pages[pg]==1 at +512) */
+            0xf9400055u, /* ldr x21, [x2]              (read back non-SMC code-page store) */
+            0xd503201fu, /* nop (stop) */
+        };
+        memcpy(code, cross_prog, sizeof cross_prog);
+        hv_invalidate_code(&m, ADDR(code));
+        hv_cpu_reset(&c, &m);
+        seed_cpu(&c, 9, ADDR(stack) + 32768);
+        HvCpu vref = c;
+        c.x[0] = ADDR(stack) + 16384 - 8;
+        c.x[1] = ADDR(stack) + 32768 - 12;
+        c.x[2] = ADDR(code) + 512;
+        c.x[9] = 0x0123456789abcdefull;
+        c.x[11] = 0xfedcba9876543210ull;
+        c.x[14] = 0xdeadbeefcafebabeull;
+        c.x[20] = 0x55aa33cc77ee1199ull;
+        c.pc = ADDR(code);
+        m.stop_pc = ADDR(code) + 24;
+        uint64_t slow0 = m.stat_slow_mem;
+        uint64_t smc0 = m.stats.flush_smc;
+        hv_run(&c);
+        check("fast_slow_mem", "cross-page ldp x12", c.x[12], 0x0123456789abcdefull);
+        check("fast_slow_mem", "cross-page ldp stolen x15", c.x[15], 0xfedcba9876543210ull);
+        check("fast_slow_mem", "cross-page pre/post ldr x19", c.x[19], 0xdeadbeefcafebabeull);
+        check("fast_slow_mem", "cross-page pre+post wb x1", c.x[1], ADDR(stack) + 32768 + 4);
+        check("fast_slow_mem", "non-SMC code-page store readback x21", c.x[21], 0x55aa33cc77ee1199ull);
+        check("fast_slow_mem", "zero full hv_mem_emulate calls", m.stat_slow_mem - slow0, 0);
+        check("fast_slow_mem", "zero SMC flushes on non-code subpage", m.stats.flush_smc - smc0, 0);
+        int v_ok = 1;
+        for (int vi = 0; vi < 32; vi++)
+            if (c.v[vi] != vref.v[vi]) v_ok = 0;
+        check("fast_slow_mem", "SIMD v0..v31 preserved untouched", v_ok, 1);
+
+        /* Actual SMC store to live code sub-page must fall back and invalidate. */
+        static const uint32_t smc_hit[] = {
+            0xb9000040u, /* str w0, [x2] (overwrites live code at offset +8) */
+            0xd503201fu, /* nop (stop) */
+            0xd503201fu, /* target word */
+        };
+        memcpy(code, smc_hit, sizeof smc_hit);
+        hv_invalidate_code(&m, ADDR(code));
+        hv_cpu_reset(&c, &m);
+        c.x[0] = 0x12345678u;
+        c.x[2] = ADDR(code) + 8;
+        c.pc = ADDR(code);
+        m.stop_pc = ADDR(code) + 4;
+        smc0 = m.stats.flush_smc;
+        hv_run(&c);
+        check("fast_slow_mem", "real SMC falls back and increments flush_smc", m.stats.flush_smc - smc0, 1);
+    }
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
