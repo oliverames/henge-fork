@@ -1748,6 +1748,7 @@ int main(void) {
 
                         map(rB, 14, 48, sw_code_va, 3, sw_code_pa | PAGE | AF | AP(1), 0);
                         map(rB, 14, 48, sw_data_va, 3, sw_data_pa | PAGE | AF | AP(1) | UXN, 0);
+                        map(rB, 14, 48, sw_va_rw,   3, sw_rw_pa   | PAGE | AF | AP(1) | UXN, 0); /* EL0 RW chunk 1 */
                         /* Link rB's L2 entry for 6 GB directly to rA's L3 table (exactly how XNU shares dyld L2). */
                         map(rB, 14, 48, sw_va_ro,   3, sw_ro_pa   | PAGE | AF | AP(3) | UXN, 0);
                         {
