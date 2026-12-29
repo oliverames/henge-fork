@@ -4211,76 +4211,97 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
 /* What a queued block and the ends of its allocations take, about. */
 #define QUEUED_EACH 256ull
 
+static void replay_one_cmd(HvReplay *r, HvPvgLite *lite, uint32_t ch, uint32_t *cmd, uint32_t len) {
+    uint32_t op = cmd[0] & 0xffff, skip = (cmd[0] >> 16) * 8; /* the barriers come first */
+    const uint32_t *args = (const uint32_t *)((const uint8_t *)cmd + 12 + skip);
+    uint32_t n = len > 12 + skip ? len - 12 - skip : 0;
+    BOOL gpu_completes = NO;
+    @try {
+        if ((op == 0x43 || op == 0x45) && n >= 12) {
+            gpu_completes = [r exec:args length:n channel:ch stamp:cmd[2]];
+        } else if (op == 0x37 && n >= 12) {
+            /* macOS 13's driver: the same work with 24-byte resource entries ({ref, flags} and four more words)
+               before the 16-byte buffers. Put it in 0x43's shape: {task, resources, buffers, {ref, flags}..., buffers...}. */
+            uint32_t nres = args[1], nbuf = args[2];
+            if (12 + nres * 24ull + nbuf * 16ull <= n && nres < 65536 && nbuf < 65536) {
+                uint32_t len43 = 12 + nres * 8 + nbuf * 16, *a43 = malloc(len43);
+                if (a43) {
+                    a43[0] = args[0], a43[1] = nres, a43[2] = nbuf;
+                    for (uint32_t i = 0; i < nres; i++) a43[3 + i * 2] = args[3 + i * 6], a43[4 + i * 2] = args[4 + i * 6];
+                    memcpy(a43 + 3 + nres * 2, args + 3 + nres * 6, nbuf * 16ull);
+                    gpu_completes = [r exec:a43 length:len43 channel:ch stamp:cmd[2]];
+                    free(a43);
+                }
+            } else [r complain:[NSString stringWithFormat:@"command 0x37 of %u bytes: %u resources, %u buffers do not fit", n, nres, nbuf]];
+        } else if ((op == 0x25 || op == 0x28) && n >= 8) { /* {task, ref} or {task, tag, size, ref} */
+            uint32_t ref = op == 0x25 ? args[1] : (n >= 16 ? args[3] : 0);
+            task_table_remove(replay_task_table(r, args[0], NO), ref);
+        } else if (op == 0x35 || op == 0x3e) {
+            [r synchronize:args length:n];
+        } else if (op == 0x34) {
+            [r invalidate:args length:n];
+        } else if (op == 0x3f) {
+            /* "May be thrown away": Apple's host only marks it purgeable, and the bytes stay
+               until the system needs the memory. Here they just stay. */
+        } else if (op == 0x20 && n >= 4) {
+            /* Delete task: the id as every other command names it. Only define task (0x38) sends it shifted left with a
+               flag in bit 0 (Apple's host: -[PGFIFO CmdDeleteTask] passes p[0] to deleteTaskID: as it is). Shifted here,
+               an ended process kept its objects and the next one given its id got its functions wherever an object-list
+               entry read the same: a vertex function in a fragment slot, and the GPU driver died (issue 102). */
+            replay_task_delete(r, args[0]);
+        } else {
+            hv_pvg_lite_command(lite, cmd, len);
+            if (op == 8 && n >= 16) {
+                uint64_t shown = (uint64_t)args[3] << 32 | args[2];
+                if (r->tracing) fprintf(stderr, "trace: swap to %llu\n", shown);
+                cp_note_swap(r, shown, args, n);
+                [r present:shown];
+            }
+            if (op == 4) [r cursorGlyph:args length:n];
+            if (op == 5 && n >= 8) {
+                os_unfair_lock_lock(&r->screen_lock);
+                r->cursor_shown = args[1] & 1;
+                os_unfair_lock_unlock(&r->screen_lock);
+                static int cursor_log = -1;
+                if (cursor_log < 0) cursor_log = getenv("HV_PVG_CURSOR_LOG") != NULL;
+                if (cursor_log) fprintf(stderr, "pvgcursor show %u\n", args[1]);
+                [r drawCursor];
+            }
+        }
+    } @catch (NSException *x) {
+        r->exec_seq = 0;
+        [r complain:[NSString stringWithFormat:@"exception: %@", x.reason]];
+    }
+    if (!gpu_completes) [r finishChannel:ch stamp:cmd[2]];
+}
+
 void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *cmd, uint32_t len) {
     HvReplay *r = (__bridge HvReplay *)m;
     atomic_fetch_add(&r->queued, len + QUEUED_EACH);
     dispatch_async(r->worker, ^{
-        if (atomic_load(&r->stopping)) free(cmd);
-        else @autoreleasepool {
-            uint32_t op = cmd[0] & 0xffff, skip = (cmd[0] >> 16) * 8; /* the barriers come first */
-            const uint32_t *args = (const uint32_t *)((const uint8_t *)cmd + 12 + skip);
-            uint32_t n = len > 12 + skip ? len - 12 - skip : 0;
-            BOOL gpu_completes = NO;
-            @try {
-                if ((op == 0x43 || op == 0x45) && n >= 12) {
-                    gpu_completes = [r exec:args length:n channel:ch stamp:cmd[2]];
-                } else if (op == 0x37 && n >= 12) {
-                    /* macOS 13's driver: the same work with 24-byte resource entries ({ref, flags} and four more words)
-                       before the 16-byte buffers. Put it in 0x43's shape: {task, resources, buffers, {ref, flags}..., buffers...}. */
-                    uint32_t nres = args[1], nbuf = args[2];
-                    if (12 + nres * 24ull + nbuf * 16ull <= n && nres < 65536 && nbuf < 65536) {
-                        uint32_t len43 = 12 + nres * 8 + nbuf * 16, *a43 = malloc(len43);
-                        if (a43) {
-                            a43[0] = args[0], a43[1] = nres, a43[2] = nbuf;
-                            for (uint32_t i = 0; i < nres; i++) a43[3 + i * 2] = args[3 + i * 6], a43[4 + i * 2] = args[4 + i * 6];
-                            memcpy(a43 + 3 + nres * 2, args + 3 + nres * 6, nbuf * 16ull);
-                            gpu_completes = [r exec:a43 length:len43 channel:ch stamp:cmd[2]];
-                            free(a43);
-                        }
-                    } else [r complain:[NSString stringWithFormat:@"command 0x37 of %u bytes: %u resources, %u buffers do not fit", n, nres, nbuf]];
-                } else if ((op == 0x25 || op == 0x28) && n >= 8) { /* {task, ref} or {task, tag, size, ref} */
-                    uint32_t ref = op == 0x25 ? args[1] : (n >= 16 ? args[3] : 0);
-                    task_table_remove(replay_task_table(r, args[0], NO), ref);
-                } else if (op == 0x35 || op == 0x3e) {
-                    [r synchronize:args length:n];
-                } else if (op == 0x34) {
-                    [r invalidate:args length:n];
-                } else if (op == 0x3f) {
-                    /* "May be thrown away": Apple's host only marks it purgeable, and the bytes stay
-                       until the system needs the memory. Here they just stay. */
-                } else if (op == 0x20 && n >= 4) {
-                    /* Delete task: the id as every other command names it. Only define task (0x38) sends it shifted left with a
-                       flag in bit 0 (Apple's host: -[PGFIFO CmdDeleteTask] passes p[0] to deleteTaskID: as it is). Shifted here,
-                       an ended process kept its objects and the next one given its id got its functions wherever an object-list
-                       entry read the same: a vertex function in a fragment slot, and the GPU driver died (issue 102). */
-                    replay_task_delete(r, args[0]);
-                } else {
-                    hv_pvg_lite_command(lite, cmd, len);
-                    if (op == 8 && n >= 16) {
-                        uint64_t shown = (uint64_t)args[3] << 32 | args[2];
-                        if (r->tracing) fprintf(stderr, "trace: swap to %llu\n", shown);
-                        cp_note_swap(r, shown, args, n);
-                        [r present:shown];
-                    }
-                    if (op == 4) [r cursorGlyph:args length:n];
-                    if (op == 5 && n >= 8) {
-                        os_unfair_lock_lock(&r->screen_lock);
-                        r->cursor_shown = args[1] & 1;
-                        os_unfair_lock_unlock(&r->screen_lock);
-                        static int cursor_log = -1;
-                        if (cursor_log < 0) cursor_log = getenv("HV_PVG_CURSOR_LOG") != NULL;
-                        if (cursor_log) fprintf(stderr, "pvgcursor show %u\n", args[1]);
-                        [r drawCursor];
-                    }
-                }
-            } @catch (NSException *x) {
-                r->exec_seq = 0;
-                [r complain:[NSString stringWithFormat:@"exception: %@", x.reason]];
-            }
-            if (!gpu_completes) [r finishChannel:ch stamp:cmd[2]];
-            free(cmd);
+        if (!atomic_load(&r->stopping)) @autoreleasepool {
+            replay_one_cmd(r, lite, ch, cmd, len);
         }
+        free(cmd);
         atomic_fetch_sub(&r->queued, len + QUEUED_EACH);
+    });
+}
+
+void hv_pvg_metal_submit_batch(HvPvgMetal *m, HvPvgLite *lite, HvPvgBatchCmd *cmds, uint32_t count) {
+    HvReplay *r = (__bridge HvReplay *)m;
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < count; i++) total += cmds[i].len + QUEUED_EACH;
+    atomic_fetch_add(&r->queued, total);
+    dispatch_async(r->worker, ^{
+        if (!atomic_load(&r->stopping)) @autoreleasepool {
+            for (uint32_t i = 0; i < count; i++) {
+                if (atomic_load(&r->stopping)) break;
+                replay_one_cmd(r, lite, cmds[i].ch, cmds[i].cmd, cmds[i].len);
+            }
+        }
+        for (uint32_t i = 0; i < count; i++) free(cmds[i].cmd);
+        free(cmds);
+        atomic_fetch_sub(&r->queued, total);
     });
 }
 

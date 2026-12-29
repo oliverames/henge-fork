@@ -34,6 +34,7 @@
 #include <unistd.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <os/lock.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include "pvg_lite.h"
 #include <mach/mach_time.h>
@@ -111,6 +112,7 @@ struct HvPvgLite {
     uint32_t base_hz;        /* configured display refresh rate (HV_HZ, default 60) */
     _Atomic int thermal_hz_div; /* 1 = full rate, >1 = thermal swap/vblank cadence divider */
     _Atomic uint64_t next_swap_tick; /* earliest 24 MHz host tick for next paced swap */
+    pthread_mutex_t pvg_mu; /* recursive self-lock decoupling PVG MMIO from global m->dev_mu */
 };
 
 /* What the guest's GetDeviceInfo asks for: key, value pairs, as the framework
@@ -788,14 +790,30 @@ void hv_pvg_lite_command(HvPvgLite *p, const uint32_t *cmd, uint32_t len) {
 
 /* The Metal side, made the first time the guest's GPU work needs it. */
 static void ensure_metal(HvPvgLite *p) {
+    if (__builtin_expect(__atomic_load_n(&p->metal_tried, __ATOMIC_ACQUIRE), 1)) return;
     os_unfair_lock_lock(&p->layer_lock);
     if (!p->metal_tried) {
-        p->metal_tried = 1;
         HvPvgMetal *metal = getenv("HV_PVG_NO_METAL") ? NULL : hv_pvg_metal_create(p);
         if (metal && p->layer_set) hv_pvg_metal_set_layer(metal, (void *)p->layer);
         atomic_store_explicit(&p->metal, metal, memory_order_release);
+        __atomic_store_n(&p->metal_tried, 1, __ATOMIC_RELEASE);
     }
     os_unfair_lock_unlock(&p->layer_lock);
+}
+
+static void flush_batch(HvPvgLite *p, HvPvgBatchCmd **batch, uint32_t *nbatch, uint32_t *cap) {
+    uint32_t n = *nbatch;
+    if (!n) return;
+    HvPvgBatchCmd *b = *batch;
+    *batch = NULL;
+    *nbatch = 0;
+    *cap = 0;
+    if (n == 1) {
+        hv_pvg_metal_submit(p->metal, p, b[0].ch, b[0].cmd, b[0].len);
+        free(b);
+    } else {
+        hv_pvg_metal_submit_batch(p->metal, p, b, n);
+    }
 }
 
 static void do_channel(HvPvgLite *p, uint32_t ch) {
@@ -812,6 +830,9 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
     p->draining |= 1u << ch;
     uint32_t size = pages << 14, wr = __atomic_load_n(&rec[0], __ATOMIC_ACQUIRE), rd = rec[1], last = 0;
     int any = 0;
+    HvPvgBatchCmd *batch = NULL;
+    uint32_t nbatch = 0, bcap = 0;
+    uint64_t batch_queued = 0;
     while (rd != wr) {
         uint32_t hdr[3];
         for (int i = 0; i < 3; i++) {
@@ -844,6 +865,9 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
             if (b[0] && b[0] < MAX_CHANNELS && b[0] != ch) {
                 p->barriers++;
                 if ((int32_t)(p->submitted[b[0]] - b[1]) < 0) {
+                    /* Flush our own batch before draining the dependency channel so FIFO order stays exact. */
+                    flush_batch(p, &batch, &nbatch, &bcap);
+                    batch_queued = 0;
                     p->barrier_drains++;
                     do_channel(p, b[0]);
                 }
@@ -879,7 +903,7 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
         uint32_t *copy = NULL;
         if (p->metal) {
             /* Too much waiting there, or no memory for more: the rest stays in the ring for a later poll. */
-            uint64_t queued = hv_pvg_metal_queued(p->metal);
+            uint64_t queued = hv_pvg_metal_queued(p->metal) + batch_queued;
             if ((queued && queued + hdr[1] > QUEUED_MOST) || !(copy = malloc(hdr[1]))) {
                 p->chan_pending |= 1u << ch;
                 break;
@@ -891,12 +915,33 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
         channel_command(p, table, size, rd, hdr);
         p->submitted[ch] = hdr[2];
         if (copy) {
-            hv_pvg_metal_submit(p->metal, p, ch, copy, hdr[1]);
+            if (nbatch == bcap) {
+                uint32_t next_cap = bcap ? bcap * 2 : 16;
+                HvPvgBatchCmd *nb = realloc(batch, next_cap * sizeof *nb);
+                if (nb) {
+                    batch = nb;
+                    bcap = next_cap;
+                } else {
+                    flush_batch(p, &batch, &nbatch, &bcap);
+                    batch_queued = 0;
+                    hv_pvg_metal_submit(p->metal, p, ch, copy, hdr[1]);
+                    copy = NULL;
+                }
+            }
+            if (copy) {
+                batch[nbatch++] = (HvPvgBatchCmd){.ch = ch, .len = hdr[1], .cmd = copy};
+                batch_queued += hdr[1] + 256ull;
+                if (nbatch >= 64) {
+                    flush_batch(p, &batch, &nbatch, &bcap);
+                    batch_queued = 0;
+                }
+            }
         } else {
             last = hdr[2], any = 1;
         }
         rd += hdr[1];
     }
+    flush_batch(p, &batch, &nbatch, &bcap);
     __atomic_store_n(&rec[1], rd, __ATOMIC_RELEASE);
     p->draining &= ~(1u << ch);
     if (any) {
@@ -991,6 +1036,7 @@ static void vblank(HvPvgLite *p) {
 
 void hv_pvg_lite_poll(HvPvgLite *p) {
     if (!p) return;
+    pthread_mutex_lock(&p->pvg_mu);
     vblank(p);
     display_follow(p);
     if (p->iosfc_pending) do_mapper(p);
@@ -1001,11 +1047,13 @@ void hv_pvg_lite_poll(HvPvgLite *p) {
             if (chans & (1u << ch)) do_channel(p, ch);
         if (__atomic_load_n(&p->status, __ATOMIC_ACQUIRE)) hv_gicv3_pend(p->gic, p->gfx_irq);
     }
+    pthread_mutex_unlock(&p->pvg_mu);
 }
 
 static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {
     HvPvgLite *p = opaque;
     uint64_t v = 0;
+    pthread_mutex_lock(&p->pvg_mu);
     switch (off) {
     case 0x100c:
         do_root(p); /* the driver spins on this waiting for ring space */
@@ -1017,7 +1065,7 @@ static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {
     case 0x122c: v = 1; break;
     case 0x1234: {
         uint64_t cur = atomic_load(&display_size);
-        int ext = p->external || (cur >> 32) >= 2560 || (getenv("HV_PVG_EXTERNAL") && atoi(getenv("HV_PVG_EXTERNAL")));
+        int ext = p->external || (cur >> 32) >= 2560;
         v = ext ? 0 : 1;
         break; /* port 0 built in (1) vs external (0) */
     }
@@ -1029,6 +1077,7 @@ static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {
         if (off >= 0x1000 && off < 0x2000) v = p->regs[(off - 0x1000) / 4];
         break;
     }
+    pthread_mutex_unlock(&p->pvg_mu);
     (void)size;
     return v;
 }
@@ -1036,6 +1085,7 @@ static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {
 static void gfx_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvPvgLite *p = opaque;
     (void)size;
+    pthread_mutex_lock(&p->pvg_mu);
     if (off >= 0x1000 && off < 0x2000) p->regs[(off - 0x1000) / 4] = (uint32_t)v;
     /* Doorbells are answered here, on the CPU that rang: no waiting for CPU 0 to come by. */
     if (off == 0x1008) {
@@ -1053,26 +1103,38 @@ static void gfx_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     } else if (p->log && off != 0x1020) {
         fprintf(stderr, "hengevm: pvg-lite: write +%llx = %llx\n", (unsigned long long)off, (unsigned long long)v);
     }
-    if (off == 0x1220 && p->metal) hv_pvg_metal_cursor_moved(p->metal); /* the display's doorbell: the pointer moved */
+    HvPvgMetal *metal = (off == 0x1220) ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL;
+    pthread_mutex_unlock(&p->pvg_mu);
+    if (metal) hv_pvg_metal_cursor_moved(metal); /* the display's doorbell: the pointer moved */
 }
 
 static uint64_t iosfc_read(void *opaque, uint64_t off, unsigned size) {
     HvPvgLite *p = opaque;
     (void)size;
     if (off == 0x1028) return 1;
-    return off >= 0x1000 && off < 0x1040 ? p->io_regs[(off - 0x1000) / 8] : 0;
+    pthread_mutex_lock(&p->pvg_mu);
+    uint64_t v = off >= 0x1000 && off < 0x1040 ? p->io_regs[(off - 0x1000) / 8] : 0;
+    pthread_mutex_unlock(&p->pvg_mu);
+    return v;
 }
 
 static void iosfc_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvPvgLite *p = opaque;
     (void)size;
+    pthread_mutex_lock(&p->pvg_mu);
     if (off >= 0x1000 && off < 0x1040) p->io_regs[(off - 0x1000) / 8] = v;
     if (off == 0x1018) do_mapper(p);
+    pthread_mutex_unlock(&p->pvg_mu);
 }
 
 HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_t iosfc_pa, int gfx_irq, int iosfc_irq) {
     HvPvgLite *p = calloc(1, sizeof *p);
     p->layer_lock = OS_UNFAIR_LOCK_INIT;
+    pthread_mutexattr_t pa;
+    pthread_mutexattr_init(&pa);
+    pthread_mutexattr_settype(&pa, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&p->pvg_mu, &pa);
+    pthread_mutexattr_destroy(&pa);
     atomic_init(&p->metal, NULL);
     p->m = m;
     p->gic = gic;
@@ -1085,7 +1147,9 @@ HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_
     atomic_init(&p->thermal_hz_div, 1);
     atomic_init(&p->next_swap_tick, 0);
     hv_machine_add_mmio(m, gfx_pa, 0x10000, p, gfx_read, gfx_write, "gfx");
+    m->mmio[m->nmmio - 1].self_locked = 1;
     hv_machine_add_mmio(m, iosfc_pa, 0x10000, p, iosfc_read, iosfc_write, "iosurface");
+    m->mmio[m->nmmio - 1].self_locked = 1;
     return p;
 }
 
@@ -1093,6 +1157,7 @@ void hv_pvg_lite_destroy(HvPvgLite *p) {
     if (!p) return;
     hv_pvg_metal_destroy(atomic_exchange(&p->metal, NULL));
     if (p->layer) CFRelease(p->layer);
+    pthread_mutex_destroy(&p->pvg_mu);
     free(p);
 }
 

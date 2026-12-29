@@ -22,7 +22,14 @@ int hv_pvg_lite_frame(HvPvgLite *p, const uint8_t **pixels, uint32_t *width, uin
 typedef struct HvPvgMetal HvPvgMetal;
 HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite);
 void hv_pvg_metal_destroy(HvPvgMetal *m);
+typedef struct HvPvgBatchCmd {
+    uint32_t ch, len;
+    uint32_t *cmd;
+} HvPvgBatchCmd;
+
 void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t channel, uint32_t *command, uint32_t length);
+/* Ownership of the heap-allocated cmds[0..count-1] array and each entry's cmd transfers to Metal. */
+void hv_pvg_metal_submit_batch(HvPvgMetal *m, HvPvgLite *lite, HvPvgBatchCmd *cmds, uint32_t count);
 /* Bytes of commands and unmaps handed over and not yet done with, their bookkeeping counted in. */
 uint64_t hv_pvg_metal_queued(HvPvgMetal *m);
 int hv_pvg_metal_snapshot(HvPvgMetal *m, uint8_t *bgra, uint32_t width, uint32_t height);
