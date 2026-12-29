@@ -2047,8 +2047,13 @@ HV_PRESERVE_MOST int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
             return 0x100 | (int)(w.fsc & 0x3fu) | (w.s1ptw ? 0x40 : 0);
         return 1;
     }
-    if (!el && !w.x && cpu->win2_tag == ~0ull && va >= (1ull << 36) && hv_window_win2_shift())
-        hv_window_note_hi_refill(cpu, va);
+    if (!el && !w.x && va >= (1ull << 36)) {
+        int w2s = hv_window_win2_shift();
+        if (w2s) {
+            uint64_t b = va >> w2s;
+            if (b != cpu->win2_tag && b != cpu->win2b_tag) hv_window_note_hi_refill(cpu, va);
+        }
+    }
     if (!el && va - 0x180000000ull < (8ull << 30) && hv_window_enabled() == 2)
         hv_swin_note_refill(cpu, va, w.w);
     if (el == 1 && ((va >> 55) & 1) && !w.el0_acc && cpu->kwin_tag == ~0ull && hv_kwindow_shift())

@@ -1678,7 +1678,7 @@ static int try_unroll_back_branch(Emit *e, uint32_t bare, uint64_t target, uint6
                 cold_on(e);
                 int w2s = hv_window_win2_shift();
                 int use_sw = (win_bits == 2 && !sop.store);
-                uint32_t sw_m1 = ~0u, sw_m2 = ~0u, w2_miss = ~0u;
+                uint32_t sw_m1 = ~0u, sw_m2 = ~0u, w2_miss = ~0u, w2b_miss = ~0u;
                 if (use_sw) {
                     plink(e, w1_miss, 0, e->n, 1);
                     put_swin_mask_check(e, sop.rn, &sw_m1, &sw_m2);
@@ -1698,13 +1698,22 @@ static int try_unroll_back_branch(Emit *e, uint32_t bare, uint64_t target, uint6
                     put(e, ADD_LSL(15, sop.rn, 7, 0));
                     put(e, B_OP);
                     plink(e, e->n - 1, 1, pin_join, 0);
+                    uint32_t cw2b = e->n;
+                    plink(e, w2_miss, 1, cw2b, 1);
+                    put(e, LDP_X(15, 7, HV_HOST_CPU, HV_CPU_WIN2B_TAG));
+                    put(e, EOR_LSR(15, 15, sop.rn, w2s));
+                    w2b_miss = e->n;
+                    put(e, CBNZ_X(15));
+                    put(e, ADD_LSL(15, sop.rn, 7, 0));
+                    put(e, B_OP);
+                    plink(e, e->n - 1, 1, pin_join, 0);
                 }
                 uint32_t cold_fb = e->n;
                 if (use_sw) {
                     if (!w2s) plink(e, sw_m1, 1, cold_fb, 1);
                     plink(e, sw_m2, 1, cold_fb, 1);
                 }
-                if (w2s) plink(e, w2_miss, 1, cold_fb, 1);
+                if (w2s) plink(e, w2b_miss, 1, cold_fb, 1);
                 if (!use_sw && !w2s) plink(e, w1_miss, 0, cold_fb, 1);
                 for (uint32_t u = 0; u < sextra; u++) e->wft[swft[u]].cold_at = (uint16_t)cold_fb;
                 put(e, B_OP);
