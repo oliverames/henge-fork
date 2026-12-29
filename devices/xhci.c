@@ -548,6 +548,10 @@ static void run_ep_in(HvXhci *x, int slot) {
     int dci = -1;
     for (int d = 2; d < HV_XHCI_EPS; d++) if (s->ep_running[d]) { dci = d; break; }
     if (s->dev < 0 || dci < 0) return;
+    /* Fast lockless check: avoid 3x x->mu locks on every CPU-0 tick when no HID input is queued. */
+    if (s->dev == 0 && __atomic_load_n(&x->rhead, __ATOMIC_RELAXED) == __atomic_load_n(&x->rtail, __ATOMIC_ACQUIRE)) return;
+    if (s->dev == 2 && __atomic_load_n(&x->ms_rhead, __ATOMIC_RELAXED) == __atomic_load_n(&x->ms_rtail, __ATOMIC_ACQUIRE)) return;
+    if (s->dev == 3 && __atomic_load_n(&x->tp_rhead, __ATOMIC_RELAXED) == __atomic_load_n(&x->tp_rtail, __ATOMIC_ACQUIRE)) return;
     HvXhciRing *r = &s->ep[dci];
     uint32_t trb[4];
     uint64_t at;

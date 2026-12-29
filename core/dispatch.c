@@ -980,7 +980,7 @@ static int wait_for_interrupt(HvCpu *cpu) {
     if (p->irq_line || p->fiq_line) return 0;
     if (!m->tick) return -1; /* nothing could ever wake us */
     uint64_t now = mach_absolute_time();
-    uint64_t max_wait = cpu->index == 0 ? 240000ull : 6000000ull; /* 10 ms on CPU 0 (device poll); 250 ms on secondaries */
+    uint64_t max_wait = cpu->index == 0 ? 1000000ull : 6000000ull; /* ~42 ms on CPU 0 (device fallback); 250 ms on secondaries */
     uint64_t wait_ticks = deadline && deadline > now ? deadline - now : max_wait; /* the counter runs at 24 MHz */
     if (wait_ticks > max_wait) wait_ticks = max_wait;
     uint64_t t0 = mach_absolute_time();

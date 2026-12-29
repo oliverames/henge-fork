@@ -136,7 +136,8 @@ typedef struct HvSharedWindow {
     uint64_t gen;                            /* incremented whenever a new chunk activates or swin resets */
     uint64_t shared_attrs;
     uint64_t live_chunks[4];                 /* 256-bit mask of chunks with chunk_pages[c] > 0 */
-    uint64_t confirmed[4];                   /* 256-bit mask of L2 chunks verified across >=2 real TTBR0s */
+    uint64_t confirmed[4];                   /* 256-bit mask of pure-RO L2 chunks verified across >=2 real TTBR0s */
+    uint64_t rw_chunks[4];                   /* 256-bit blacklist of chunks containing any writable EL0 page */
     uint16_t chunk_pages[WIN_SHARED_CHUNKS]; /* live mapped page count per 32 MB L2 chunk */
     uint64_t seed_ttbr0[WIN_SHARED_CHUNKS];  /* first real TTBR0 base PA observed per chunk */
     uint64_t shared_l2[WIN_SHARED_CHUNKS];   /* canonical L2 descriptor per chunk */
@@ -255,6 +256,15 @@ static void kwin_free(HvMachine *m) {
 
 static inline void sync_cpu_swin(HvCpu *cpu, const HvSharedWindow *sw, int real) {
     uint64_t val = (sw && sw->base) ? (real ? ((uint64_t)(uintptr_t)sw->base - sw->va_lo) : HV_WINDOW_DUMMY_BASE) : 0;
+    if (sw && sw->base && real) {
+        for (int k = 0; k < 4; k++) {
+            uint64_t msk = __atomic_load_n(&sw->confirmed[k], __ATOMIC_ACQUIRE) &
+                           ~__atomic_load_n(&sw->rw_chunks[k], __ATOMIC_ACQUIRE);
+            __atomic_store_n(&cpu->swin_mask[k], msk, __ATOMIC_RELEASE);
+        }
+    } else {
+        for (int k = 0; k < 4; k++) __atomic_store_n(&cpu->swin_mask[k], 0, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&cpu->swin_base, val, __ATOMIC_SEQ_CST);
 }
 
@@ -363,7 +373,7 @@ static void sw_unmap_range(const HvSharedWindow *sw, uint64_t va, uint64_t len) 
     mmap(sw->base + (va - sw->va_lo), (size_t)len, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
 }
 
-static void sw_drop_all_locked(HvSharedWindow *sw) {
+static void sw_drop_all_locked(HvSharedWindow *sw, HvMachine *m) {
     if (sw->n) {
         if (sw->n <= 64) {
             uint64_t min_p = ~0ull, max_p = 0;
@@ -383,25 +393,162 @@ static void sw_drop_all_locked(HvSharedWindow *sw) {
         sw->evict_cursor = 0;
     }
     sw->shared_attrs = 0;
-    for (int i = 0; i < 4; i++) sw->confirmed[i] = 0, sw->live_chunks[i] = 0;
+    for (int i = 0; i < 4; i++) sw->confirmed[i] = 0, sw->live_chunks[i] = 0, sw->rw_chunks[i] = 0;
     for (uint32_t c = 0; c < WIN_SHARED_CHUNKS; c++)
         sw->seed_ttbr0[c] = 0, sw->shared_l2[c] = 0, sw->chunk_pages[c] = 0;
     __atomic_store_n(&sw->gen, sw->gen + 1, __ATOMIC_SEQ_CST);
+    if (m) {
+        for (int c = 0; c < m->ncpus; c++) {
+            if (!m->cpus[c]) continue;
+            for (int k = 0; k < 4; k++) __atomic_store_n(&m->cpus[c]->swin_mask[k], 0, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+static void sw_blacklist_chunk_locked(HvSharedWindow *sw, HvMachine *m, uint32_t ch) {
+    uint64_t bit = 1ull << (ch & 63u);
+    sw->rw_chunks[ch >> 6] |= bit;
+    sw->confirmed[ch >> 6] &= ~bit;
+    if (sw->chunk_pages[ch]) {
+        uint64_t lo = sw->va_lo + ((uint64_t)ch << 25);
+        uint64_t hi = lo + L2_REGION_BYTES;
+        if (hi > sw->va_hi) hi = sw->va_hi;
+        uint64_t min_p = hi, max_p = lo;
+        uint32_t dropped = 0;
+        for (uint32_t k = 0; k < sw->n;) {
+            uint32_t idx = sw->live[k];
+            uint64_t p = sw->slot[idx].va;
+            if (p >= lo && p < hi) {
+                if (p < min_p) min_p = p;
+                if (p + WPAGE > max_p) max_p = p + WPAGE;
+                dropped++;
+                sw_erase(sw, idx);
+                continue;
+            }
+            k++;
+        }
+        if (dropped > 0 && max_p > min_p) sw_unmap_range(sw, min_p, max_p - min_p);
+    }
+    sw->live_chunks[ch >> 6] &= ~bit;
+    __atomic_store_n(&sw->gen, sw->gen + 1, __ATOMIC_SEQ_CST);
+    if (m) {
+        for (int c = 0; c < m->ncpus; c++)
+            if (m->cpus[c]) __atomic_fetch_and(&m->cpus[c]->swin_mask[ch >> 6], ~bit, __ATOMIC_RELEASE);
+    }
+}
+
+/* Zero-SIGBUS discovery and RW-chunk blacklisting for HV_EL0_WINDOW=2 (called from hv_tlb_refill).
+   Confirms 32 MB shared chunks only when >=2 real TTBR0s share the exact L2 descriptor AND every
+   valid EL0 leaf in that L3 page is strictly read-only, eliminating __DATA_DIRTY fallback storms. */
+HV_PRESERVE_MOST void hv_swin_note_refill(HvCpu *cpu, uint64_t va, int writable) {
+    HvMachine *m = cpu ? cpu->m : NULL;
+    HvSharedWindow *sw = m ? m->swin : NULL;
+    if (!sw || !sw->base || va < sw->va_lo || va >= sw->va_hi) return;
+    uint32_t ch = (uint32_t)((va - sw->va_lo) >> 25);
+    if (ch >= WIN_SHARED_CHUNKS) return;
+    uint64_t bit = 1ull << (ch & 63u);
+    if (writable) {
+        if (__atomic_load_n(&sw->rw_chunks[ch >> 6], __ATOMIC_RELAXED) & bit) return;
+        spin_lock(&sw->lock);
+        if (!(sw->rw_chunks[ch >> 6] & bit)) sw_blacklist_chunk_locked(sw, m, ch);
+        spin_unlock(&sw->lock);
+        return;
+    }
+    if (__atomic_load_n(&sw->rw_chunks[ch >> 6], __ATOMIC_RELAXED) & bit) return;
+    if (__atomic_load_n(&cpu->swin_mask[ch >> 6], __ATOMIC_RELAXED) & bit) return;
+    uint64_t sb = __atomic_load_n(&cpu->swin_base, __ATOMIC_ACQUIRE);
+    if (!sb || sb == HV_WINDOW_DUMMY_BASE) return;
+    uint64_t tbase = cpu->ttbr0_el1 & 0x0000ffffffffffffull;
+    if (!tbase) return;
+    uint64_t la = 0, ld = 0;
+    if (!hv_mmu_read_user_l2_desc(cpu, cpu->ttbr0_el1, WIN_SHARED_LO, ch, &la, &ld)) return;
+    spin_lock(&sw->lock);
+    if (sw->rw_chunks[ch >> 6] & bit) {
+        spin_unlock(&sw->lock);
+        return;
+    }
+    if (sw->confirmed[ch >> 6] & bit) {
+        if (la == sw->shared_attrs && ld == sw->shared_l2[ch]) {
+            __atomic_fetch_or(&cpu->swin_mask[ch >> 6], bit, __ATOMIC_RELEASE);
+        } else {
+            sync_cpu_swin(cpu, sw, 0);
+            HvWindow *cw = cpu->pc_state ? __atomic_load_n(&cpu->pc_state->win, __ATOMIC_ACQUIRE) : NULL;
+            if (cw) cw->swin_eligible = 0, cw->swin_ok_gen = 0;
+        }
+        spin_unlock(&sw->lock);
+        return;
+    }
+    if (sw->seed_ttbr0[ch] == 0) {
+        if (!sw->shared_attrs) sw->shared_attrs = la;
+        if (la == sw->shared_attrs) {
+            sw->seed_ttbr0[ch] = tbase;
+            sw->shared_l2[ch] = ld;
+        }
+    } else if (sw->seed_ttbr0[ch] != tbase && sw->shared_l2[ch] == ld && sw->shared_attrs == la) {
+        /* Scan the single 16 KB L3 table (2048 entries) once: reject mixed RO/RW chunks up front. */
+        int ap_table = 0, uxn_table = 0;
+        const uint64_t *l3_host = hv_mmu_el0_l3_table(cpu, va, &ap_table, &uxn_table);
+        int has_rw = 0;
+        if (!l3_host) {
+            has_rw = 1;
+        } else if (!(ap_table & 2)) {
+            for (uint32_t i = 0; i < 2048u; i++) {
+                uint64_t d = __atomic_load_n(&l3_host[i], __ATOMIC_RELAXED);
+                if ((d & 3ull) != 3ull) continue;
+                int ap = (int)((d >> 6) & 3u);
+                if (((ap & 1) && !(ap_table & 1)) && !(ap & 2)) {
+                    has_rw = 1;
+                    break;
+                }
+            }
+        }
+        if (has_rw) {
+            sw_blacklist_chunk_locked(sw, m, ch);
+        } else {
+            sw->confirmed[ch >> 6] |= bit;
+            __atomic_fetch_or(&cpu->swin_mask[ch >> 6], bit, __ATOMIC_RELEASE);
+        }
+    }
+    spin_unlock(&sw->lock);
+}
+
+static void sort_u64(uint64_t *a, uint32_t n) {
+    /* In-place shellsort (Ciura gaps): zero recursion, zero libc qsort callback overhead, ~8 KB stack max. */
+    static const uint16_t gaps[] = {701, 301, 132, 57, 23, 10, 4, 1};
+    for (unsigned g = 0; g < sizeof gaps / sizeof gaps[0]; g++) {
+        uint32_t gap = gaps[g];
+        for (uint32_t i = gap; i < n; i++) {
+            uint64_t v = a[i];
+            uint32_t j = i;
+            while (j >= gap && a[j - gap] > v) {
+                a[j] = a[j - gap];
+                j -= gap;
+            }
+            a[j] = v;
+        }
+    }
 }
 
 static void sw_evict_some_locked(HvSharedWindow *sw, uint32_t count) {
     if (!sw->n) return;
     if (count >= sw->n) {
-        sw_drop_all_locked(sw);
+        sw_drop_all_locked(sw, NULL);
         return;
     }
-    uint64_t run_lo = 0, run_hi = 0;
+    uint64_t vas[EVICT_BATCH];
+    if (count > EVICT_BATCH) count = EVICT_BATCH;
+    uint32_t nv = 0;
     for (uint32_t evicted = 0; evicted < count && sw->n > 0; evicted++) {
         if (sw->evict_cursor >= sw->n) sw->evict_cursor = 0;
         uint32_t idx = sw->live[sw->evict_cursor];
-        uint64_t va = sw->slot[idx].va;
+        vas[nv++] = sw->slot[idx].va;
         sw_erase(sw, idx);
         sw->evict_cursor++;
+    }
+    sort_u64(vas, nv);
+    uint64_t run_lo = 0, run_hi = 0;
+    for (uint32_t k = 0; k < nv; k++) {
+        uint64_t va = vas[k];
         if (run_hi && va == run_hi) {
             run_hi += WPAGE;
         } else {
@@ -413,16 +560,26 @@ static void sw_evict_some_locked(HvSharedWindow *sw, uint32_t count) {
     if (run_hi) sw_unmap_range(sw, run_lo, run_hi - run_lo);
 }
 
-static void sw_drop_range(HvSharedWindow *sw, uint64_t va_masked, uint64_t len) {
-    if (!sw || !len || va_masked >= sw->va_hi) return;
+static uint32_t sw_drop_range(HvSharedWindow *sw, uint64_t va_masked, uint64_t len, int *hits_l2_out) {
+    if (hits_l2_out) *hits_l2_out = 0;
+    if (!sw || !len || va_masked >= sw->va_hi) return 0;
     uint64_t end = len >= sw->va_hi - va_masked ? sw->va_hi : va_masked + len;
-    if (end <= sw->va_lo) return;
+    if (end <= sw->va_lo) return 0;
     uint64_t first = (va_masked > sw->va_lo ? va_masked : sw->va_lo) & ~(WPAGE - 1);
     uint64_t end_pg = (end + WPAGE - 1) & ~(WPAGE - 1);
     if (end_pg > sw->va_hi || end_pg < first) end_pg = sw->va_hi;
+    uint32_t dropped = 0;
+    int hits_l2 = 0;
     spin_lock(&sw->lock);
+    uint32_t c0 = (uint32_t)((first - sw->va_lo) >> 25);
+    uint32_t c1 = (uint32_t)(((end_pg - 1u) - sw->va_lo) >> 25);
+    for (uint32_t c = c0; c <= c1 && c < WIN_SHARED_CHUNKS; c++) {
+        if (((sw->confirmed[c >> 6] | sw->live_chunks[c >> 6]) >> (c & 63)) & 1u) {
+            hits_l2 = 1;
+            break;
+        }
+    }
     if (sw->n) {
-        uint32_t dropped = 0;
         uint64_t min_p = end_pg, max_p = first;
         if (((end_pg - first) >> HV_TLB_PAGE_BITS) > sw->n) {
             for (uint32_t k = 0; k < sw->n;) {
@@ -450,6 +607,8 @@ static void sw_drop_range(HvSharedWindow *sw, uint64_t va_masked, uint64_t len) 
         if (dropped > 0 && max_p > min_p) sw_unmap_range(sw, min_p, max_p - min_p);
     }
     spin_unlock(&sw->lock);
+    if (hits_l2_out) *hits_l2_out = hits_l2;
+    return dropped;
 }
 
 static int sw_try_drop_fast(HvSharedWindow *sw, uint64_t lo, uint64_t len) {
@@ -567,24 +726,31 @@ static void drop_all_locked(HvWindow *w) {
     for (int k = 0; k < 4; k++) w->shared_mask[k] = 0;
 }
 
-/* Partial clock eviction: sweep count entries from evict_cursor, coalescing adjacent ascending VA runs
-   into single PROT_NONE mmap calls instead of wiping all 32K mapped pages. */
+/* Partial clock eviction: sweep count entries from evict_cursor, sort VAs on stack, and coalesce
+   contiguous runs into single PROT_NONE mmap calls instead of issuing ~1000 individual syscalls. */
 static void evict_some_locked(HvWindow *w, uint32_t count) {
     if (!w->n) return;
     if (count >= w->n) {
         drop_all_locked(w);
         return;
     }
-    uint64_t run_lo = 0, run_hi = 0;
-    int run_w2 = 0;
+    uint64_t vas[EVICT_BATCH];
+    if (count > EVICT_BATCH) count = EVICT_BATCH;
+    uint32_t nv = 0;
     for (uint32_t evicted = 0; evicted < count && w->n > 0; evicted++) {
         if (w->evict_cursor >= w->n) w->evict_cursor = 0;
         uint32_t idx = w->live[w->evict_cursor];
-        uint64_t va = w->slot[idx].va;
-        int is_w2 = va_in_win2(w, va);
+        vas[nv++] = w->slot[idx].va;
         erase(w, idx);
-        /* erase() moved live[w->n] into live[evict_cursor]; stepping past it sweeps oldest entries and merges runs. */
+        /* erase() moved live[w->n] into live[evict_cursor]; stepping past it sweeps oldest entries. */
         w->evict_cursor++;
+    }
+    sort_u64(vas, nv);
+    uint64_t run_lo = 0, run_hi = 0;
+    int run_w2 = 0;
+    for (uint32_t k = 0; k < nv; k++) {
+        uint64_t va = vas[k];
+        int is_w2 = va_in_win2(w, va);
         if (run_hi && va == run_hi && is_w2 == run_w2) {
             run_hi += WPAGE;
         } else {
@@ -1061,13 +1227,20 @@ static void kw_evict_some_locked(HvKernelWindow *kw, uint32_t count) {
         kw_drop_all_locked(kw);
         return;
     }
-    uint64_t run_lo = 0, run_hi = 0;
+    uint64_t vas[EVICT_BATCH];
+    if (count > EVICT_BATCH) count = EVICT_BATCH;
+    uint32_t nv = 0;
     for (uint32_t evicted = 0; evicted < count && kw->n > 0; evicted++) {
         if (kw->evict_cursor >= kw->n) kw->evict_cursor = 0;
         uint32_t idx = kw->live[kw->evict_cursor];
-        uint64_t va = kw->slot[idx].va;
+        vas[nv++] = kw->slot[idx].va;
         kw_erase(kw, idx);
         kw->evict_cursor++;
+    }
+    sort_u64(vas, nv);
+    uint64_t run_lo = 0, run_hi = 0;
+    for (uint32_t k = 0; k < nv; k++) {
+        uint64_t va = vas[k];
         if (run_hi && va == run_hi) {
             run_hi += WPAGE;
         } else {
@@ -1466,7 +1639,7 @@ void hv_window_drop_all(HvCpu *cpu) {
     HvMachine *m = cpu ? cpu->m : NULL;
     if (m && m->swin) {
         spin_lock(&m->swin->lock);
-        sw_drop_all_locked(m->swin);
+        sw_drop_all_locked(m->swin, m);
         spin_unlock(&m->swin->lock);
     }
     HvWindowPool *pool = m ? m->win_pool : NULL;
@@ -1562,8 +1735,9 @@ void hv_window_drop_range_asid(HvCpu *cpu, uint64_t va, uint64_t len, int asid) 
     if (m->swin) {
         uint64_t s_end = len >= m->swin->va_hi - va_masked ? m->swin->va_hi : va_masked + len;
         if (va_masked < m->swin->va_hi && s_end > m->swin->va_lo) {
-            sw_drop_range(m->swin, va_masked, len);
-            if (asid < 0 || (int)(cpu->ttbr0_el1 >> 48) == asid) {
+            int hits_l2 = 0;
+            uint32_t dropped = sw_drop_range(m->swin, va_masked, len, &hits_l2);
+            if ((dropped > 0 || hits_l2) && (asid < 0 || (int)(cpu->ttbr0_el1 >> 48) == asid)) {
                 sync_cpu_swin(cpu, m->swin, 0);
                 HvWindow *cw = cpu->pc_state ? __atomic_load_n(&cpu->pc_state->win, __ATOMIC_ACQUIRE) : NULL;
                 if (cw) cw->swin_ok_gen = 0;
@@ -1595,8 +1769,9 @@ void hv_window_drop_range_cpu(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
         uint64_t va_m = va & 0x00ffffffffffffffull;
         uint64_t s_end = len >= cpu->m->swin->va_hi - va_m ? cpu->m->swin->va_hi : va_m + len;
         if (va_m < cpu->m->swin->va_hi && s_end > cpu->m->swin->va_lo) {
-            sw_drop_range(cpu->m->swin, va_m, len);
-            if (asid < 0 || (int)(cpu->ttbr0_el1 >> 48) == asid) {
+            int hits_l2 = 0;
+            uint32_t dropped = sw_drop_range(cpu->m->swin, va_m, len, &hits_l2);
+            if ((dropped > 0 || hits_l2) && (asid < 0 || (int)(cpu->ttbr0_el1 >> 48) == asid)) {
                 sync_cpu_swin(cpu, cpu->m->swin, 0);
                 HvWindow *cw = cpu->pc_state ? __atomic_load_n(&cpu->pc_state->win, __ATOMIC_ACQUIRE) : NULL;
                 if (cw) cw->swin_ok_gen = 0;
@@ -1922,7 +2097,11 @@ static int swin_signal(HvMachine *m, HvCpu *cpu, HvSharedWindow *sw, uint64_t ad
     uint64_t tag = e->tag;
     int r_ok = hv_tlb_is_r(tag) && hv_tlb_tag_va(tag) == va;
     int w_ok = hv_tlb_is_rw(tag) && hv_tlb_tag_va(tag) == va;
-    if (in_win && r_ok && !w_ok && ch < WIN_SHARED_CHUNKS) {
+    if (in_win && w_ok && ch < WIN_SHARED_CHUNKS) {
+        /* Chunk now holds a writable page (e.g. mprotect RW): blacklist it immediately to stop future faults. */
+        sw_blacklist_chunk_locked(sw, m, ch);
+    } else if (in_win && r_ok && !w_ok && ch < WIN_SHARED_CHUNKS &&
+               !((sw->rw_chunks[ch >> 6] >> (ch & 63)) & 1u)) {
         const uint8_t *host0 = (const uint8_t *)(uintptr_t)(va + (uint64_t)e->addend);
         HvRam *ram = ram_with(m, host0);
         uint64_t la = 0, ld = 0;
@@ -2161,10 +2340,45 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                 if (win2_uxn_ok) {
                 if (existing >= 0) erase(w, (uint32_t)existing);
                 const uint64_t oa_mask = 0x0000ffffffffffffull;
-                uint32_t run = 1;
-                uint64_t l2_end = (va & ~(L2_REGION_BYTES - 1)) + L2_REGION_BYTES;
+                /* Bidirectional contiguous scan (backward + forward up to BATCH_MAX = 512 KB in ONE vm_remap):
+                   catches downward stack growth and mid-buffer faults with zero speculative non-contiguous remaps. */
+                uint64_t l2_lo = va & ~(L2_REGION_BYTES - 1);
+                uint64_t l2_end = l2_lo + L2_REGION_BYTES;
+                uint64_t run_lo_lim = l2_lo > r_lo ? l2_lo : r_lo;
+                if (run_lo_lim < WPAGE) run_lo_lim = WPAGE;
                 uint64_t run_lim = l2_end < r_hi ? l2_end : r_hi;
-                for (uint32_t k = 1; k < BATCH_MAX; k++) {
+                uint32_t back = 0;
+                for (uint32_t k = 1; k < BATCH_MAX && va >= run_lo_lim + (uint64_t)k * WPAGE; k++) {
+                    uint64_t va_k = va - (uint64_t)k * WPAGE;
+                    if (find(w, va_k) >= 0) break;
+                    uint64_t pa_k;
+                    int wk_w;
+                    if (l3_host) {
+                        uint64_t desc = __atomic_load_n(&l3_host[l3_idx0 - k], __ATOMIC_RELAXED);
+                        if ((desc & 0x403ull) != 0x403ull) break;
+                        if (is_win2 && !(((desc >> 54) & 1u) | (uint64_t)uxn_table)) break;
+                        int ap = (int)((desc >> 6) & 3u);
+                        if (!((ap & 1) && !(ap_table & 1))) break;
+                        wk_w = !((ap & 2) || (ap_table & 2));
+                        if (write && !wk_w) break;
+                        pa_k = desc & oa_mask & ~(WPAGE - 1);
+                    } else {
+                        HvWalk wk;
+                        hv_mmu_walk(cpu, va_k, acc, 0, &wk);
+                        if (wk.fsc || wk.block_size < WPAGE || !wk.r || (is_win2 && wk.x)) break;
+                        pa_k = wk.pa & ~(WPAGE - 1);
+                        wk_w = wk.w;
+                    }
+                    if (pa_k < ram->pa || pa_k + WPAGE - ram->pa > ram->size) break;
+                    const uint8_t *host_k = ram->host + (pa_k - ram->pa);
+                    if (host_k != host0 - (uint64_t)k * WPAGE) break;
+                    uint64_t pg_k = (pa_k - ram->pa) >> HV_TLB_PAGE_BITS;
+                    int rw_k = wk_w && !ram->readonly && !__atomic_load_n(&ram->code_pages[pg_k], __ATOMIC_SEQ_CST);
+                    if (rw_k != rw) break;
+                    back++;
+                }
+                uint32_t fwd = 0;
+                for (uint32_t k = 1; back + 1u + fwd < BATCH_MAX; k++) {
                     uint64_t va_k = va + (uint64_t)k * WPAGE;
                     if (va_k >= run_lim) break;
                     if (find(w, va_k) >= 0) break;
@@ -2193,79 +2407,14 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                     uint64_t pg_k = (pa_k - ram->pa) >> HV_TLB_PAGE_BITS;
                     int rw_k = wk_w && !ram->readonly && !__atomic_load_n(&ram->code_pages[pg_k], __ATOMIC_SEQ_CST);
                     if (rw_k != rw) break;
-                    run++;
+                    fwd++;
                 }
-                if (map_run_locked(m, w, va, host0, run, rw) == 0) {
+                uint32_t run = back + 1u + fwd;
+                uint64_t run_va = va - (uint64_t)back * WPAGE;
+                const uint8_t *run_host = host0 - (uint64_t)back * WPAGE;
+                if (map_run_locked(m, w, run_va, run_host, run, rw) == 0) {
                     done = 1;
                     mapped_pages = run;
-                    /* Non-contiguous 64 KB cluster prefaulting (at most 3 extra neighbor pages):
-                       avoids speculative vm_remap + mprotect storms (which took 42% of busy CPU at 256 KB)
-                       while keeping contiguous BATCH_MAX=32 (512 KB, 1 vm_remap) intact. */
-                    if (run < 4 && w->n + 8 < MAXPAGES) {
-                        uint64_t cl_bytes = 64ull * 1024;
-                        uint64_t cl_base = va & ~(cl_bytes - 1);
-                        uint64_t cl_lo = cl_base < r_lo ? r_lo : cl_base;
-                        uint64_t cl_hi = cl_base + cl_bytes;
-                        if (cl_hi > r_hi) cl_hi = r_hi;
-                        if (cl_hi > l2_end) cl_hi = l2_end;
-                        uint64_t skip_end = va + (uint64_t)run * WPAGE;
-                        uint64_t r_va = 0;
-                        const uint8_t *r_host = NULL;
-                        uint32_t r_len = 0;
-                        int r_rw = 0;
-                        for (uint64_t vk = cl_lo; vk < cl_hi; vk += WPAGE) {
-                            int ok_k = 0;
-                            const uint8_t *hk = NULL;
-                            int rw_k = 0;
-                            if (vk != 0 && !(vk >= va && vk < skip_end) && find(w, vk) < 0) {
-                                uint64_t pa_k = 0;
-                                int wk_ok = 0, wk_w = 0;
-                                if (l3_host) {
-                                    uint32_t idx_k = (uint32_t)((vk >> HV_TLB_PAGE_BITS) & 2047u);
-                                    uint64_t desc = __atomic_load_n(&l3_host[idx_k], __ATOMIC_RELAXED);
-                                    if ((desc & 0x403ull) == 0x403ull && (!is_win2 || (((desc >> 54) & 1u) | (uint64_t)uxn_table))) {
-                                        int ap = (int)((desc >> 6) & 3u);
-                                        if ((ap & 1) && !(ap_table & 1)) {
-                                            pa_k = desc & oa_mask & ~(WPAGE - 1);
-                                            wk_w = !((ap & 2) || (ap_table & 2));
-                                            wk_ok = 1;
-                                        }
-                                    }
-                                } else {
-                                    HvWalk wk;
-                                    hv_mmu_walk(cpu, vk, HV_ACC_READ, 0, &wk);
-                                    if (!wk.fsc && wk.block_size >= WPAGE && wk.r && !(is_win2 && wk.x)) {
-                                        pa_k = wk.pa & ~(WPAGE - 1);
-                                        wk_w = wk.w;
-                                        wk_ok = 1;
-                                    }
-                                }
-                                if (wk_ok && pa_k >= ram->pa && pa_k + WPAGE - ram->pa <= ram->size) {
-                                    hk = ram->host + (pa_k - ram->pa);
-                                    uint64_t pg_k = (pa_k - ram->pa) >> HV_TLB_PAGE_BITS;
-                                    rw_k = wk_w && !ram->readonly &&
-                                           !__atomic_load_n(&ram->code_pages[pg_k], __ATOMIC_SEQ_CST);
-                                    ok_k = 1;
-                                }
-                            }
-                            if (ok_k && r_len && vk == r_va + (uint64_t)r_len * WPAGE &&
-                                hk == r_host + (uint64_t)r_len * WPAGE && rw_k == r_rw) {
-                                r_len++;
-                            } else {
-                                if (r_len) {
-                                    if (map_run_locked(m, w, r_va, r_host, r_len, r_rw) == 0) mapped_pages += r_len;
-                                    r_len = 0;
-                                }
-                                if (ok_k) {
-                                    r_va = vk;
-                                    r_host = hk;
-                                    r_len = 1;
-                                    r_rw = rw_k;
-                                }
-                            }
-                        }
-                        if (r_len && map_run_locked(m, w, r_va, r_host, r_len, r_rw) == 0) mapped_pages += r_len;
-                    }
                     if (!is_win2 && va >= WIN_SHARED_LO && ((va - WIN_SHARED_LO) >> 25) < WIN_SHARED_CHUNKS) {
                         uint32_t ch = (uint32_t)((va - WIN_SHARED_LO) >> 25);
                         if (!((w->shared_mask[ch >> 6] >> (ch & 63)) & 1u)) {

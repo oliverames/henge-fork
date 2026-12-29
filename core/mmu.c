@@ -1990,6 +1990,8 @@ HV_PRESERVE_MOST int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     if (w.fsc) return 1;
     if (!el && !w.x && cpu->win2_tag == ~0ull && va >= (1ull << 36) && hv_window_win2_shift())
         hv_window_note_hi_refill(cpu, va);
+    if (!el && va - 0x180000000ull < (8ull << 30) && hv_window_enabled() == 2)
+        hv_swin_note_refill(cpu, va, w.w);
     if (el == 1 && ((va >> 55) & 1) && !w.el0_acc && cpu->kwin_tag == ~0ull && hv_kwindow_shift())
         hv_kwindow_note_refill(cpu, va);
     HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);

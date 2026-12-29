@@ -233,7 +233,7 @@ static const SlirpCb callbacks = {
 static void *net_thread(void *unused) {
     (void)unused;
 #ifdef __APPLE__
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, -10);
 #endif
     while (!atomic_load(&stopping)) {
         uint32_t timeout = 1000;

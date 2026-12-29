@@ -87,7 +87,11 @@ static void config_write(HvVirtio *v, uint32_t off, uint64_t val, unsigned size)
 /* The status queue carries LED changes: hand the buffers straight back. */
 static void notify(HvVirtio *v, int q) {
     if (getenv("HV_INPUT_LOG")) fprintf(stderr, "virtio-input %s: notify queue %d\n", ((HvVirtioInput *)v->dev)->kind == HV_VINPUT_KEYBOARD ? "keyboard" : "mouse", q);
-    if (q != STATUSQ) return; /* new event buffers: delivered at the next poll */
+    if (q == EVENTQ) {
+        hv_virtio_input_poll((HvVirtioInput *)v->dev);
+        return;
+    }
+    if (q != STATUSQ) return;
     static HvVirtqElem e;
     int any = 0;
     for (uint32_t left = v->q[q].size; left && hv_virtq_pop(v, q, &e) > 0; left--) {

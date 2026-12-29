@@ -444,7 +444,7 @@ void hv_vm_destroy(void) {
 static void *kicker_thread(void *unused) {
     (void)unused;
 #ifdef __APPLE__
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
     uint64_t last_dev_kick = mach_absolute_time();
     while (!atomic_load(&kicker_stopped)) {
@@ -454,7 +454,7 @@ static void *kicker_thread(void *unused) {
             continue;
         }
         uint64_t now = mach_absolute_time();
-        uint64_t next_dev_kick = last_dev_kick + 8 * 24000ull; /* 8 ms at 24 MHz */
+        uint64_t next_dev_kick = last_dev_kick + 50 * 24000ull; /* 50 ms at 24 MHz (20 Hz fallback instead of 125 Hz) */
         uint64_t earliest = next_dev_kick;
         int n = m.ncpus;
         int any_active = 0;
@@ -469,14 +469,14 @@ static void *kicker_thread(void *unused) {
         uint32_t sleep_us;
         if (!any_active) {
             /* All vCPUs are parked in WFI/CPU_OFF and wake directly via hv_cpu_wake or their WFI timeout. */
-            sleep_us = 16000;
+            sleep_us = 250000;
         } else {
-            uint64_t cap = now + 8 * 24000ull;
+            uint64_t cap = now + 50 * 24000ull;
             uint64_t wake_at = earliest < cap ? earliest : cap;
             sleep_us = 1000; /* floor at 1 ms if a timer is already past due to avoid 4 kHz spin */
             if (wake_at > now) {
                 uint64_t us = (wake_at - now) / 24;
-                if (us > 8000) us = 8000;
+                if (us > 50000) us = 50000;
                 if (us < 100) us = 100;
                 sleep_us = (uint32_t)us;
             }
@@ -832,7 +832,10 @@ static int left_user, left_click, left_sent; /* only the pointer queue touches t
 static dispatch_queue_t pointer_queue(void) {
     static dispatch_queue_t q;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ q = dispatch_queue_create("henge.pointer", DISPATCH_QUEUE_SERIAL); });
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        q = dispatch_queue_create("henge.pointer", attr);
+    });
     return q;
 }
 

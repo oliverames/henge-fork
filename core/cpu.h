@@ -173,7 +173,8 @@ typedef struct HvCpu {
     struct { uint64_t v; uint64_t pad[15]; } ret_salt[2];
     /* Per-site L1d 2-way indirect-branch PIC (0x1000..0x6fff): 512 sets EL0 (flags 0) + 256 sets EL1+SPX+PAN (flags 7).
        Tags are VA ^ ret_salt[bank].v; empty entries hold {0, 0}. */
-    char ret_pad[HV_CPU_PIC_TAB - 0x800];
+    uint64_t swin_mask[4]; /* 0x800..0x81f: 256-bit mask of active pure-RO confirmed shared-dyld [6,14GB) chunks */
+    char ret_pad[HV_CPU_PIC_TAB - 0x820];
     uint64_t pic_tab[HV_PIC_TOTAL_SETS][2][2];
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from x28, as the
@@ -319,6 +320,7 @@ typedef struct HvCpu {
 #define HV_CPU_CNTV_CVAL   0x6d8
 #define HV_CPU_RET_SALT0   0x700
 #define HV_CPU_RET_SALT1   0x780
+#define HV_CPU_SWIN_MASK   0x800
 #define HV_CPU_RET_SALT(b) ((b) ? HV_CPU_RET_SALT1 : HV_CPU_RET_SALT0)
 
 /* Indirect-branch cache: one table per block-flags value, 64K entries of 16 bytes,
@@ -362,6 +364,7 @@ _Static_assert(offsetof(HvCpu, helper_info) - HV_CPU_BASE == 0x5a8 && offsetof(H
                offsetof(HvCpu, slot_info) - HV_CPU_BASE == 0x5c0 && offsetof(HvCpu, slots) - HV_CPU_BASE == 0x5c8, "HvCpu layout"); /* host/enter.S */
 _Static_assert(offsetof(HvCpu, ret_salt[0].v) - HV_CPU_BASE == HV_CPU_RET_SALT0, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_salt[1].v) - HV_CPU_BASE == HV_CPU_RET_SALT1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, swin_mask) - HV_CPU_BASE == HV_CPU_SWIN_MASK, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tcr_el1) - HV_CPU_BASE == HV_CPU_TCR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, cntvoff) - HV_CPU_BASE == HV_CPU_CNTVOFF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_came_from) - HV_CPU_BASE == HV_CPU_HELPER_FROM, "HvCpu layout");

@@ -188,7 +188,7 @@ static uint64_t now_us(void) {
 static void *worker(void *opaque) {
     HvVirtioBlk *b = opaque;
 #ifdef __APPLE__
-    if (!b->disk->offset) pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    if (!b->disk->offset) pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, -10);
 #endif
     /* HV_BLK_STATS: requests, bytes, flushes and how busy this worker was, every 10 s. */
     int stats = getenv("HV_BLK_STATS") != NULL;

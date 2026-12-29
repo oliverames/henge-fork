@@ -496,13 +496,17 @@ _hv_xjump_thunk:
     eor x15, x15, x7
     cbnz x15, 7f
     br x6
-7:  // EL0 shared-region IJC fallback before calling C
+7:  // EL0 shared-region IJC fallback before calling C (only when target VA is in [6 GB, 14 GB))
     ldr x7, [x28, #CPU_REFILL_RET]
     ldr w15, [x7]
     tbnz w15, #0, 1f
+    ldr x7, [x7, #8]
+    lsr x6, x7, #31
+    sub x6, x6, #3
+    lsr x6, x6, #2
+    cbnz x6, 1f
     ldr x6, [x28, #CPU_IJC_SHARED_SALT]
     cbz x6, 1f
-    ldr x7, [x7, #8]
     and x15, x15, #15
     add x15, x28, x15, lsl #3
     ldr x15, [x15, #CPU_IJC_TAB]
@@ -692,6 +696,10 @@ _hv_ret_miss_thunk:
     str x7, [x28, #0x128]         // spill[2]: flags
     str x15, [x28, #0x130]        // spill[3]: target VA
     tbnz x7, #0, Lret_priv
+    lsr x6, x15, #31              // shared IJC covers [6 GB, 14 GB) only; skip 4 MiB probe for JSC JIT (>= 64 GB)
+    sub x6, x6, #3
+    lsr x6, x6, #2
+    cbnz x6, Lret_priv
     ldr x6, [x28, #CPU_IJC_SHARED_SALT]
     cbz x6, Lret_priv
     eor x15, x15, x6              // tag = VA ^ ijc_shared_salt
@@ -749,6 +757,10 @@ _hv_ijc_miss_thunk:
     eor x15, x15, x6              // the VA
     str x15, [x28, #0x130]        // spill[3] = target VA
     tbnz x7, #0, Lijc_call_c
+    lsr x6, x15, #31              // skip shared IJC probe when target VA is outside [6 GB, 14 GB)
+    sub x6, x6, #3
+    lsr x6, x6, #2
+    cbnz x6, Lijc_call_c
     ldr x6, [x28, #CPU_IJC_SHARED_SALT]
     cbz x6, Lijc_call_c
     str x7, [x28, #0x128]         // spill[2] = flags
@@ -807,6 +819,10 @@ _hv_pic_miss_thunk:
     str x15, [x28, #0x128]        // spill[2] = flags
     str x6, [x28, #0x130]         // spill[3] = target VA
     tbnz x15, #0, Lpic_priv
+    lsr x7, x6, #31               // shared IJC covers [6 GB, 14 GB) only; skip 4 MiB probe for JSC JIT (>= 64 GB)
+    sub x7, x7, #3
+    lsr x7, x7, #2
+    cbnz x7, Lpic_priv
     ldr x7, [x28, #CPU_IJC_SHARED_SALT]
     cbz x7, Lpic_priv
     eor x15, x6, x7               // x15 = VA ^ ijc_shared_salt

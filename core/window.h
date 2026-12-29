@@ -26,6 +26,7 @@ int hv_window_win2_shift(void);               /* secondary heap window log2 size
 int hv_kwindow_shift(void);                   /* HV_EL1_WINDOW log2 size (30..36), or 0 */
 HV_PRESERVE_MOST void hv_window_note_hi_refill(HvCpu *cpu, uint64_t va); /* latch win2 on hot >=64GB UXN=1 heap */
 HV_PRESERVE_MOST void hv_kwindow_note_refill(HvCpu *cpu, uint64_t va);   /* latch global TTBR1 kernel window */
+HV_PRESERVE_MOST void hv_swin_note_refill(HvCpu *cpu, uint64_t va, int writable); /* discover pure-RO shared-dyld chunks */
 /* Up front, before any code is translated: reserve the machine-wide pool, or disable the knob. */
 int hv_window_reserve(struct HvMachine *m, int ncpus);
 void hv_window_pool_free(struct HvMachine *m); /* release the entire pool on machine teardown */

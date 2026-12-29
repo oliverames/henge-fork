@@ -1720,8 +1720,8 @@ int main(void) {
                         printf("  FAIL Wave 70A HV_EL0_WINDOW=2 reserve failed\n");
                         failures++;
                     } else {
-                        uint64_t sw_va_ro  = 0x180004000ull; /* 6 GB + 16 KB (chunk 0) */
-                        uint64_t sw_va_rw  = 0x180008000ull; /* 6 GB + 32 KB (writable in chunk 0) */
+                        uint64_t sw_va_ro  = 0x180004000ull; /* 6 GB + 16 KB (pure-RO chunk 0) */
+                        uint64_t sw_va_rw  = 0x182008000ull; /* 6 GB + 32 MB + 32 KB (writable chunk 1) */
                         uint64_t sw_code_va = 0x100080000ull; /* 4 GB + 512 KB (in 2 GB win1) */
                         uint64_t sw_data_va = 0x100084000ull; /* 4 GB + 528 KB (in 2 GB win1) */
                         uint64_t sw_code_pa = PT_PA + (1u << 20) + 0xa8000ull;
@@ -1861,6 +1861,68 @@ int main(void) {
                             failures++;
                         }
                         wm.stats_interval = 0;
+                    }
+                    /* Wave 72 regression: OOL_GROUP hitting win2 followed by inline MRS TPIDRRO_EL0 and a win1 load.
+                       Previously e->pin_win was unconditionally 1 after a win1-first group even when win_live_after[0]
+                       was 0, leaving x7 = win2_base and causing the following win1 load to SIGBUS. */
+                    {
+                        hv_knob[HV_K_EL0WINDOW] = 8;
+                        hv_knob[HV_K_WIN2] = 31;
+                        hv_knob[HV_K_GROUPS] = 1;
+                        hv_knob[HV_K_COMPACT] = 1;
+                        hv_window_pool_free(&wm);
+                        hv_flush_blocks(&wm);
+                        if (hv_window_reserve(&wm, 1) == 0 && wm.win_pool) {
+                            uint64_t gcode_va = 0x100080200ull;
+                            uint64_t gw1_va   = 0x100084000ull;
+                            uint64_t gw2_va   = 0x1200004000ull;
+                            uint64_t gcode_pa = PT_PA + (1u << 20) + 0xc0000ull;
+                            uint64_t gw1_pa   = PT_PA + (1u << 20) + 0xc4000ull;
+                            uint64_t gw2_pa   = PT_PA + (1u << 20) + 0xc8000ull;
+                            uint64_t v_w1 = 0x1122334455667788ull;
+                            uint64_t v_w2a = 0xaaaaaaaaaaaaaaaaull;
+                            uint64_t v_w2b = 0xbbbbbbbbbbbbbbbbull;
+                            memcpy(wmem + (gw1_pa - PT_PA), &v_w1, 8);
+                            memcpy(wmem + (gw2_pa - PT_PA), &v_w2a, 8);
+                            memcpy(wmem + (gw2_pa - PT_PA) + 8, &v_w2b, 8);
+                            uint64_t rG = alloc_table();
+                            map(rG, 14, 48, gcode_va & ~0x3fffull, 3, gcode_pa | PAGE | AF | AP(1), 0);
+                            map(rG, 14, 48, gw1_va, 3, gw1_pa | PAGE | AF | AP(1) | UXN, 0);
+                            map(rG, 14, 48, gw2_va, 3, gw2_pa | PAGE | AF | AP(1) | UXN, 0);
+                            for (int p = 1; p <= 8; p++)
+                                map(rG, 14, 48, gw2_va + (uint64_t)p * 0x4000ull, 3, gw2_pa | PAGE | AF | AP(1) | UXN, 0);
+                            uint32_t gprog[] = {
+                                0xf9400002u, /* ldr x2, [x0, #0]  (grouped -> misses win1, hits win2 in OOL_GROUP) */
+                                0xf9400403u, /* ldr x3, [x0, #8]  (grouped) */
+                                0xd53bd064u, /* mrs x4, tpidrro_el0 (breaks win_live_after[0]) */
+                                0xf9400025u, /* ldr x5, [x1, #0]  (win1 load: must reload win_base into x7!) */
+                                0xd503201fu, /* nop (stop_pc) */
+                            };
+                            memcpy(wmem + (gcode_pa - PT_PA) + 0x200, gprog, sizeof gprog);
+                            wcpu.el = 0;
+                            wcpu.pstate_extra = 0;
+                            wcpu.ttbr0_el1 = (13ull << 48) | rG;
+                            wcpu.tpidrro_el0 = 0xfeedface00000042ull;
+                            hv_window_attach(&wcpu);
+                            hv_tlb_flush(&wcpu);
+                            /* Latch win2 on gw2_va's 2 GB bucket. */
+                            for (int p = 0; p < 8; p++)
+                                hv_tlb_refill(&wcpu, gw2_va + (uint64_t)p * 0x4000ull, 0);
+                            wcpu.pc = gcode_va;
+                            wcpu.x[0] = gw2_va;
+                            wcpu.x[1] = gw1_va;
+                            wcpu.x[2] = wcpu.x[3] = wcpu.x[4] = wcpu.x[5] = 0;
+                            wm.stop_pc = gcode_va + 4 * 4;
+                            hv_run(&wcpu);
+                            checks++;
+                            if (wcpu.x[2] != v_w2a || wcpu.x[3] != v_w2b ||
+                                wcpu.x[4] != wcpu.tpidrro_el0 || wcpu.x[5] != v_w1) {
+                                printf("  FAIL Wave 72 OOL_GROUP win2+MRS+win1 mismatch (%llx, %llx, %llx, %llx)\n",
+                                       (unsigned long long)wcpu.x[2], (unsigned long long)wcpu.x[3],
+                                       (unsigned long long)wcpu.x[4], (unsigned long long)wcpu.x[5]);
+                                failures++;
+                            }
+                        }
                     }
                     /* Quick smoke check for HV_EL0_WINDOW=4 ([4 GB, 8 GB)). */
                     hv_knob[HV_K_EL0WINDOW] = 4;
