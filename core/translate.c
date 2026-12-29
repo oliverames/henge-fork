@@ -133,6 +133,7 @@ typedef struct {
     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
     int pin_grp;                        /* group index when host x15 holds base_at_first + lo + addend, else -1 */
     int pin_win;                        /* 1 when host x7 holds cpu->win_base (mutually exclusive with rc_guest[1]) */
+    int pin_grp2;                       /* second pinned group index in host x7 when !pin_win, else -1 */
     int8_t rc_guest[3];                 /* guest stolen reg (6, 7, 15, 18, 28) cached in host {6, 7, 15}, or -1 */
     uint8_t rc_dirty, rc_lru;           /* dirty bit per slot (0..2) and round-robin eviction cursor */
     uint8_t val_kind[32];               /* 0: unknown, 1: const VA (ADR/ADRP/ADD#imm), 2: 64-bit load from const VA */
@@ -770,7 +771,10 @@ static void rc_flush(Emit *e, uint8_t mask, int drop) {
 
 static void rc_clobber_host(Emit *e, uint8_t mask) {
     rc_flush(e, mask, 1);
-    if (mask & 2u) e->pin_win = 0;
+    if (mask & 2u) {
+        e->pin_win = 0;
+        e->pin_grp2 = -1;
+    }
     if (mask & 4u) e->pin_grp = -1;
 }
 
@@ -795,9 +799,10 @@ static int rc_alloc(Emit *e, int greg, uint8_t avoid, int *existed) {
     if (s >= 0) rc_flush_slot(e, s, 1); /* resident in an avoided slot: flush before moving */
     int home = rc_home_slot(greg);
     int pick_s = -1;
-    if (home >= 0 && !(avoid & (1u << home)) && e->rc_guest[home] < 0 && !(home == 1 && e->pin_win)) pick_s = home;
+    int x7_busy = e->pin_win || e->pin_grp2 >= 0;
+    if (home >= 0 && !(avoid & (1u << home)) && e->rc_guest[home] < 0 && !(home == 1 && x7_busy)) pick_s = home;
     for (int i = 0; pick_s < 0 && i < 3; i++)
-        if (!(avoid & (1u << i)) && e->rc_guest[i] < 0 && !(i == 1 && e->pin_win)) pick_s = i;
+        if (!(avoid & (1u << i)) && e->rc_guest[i] < 0 && !(i == 1 && x7_busy)) pick_s = i;
     if (pick_s < 0 && home >= 0 && !(avoid & (1u << home)) && e->rc_guest[home] < 0) pick_s = home;
     for (int i = 0; pick_s < 0 && i < 3; i++)
         if (!(avoid & (1u << i)) && e->rc_guest[i] < 0) pick_s = i;
@@ -813,7 +818,10 @@ static int rc_alloc(Emit *e, int greg, uint8_t avoid, int *existed) {
     }
     if (pick_s < 0) return -1;
     if (e->rc_guest[pick_s] >= 0) rc_flush_slot(e, pick_s, 1);
-    if (pick_s == 1) e->pin_win = 0;
+    if (pick_s == 1) {
+        e->pin_win = 0;
+        e->pin_grp2 = -1;
+    }
     if (pick_s == 2) e->pin_grp = -1;
     e->rc_guest[pick_s] = (int8_t)greg;
     return pick_s;
@@ -862,20 +870,22 @@ static void translate_copy(Emit *e, uint32_t insn) {
     int rc = use_rc(e);
     if (rc) {
         int keep_pin = e->pin_grp >= 0 && n <= 2;
+        int keep_pin2 = e->pin_grp2 >= 0 && n <= 1;
+        uint8_t pin_avoid = (uint8_t)((keep_pin ? 4u : 0u) | (keep_pin2 ? 2u : 0u));
         uint8_t locked = 0;
         for (int k = 0; k < n; k++) {
             int s = rc_find(e, guest_of[k]);
-            if (s >= 0 && !(keep_pin && s == 2)) locked |= (uint8_t)(1u << s);
+            if (s >= 0 && !(pin_avoid & (1u << s))) locked |= (uint8_t)(1u << s);
         }
         used |= (1u << 6) | (1u << 7) | (1u << 15); /* fallback 4th stolen reg borrows a non-free reg */
         for (int k = 0; k < n; k++) {
             int s = rc_find(e, guest_of[k]);
-            if (s >= 0 && !(keep_pin && s == 2)) {
+            if (s >= 0 && !(pin_avoid & (1u << s))) {
                 slot_idx[k] = s;
                 existed[k] = 1;
                 scratch_of[k] = rc_host[s];
             } else {
-                s = rc_alloc(e, guest_of[k], (uint8_t)(locked | (keep_pin ? 4u : 0u)), &existed[k]);
+                s = rc_alloc(e, guest_of[k], (uint8_t)(locked | pin_avoid), &existed[k]);
                 if (s >= 0) {
                     slot_idx[k] = s;
                     scratch_of[k] = rc_host[s];
@@ -895,7 +905,10 @@ static void translate_copy(Emit *e, uint32_t insn) {
         for (int k = 0; k < n; k++) {
             scratch_of[k] = is_free(guest_of[k]) ? guest_of[k] : pick(&used);
             if (!is_free(guest_of[k])) rc_clobber_host(e, rc_host_bit(scratch_of[k]));
-            else if (scratch_of[k] == 7) e->pin_win = 0;
+            else if (scratch_of[k] == 7) {
+                e->pin_win = 0;
+                e->pin_grp2 = -1;
+            }
             regs[k] = (uint8_t)scratch_of[k];
         }
     }
@@ -934,7 +947,11 @@ static void put_const_to(Emit *e, int rd, uint64_t value) {
         return;
     }
     rc_clobber_guest(e, rd);
-    int slot = e->rc_guest[0] < 0 ? 0 : e->rc_guest[1] < 0 ? 1 : (e->pin_grp < 0 && e->rc_guest[2] < 0) ? 2 : (e->pin_grp >= 0 ? 0 : 2);
+    int slot = e->rc_guest[0] < 0 ? 0
+             : (e->pin_grp2 < 0 && !e->pin_win && e->rc_guest[1] < 0) ? 1
+             : (e->pin_grp < 0 && e->rc_guest[2] < 0) ? 2
+             : e->rc_guest[1] < 0 ? 1
+             : (e->pin_grp >= 0 ? 0 : 2);
     uint8_t s = rc_host[slot];
     rc_clobber_host(e, (uint8_t)(1u << slot));
     spill(e, &s, 1);
@@ -953,7 +970,7 @@ static void translate_pcrel(Emit *e, uint32_t insn, uint64_t pc) {
     }
     if (rd != 31 && use_rc(e) && is_stolen(rd)) {
         int existed = 0;
-        int s = rc_alloc(e, rd, e->pin_grp >= 0 ? 4u : 0u, &existed);
+        int s = rc_alloc(e, rd, (uint8_t)((e->pin_grp >= 0 ? 4u : 0u) | (e->pin_grp2 >= 0 ? 2u : 0u)), &existed);
         if (s >= 0) {
             put_lit(e, rc_host[s], value);
             e->rc_dirty |= (uint8_t)(1u << s);
@@ -992,7 +1009,10 @@ static void put_strip(Emit *e, int r) {
     uint32_t used = (1u << r) | (e->pin_grp >= 0 ? (1u << 15) : 0u);
     if (!is_stolen(r)) {
         uint8_t t = pick(&used);
-        if (t == 7) e->pin_win = 0;
+        if (t == 7) {
+            e->pin_win = 0;
+            e->pin_grp2 = -1;
+        }
         spill(e, &t, 1);
         put(e, SBFM_X(t, r, 55, 55));
         put(e, BFM_X(r, t, 16, 6));
@@ -1002,7 +1022,10 @@ static void put_strip(Emit *e, int r) {
     uint8_t regs[2];
     regs[0] = pick(&used);
     regs[1] = pick(&used);
-    if (regs[0] == 7 || regs[1] == 7) e->pin_win = 0;
+    if (regs[0] == 7 || regs[1] == 7) {
+        e->pin_win = 0;
+        e->pin_grp2 = -1;
+    }
     spill(e, regs, 2);
     put(e, LDR_X(regs[0], 28, slot_of(r)));
     put(e, SBFM_X(regs[1], regs[0], 55, 55));
@@ -1169,6 +1192,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     if ((insn & 0x7c000000) == 0x14000000) { /* B, BL */
         rc_reset(e);
         e->pin_grp = -1;
+        e->pin_grp2 = -1;
         uint64_t target = pc + (sext(insn & 0x3ffffff, 26) << 2);
         if (insn >> 31) {
             if (use_ras(e)) put_call(e, pc + 4, 0);
@@ -1183,6 +1207,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         if (cond >= 14) {
             rc_reset(e);
             e->pin_grp = -1;
+            e->pin_grp2 = -1;
             put_branch_exit(e, target, 1);
             return 1;
         }
@@ -1190,6 +1215,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         if (hoist) {
             e->rc_guest[2] = -1;
             e->pin_grp = -1;
+            e->pin_grp2 = -1;
             put_hoisted_check(e, 0x54000000u | cond, target, pc);
         }
         put(e, 0x54000000u | cond);
@@ -1200,6 +1226,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         }
         rc_reset(e);
         e->pin_grp = -1;
+        e->pin_grp2 = -1;
         put_branch_exit(e, pc + 4, 1);
         return 1;
     }
@@ -1213,6 +1240,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         if (hoist) {
             e->rc_guest[2] = -1;
             e->pin_grp = -1;
+            e->pin_grp2 = -1;
             put_hoisted_check(e, bare, target, pc);
         }
         put(e, bare);
@@ -1223,6 +1251,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         }
         rc_reset(e);
         e->pin_grp = -1;
+        e->pin_grp2 = -1;
         put_branch_exit(e, pc + 4, 1);
         return 1;
     }
@@ -1234,12 +1263,13 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     } else {
         s = hoist ? 6 : 15;
         e->rc_guest[s == 6 ? 0 : 2] = -1;
-        e->pin_grp = -1;
+        if (s == 15) e->pin_grp = -1;
         put(e, LDR_X(s, 28, slot_of(rt)));
     }
     if (hoist) {
         e->rc_guest[2] = -1;
         e->pin_grp = -1;
+        e->pin_grp2 = -1;
         put_hoisted_check(e, (bare & ~0x1fu) | s, target, pc);
     }
     put(e, (bare & ~0x1fu) | s);
@@ -1250,6 +1280,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     }
     rc_reset(e);
     e->pin_grp = -1;
+    e->pin_grp2 = -1;
     put_branch_exit(e, pc + 4, 1);
     return 1;
 }
@@ -1289,6 +1320,7 @@ static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
     if (opc == 2 && rn == 30 && use_ras(e)) { /* RET, the usual way out of a function */
         rc_reset(e);
         e->pin_grp = -1;
+        e->pin_grp2 = -1;
         put_return(e);
         return;
     }
@@ -1307,7 +1339,8 @@ static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
     }
     rc_reset(e);
     e->pin_grp = -1;
-    if (opc == 1) {                                         /* BLR: after reading Rn */
+    e->pin_grp2 = -1;
+    if (opc == 1) { /* BLR: after reading Rn */
         if (use_ras(e)) put_call(e, pc + 4, src == 15);
         else put_lit(e, 30, pc + 4);
     }
@@ -1462,6 +1495,10 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         int gid = (int)(grp - e->grp);
         int pinned = 1;
         int host = 15;
+        int use_pin2 = 0;
+        int rt_stolen = !op.vec && is_stolen(op.rt);
+        int rt2_stolen = pair && !op.vec && is_stolen(op.rt2);
+        int both_stolen = rt_stolen && rt2_stolen && op.rt2 != op.rt;
         if (role == 1) {
             int had_win = e->pin_win;
             rc_flush_all(e);
@@ -1509,61 +1546,75 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 if (grp->need_slot) put(e, STR_X(7, 28, HV_CPU_GADDEND + 8 * grp->slot));
                 put(e, ADD_LSL(15, ch, 7, 0)); /* x15 = host address of base_at_first + grp->lo */
             }
-        } else if (e->pin_grp != gid) {
-            /* Pinned x15 was clobbered by an intervening instruction: reload win_base or gaddend and re-pin hb in x15. */
+        } else if (e->pin_grp == gid) {
+            host = 15;
+        } else if (e->pin_grp2 == gid && !both_stolen) {
+            host = 7;
+            use_pin2 = 1;
+        } else {
+            /* Reload win_base or gaddend and pin hb in x7 (keeping e->pin_grp live in x15) when possible, else x15. */
+            if (!grp->win && !e->pin_win && e->pin_grp >= 0 && !both_stolen) {
+                host = 7;
+                use_pin2 = 1;
+            }
             int reuse_win = grp->win && e->pin_win;
             uint32_t addend_off = grp->win ? HV_CPU_WIN_BASE : HV_CPU_GADDEND + 8 * grp->slot;
+            uint8_t dst_bit = use_pin2 ? 2u : 4u;
+            int dst_slot = use_pin2 ? 1 : 2;
             if (is_stolen(op.rn)) {
                 int rs = use_rc(e) ? rc_find(e, op.rn) : -1;
                 int base_reg = 6;
-                if (rs >= 0 && rs != 2) {
-                    rc_clobber_host(e, 4u);
+                if (rs >= 0 && rs != dst_slot) {
+                    rc_clobber_host(e, dst_bit);
                     base_reg = rc_host[rs];
                 } else {
-                    rc_clobber_host(e, 5u);
+                    rc_clobber_host(e, (uint8_t)(1u | dst_bit));
                     put(e, LDR_X(6, 28, slot_of(op.rn)));
                 }
                 if (reuse_win) {
-                    put(e, ADD_LSL(15, base_reg, 7, 0));
+                    put(e, ADD_LSL(host, base_reg, 7, 0));
                 } else {
-                    put(e, LDR_X(15, 28, addend_off));
-                    put(e, ADD_LSL(15, base_reg, 15, 0));
+                    put(e, LDR_X(host, 28, addend_off));
+                    put(e, ADD_LSL(host, base_reg, host, 0));
                 }
             } else {
-                rc_clobber_host(e, 4u);
+                rc_clobber_host(e, dst_bit);
                 if (reuse_win) {
-                    put(e, op.rn == 31 ? ADD_EXT(15, 31, 7, 3, 0) : ADD_LSL(15, op.rn, 7, 0));
+                    put(e, op.rn == 31 ? ADD_EXT(host, 31, 7, 3, 0) : ADD_LSL(host, op.rn, 7, 0));
                 } else {
-                    put(e, LDR_X(15, 28, addend_off));
-                    put(e, op.rn == 31 ? ADD_EXT(15, 31, 15, 3, 0) : ADD_LSL(15, op.rn, 15, 0));
+                    put(e, LDR_X(host, 28, addend_off));
+                    put(e, op.rn == 31 ? ADD_EXT(host, 31, host, 3, 0) : ADD_LSL(host, op.rn, host, 0));
                 }
             }
             int64_t cur_delta = (int64_t)e->goff[e->cur_i] - (op.mode == HV_ADDR_POST ? 0 : op.imm);
             int64_t shift = (int64_t)grp->lo - cur_delta;
-            if (shift) put_add_imm(e, 15, 15, shift);
+            if (shift) put_add_imm(e, host, host, shift);
         }
         int64_t gimm = (int64_t)e->goff[e->cur_i] - grp->lo;
         int64_t scale = 1ll << op.size;
         int fits = pair ? gimm % scale == 0 && gimm / scale >= -64 && gimm / scale < 64
                         : (gimm >= 0 && gimm % scale == 0 && gimm / scale < 4096) || (gimm >= -256 && gimm < 256);
-        int rt_stolen = !op.vec && is_stolen(op.rt);
-        int rt2_stolen = pair && !op.vec && is_stolen(op.rt2);
-        int both_stolen = rt_stolen && rt2_stolen && op.rt2 != op.rt;
         if (!fits) {
             if (both_stolen) {
                 rc_clobber_host(e, 7u);
                 put_add_imm(e, 15, 15, gimm);
                 pinned = 0;
+            } else if (use_pin2 && (rt_stolen || rt2_stolen)) {
+                rc_clobber_host(e, 2u);
+                put_add_imm(e, 7, 7, gimm);
+                pinned = 0;
             } else {
                 rc_clobber_host(e, 1u);
-                put_add_imm(e, 6, 15, gimm);
+                put_add_imm(e, 6, host, gimm);
                 host = 6;
             }
             gimm = 0;
         }
         int rt = op.rt, rt2 = op.rt2;
         int rt_slot = -1, rt2_slot = -1, rt_existed = 0, rt2_existed = 0;
-        uint8_t avoid = (uint8_t)(4u | (host == 6 ? 1u : 0u));
+        uint8_t avoid = (uint8_t)(((!use_pin2 || e->pin_grp >= 0) ? 4u : 0u) |
+                                  ((use_pin2 && pinned) ? 2u : 0u) |
+                                  (host == 6 ? 1u : 0u));
         if (use_rc(e) && !(both_stolen && !pinned)) {
             if (rt_stolen) {
                 int o2 = (rt2_stolen && op.rt2 != op.rt) ? rc_find(e, op.rt2) : -1;
@@ -1649,7 +1700,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             plink(e, e->n - 1, 1, win_join_hot, 0);
             cold_off(e);
         }
-        e->pin_grp = pinned ? gid : -1;
+        if (use_pin2) e->pin_grp2 = pinned ? gid : -1;
+        else e->pin_grp = pinned ? gid : -1;
         return;
     }
 
@@ -3310,6 +3362,7 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
         g->copy_at = e->n;
         e->pin_grp = -1;
         e->pin_win = 0;
+        e->pin_grp2 = -1;
         rc_reset(e);
         memset(e->val_kind, 0, sizeof e->val_kind);
         /* With HV_COMPACT=1, ungrouped fallback accesses use compact 6-word slow_stub OOLs while
@@ -3389,6 +3442,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->nogroup = nogroup;
     e->pin_grp = -1;
     e->pin_win = 0;
+    e->pin_grp2 = -1;
     rc_reset(e);
     memset(e->val_kind, 0, sizeof e->val_kind);
 
