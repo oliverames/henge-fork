@@ -78,6 +78,8 @@ void hv_pvg_lite_set_mode_density(uint32_t width, uint32_t height, float px_per_
 int hv_pvg_lite_display_mode(HvPvgLite *p, uint32_t *width, uint32_t *height);
 /* Thermal display cadence divider: 1 = full rate, 2 = half swap cadence without a mode change. Any thread. */
 void hv_pvg_lite_set_thermal_hz_div(HvPvgLite *lite, int div);
+int hv_pvg_lite_thermal_div(HvPvgLite *lite);
+uint32_t hv_pvg_lite_base_hz(HvPvgLite *lite);
 
 /* Instant resume (host/snapshot.c). State blobs: called with out NULL they return the size needed. */
 size_t hv_pvg_lite_state(HvPvgLite *p, void *out, size_t cap);

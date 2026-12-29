@@ -274,6 +274,17 @@ void hv_cpu_ack_wake(HvCpu *cpu) {
     if (cpu->pc_state) ack_wake(cpu->pc_state);
 }
 
+void hv_kicker_wake(HvMachine *m) {
+    if (!m) return;
+    __atomic_add_fetch(&m->kicker_wake_seq, 1u, __ATOMIC_SEQ_CST);
+    __ulock_wake(HV_UL_COMPARE_AND_WAIT | HV_ULF_WAKE_ALL | HV_ULF_NO_ERRNO, &m->kicker_wake_seq, 0);
+}
+
+void hv_kicker_wait(HvMachine *m, uint32_t seq, uint32_t timeout_us) {
+    if (!m || !timeout_us) return;
+    __ulock_wait(HV_UL_COMPARE_AND_WAIT | HV_ULF_NO_ERRNO, &m->kicker_wake_seq, seq, timeout_us);
+}
+
 void hv_cpu_process_requests(HvCpu *cpu) {
     HvPerCpu *p = cpu->pc_state;
     uint64_t seq = __atomic_load_n(&p->req_seq, __ATOMIC_ACQUIRE);
@@ -338,12 +349,12 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
         }
         if (!__atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST)) break; /* parked: it does the work before it runs again */
         if (self) hv_cpu_process_requests(self);
+        if (sleep && spins >= 8 && !ov_tried) {
+            ov_tried = 1;
+            pthread_t tp = __atomic_load_n(&t->pthread, __ATOMIC_ACQUIRE);
+            if (tp) ov = pthread_override_qos_class_start_np(tp, QOS_CLASS_USER_INTERACTIVE, 0);
+        }
         if (sleep && spins >= 64) {
-            if (!ov_tried) {
-                ov_tried = 1;
-                pthread_t tp = __atomic_load_n(&t->pthread, __ATOMIC_ACQUIRE);
-                if (tp) ov = pthread_override_qos_class_start_np(tp, QOS_CLASS_USER_INTERACTIVE, 0);
-            }
             __atomic_add_fetch(&t->ack_waiters, 1, __ATOMIC_SEQ_CST);
             /* Asleep until ack_seq's low word moves or 2000 us pass (ack_wake wakes immediately). */
             if (__atomic_load_n(&t->ack_seq, __ATOMIC_SEQ_CST) == ack && __atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST))
@@ -695,8 +706,13 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
         }
     }
     m->stats.reset_why[4]++;
-    /* Make a running chain leave (chains stay patched: see chain() in dispatch.c). */
-    hv_machine_kick_all(m);
+    /* Skip self-kick when hv_self is not executing in the modified page (e.g. JSC C++ patching a JIT page);
+       other CPUs were already kicked by hv_cpu_post / hv_cpu_post_ijc_page above. */
+    if (!hv_self || v == ~0ull || v == 1 ||
+        ((hv_self->pc & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == (v & ~((1ull << HV_TLB_PAGE_BITS) - 1)))) {
+        if (hv_self) hv_cpu_kick(hv_self);
+        else hv_machine_kick_all(m);
+    }
 }
 
 void hv_dma_written(HvMachine *m, uint64_t pa, uint64_t len) {

@@ -268,6 +268,8 @@ static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
        timer must drop its line before the handler's EOI. */
     if (m->timer_tick) cpu->timer_due = m->timer_tick(m, cpu);
     else if (m->tick) cpu->timer_due = m->tick(m, cpu);
+    if (cpu->timer_due && cpu->timer_due < __atomic_load_n(&m->kicker_next_wake, __ATOMIC_RELAXED))
+        hv_kicker_wake(m);
     return 0;
 other:
     /* PAuth key registers (CRn 2, CRm 1..3): kept, never used, since signing is a no-op. */

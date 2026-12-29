@@ -2004,9 +2004,12 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 /* Windowed group: ch inside window guarantees ch + [0..GROUP_SPAN) stays inside window + 16 KB guard. */
                 put_win_check(e, 15, ch, win_bits);
                 put(e, CBNZ_X(15));
-                put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)gid, .nrestore = 3, .restore = {6, 7, 15}});
+                uint32_t go = e->nool;
+                put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)gid, .nrestore = 3, .restore = {6, 7, 15},
+                                 .addr = (uint8_t)ch});
                 if (!had_win) put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
                 put(e, ADD_LSL(15, ch, 7, 0)); /* x15 = win_base + base_at_first + grp->lo */
+                e->ool[go].join = e->n;
                 e->pin_win = 1;
             } else {
                 int use_sptlb = hv_knob[HV_K_SPTLB] && op.rn == 31 && !e->in_cold && !e->flat;
@@ -3693,6 +3696,32 @@ static void emit_ool(Emit *e) {
         }
         if (o->kind == OOL_GROUP) {
             Group *g = &e->grp[o->pc];
+            if (g->win && !g->need_slot && compact(e) && !e->flat && !hv_knob[HV_K_TEST3] && !o->cold) {
+                /* Out-of-window EL0 group (e.g. 64-512 GB heap): check the software TLB once for the whole
+                   span and jump back into the hot pinned body instead of running N ungrouped cold lookups. */
+                int64_t len = g->hi - g->lo;
+                if (len <= (1ll << HV_TLB_PAGE_BITS) - HV_TLB_ADJ - 2) {
+                    int32_t gtlb = put_tlb_slot(e, 7, 15, o->addr, 0);
+                    put(e, LDP_X_S(15, 7, 7, gtlb));
+                    uint32_t to_copy1 = ~0u;
+                    if (g->store) {
+                        to_copy1 = e->n;
+                        put(e, TBZ_X(15, 0));
+                    }
+                    put(e, SUB_X(15, o->addr, 15));
+                    if (len > HV_TLB_ADJ + 1) put_add_imm(e, 15, 15, len - 1 - HV_TLB_ADJ);
+                    put(e, UBFM_X(15, 15, HV_TLB_PAGE_BITS, 63));
+                    uint32_t to_copy2 = e->n;
+                    put(e, CBNZ_X(15));
+                    put(e, ADD_LSL(15, o->addr, 7, 0));
+                    put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
+                    put(e, B_OP);
+                    plink(e, e->n - 1, 1, o->join, 0);
+                    if (to_copy1 != ~0u) plink(e, to_copy1, 1, g->copy_at, 1);
+                    plink(e, to_copy2, 1, g->copy_at, 1);
+                    continue;
+                }
+            }
             if (!g->win && compact(e) && !e->flat && !hv_knob[HV_K_TEST3] && !o->cold) {
                 int64_t len = g->hi - g->lo;
                 /* RO read groups add +16 instead of +15, so guard against retrying when off + check_len == 16 KB. */

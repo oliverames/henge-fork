@@ -1212,6 +1212,14 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(refill_map[1][0]) / 1e3, RATE(refill_map[1][1]) / 1e3, RATE(refill_map[1][2]) / 1e3);
         fprintf(stderr, "  el0 light refills K/s by VA: shared region (6-14 GB) %.0f, other below 64 GB %.0f, 64-512 GB %.0f, above %.0f\n",
                 RATE(refill_el0_va[0]) / 1e3, RATE(refill_el0_va[1]) / 1e3, RATE(refill_el0_va[2]) / 1e3, RATE(refill_el0_va[3]) / 1e3);
+        if (s->refill_el0_va[2] != last.refill_el0_va[2]) {
+            fprintf(stderr, "  el0 32GB buckets (64-512GB) K/s:");
+            for (int b = 2; b < 16; b++) {
+                double r = RATE(refill_el0_va32[b]) / 1e3;
+                if (r >= 0.5) fprintf(stderr, " [%d-%dG]=%.1f", b * 32, (b + 1) * 32, r);
+            }
+            fprintf(stderr, "\n");
+        }
         if (s->wc_hits != last.wc_hits || s->wc_misses != last.wc_misses) {
             double wt = RATE(wc_hits) + RATE(wc_misses) + 1e-9;
             fprintf(stderr, "  walk cache: %.0fK hits/s, %.0fK misses/s (%.0f%% hit)\n",

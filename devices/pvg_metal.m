@@ -106,9 +106,10 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     uint32_t kind; /* KIND_...: what the object is, once asked (kind_of) */
     uint32_t links; /* how many objects this one is made from, one from the other (parentOf) */
     BOOL making; /* not in use yet: it cannot be what it is itself made from */
-    /* A buffer's guest pages, mapped contiguously. */
+    /* A buffer's guest pages, mapped contiguously (or pointing directly into guest RAM when contiguous). */
     uint8_t *mapped;
     BOOL mapping_in_buffer; /* the buffer over them frees them */
+    BOOL direct_ram;        /* mapped points directly into guest RAM: never vm_deallocate */
     BOOL plain_buffer; /* the object is that buffer */
     uint32_t generation; /* a new mapping since: what was made from it is out of date */
     uint64_t refreshed_exec; /* HvReplay->exec_seq when guest pages were last verified */
@@ -164,7 +165,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
 
 @implementation HvObject
 - (void)dealloc {
-    if (mapped && !mapping_in_buffer) vm_deallocate(mach_task_self(), (vm_address_t)mapped, (length + 0x3fff) & ~0x3fffull);
+    if (mapped && !mapping_in_buffer && !direct_ram) vm_deallocate(mach_task_self(), (vm_address_t)mapped, (length + 0x3fff) & ~0x3fffull);
     if (iosurface) CFRelease(iosurface);
     free(pages);
     free(tex_layout);
@@ -836,14 +837,34 @@ static float hv_half_shown(float v, int mode) { /* what the screen shows for a h
 static BOOL map_pages(HvReplay *r, uint32_t task, HvObject *o) {
     if (!o->length || o->length > r->max_bytes) return NO; /* one guest page can stand for every page of a length without end */
     uint64_t n = (o->length + 0x3fff) >> 14;
-    vm_address_t base = 0;
-    if (vm_allocate(mach_task_self(), &base, n << 14, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return NO;
     uint32_t *pages = calloc(n, 4);
-    if (!pages) {
-        vm_deallocate(mach_task_self(), base, n << 14);
+    if (!pages) return NO;
+    hv_pvg_lite_task_pages(r->lite, task, o->vpage, n, pages);
+    /* Fast path: when all guest pages are physically contiguous in guest RAM (always true for 1-page
+       16 KB uniform/vertex buffers), point directly into guest RAM and skip vm_allocate + vm_remap. */
+    uint8_t *src0 = pages[0] ? hv_pvg_lite_page(r->lite, pages[0]) : NULL;
+    if (src0) {
+        uint64_t run = 1;
+        while (run < n && pages[run]) {
+            uint8_t *next = hv_pvg_lite_page(r->lite, pages[run]);
+            if (next != src0 + (run << 14)) break;
+            run++;
+        }
+        if (run == n) {
+            free(o->pages);
+            o->pages = pages;
+            o->mapped = src0;
+            o->direct_ram = YES;
+            o->mapping_in_buffer = NO;
+            o->refreshed_exec = 0;
+            return YES;
+        }
+    }
+    vm_address_t base = 0;
+    if (vm_allocate(mach_task_self(), &base, n << 14, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+        free(pages);
         return NO;
     }
-    hv_pvg_lite_task_pages(r->lite, task, o->vpage, n, pages);
     for (uint64_t i = 0; i < n;) {
         uint8_t *src = pages[i] ? hv_pvg_lite_page(r->lite, pages[i]) : NULL;
         if (!src) {
@@ -871,6 +892,7 @@ static BOOL map_pages(HvReplay *r, uint32_t task, HvObject *o) {
     free(o->pages);
     o->pages = pages;
     o->mapped = (uint8_t *)base;
+    o->direct_ram = NO;
     o->refreshed_exec = 0;
     return YES;
 }
@@ -879,6 +901,9 @@ static BOOL map_pages(HvReplay *r, uint32_t task, HvObject *o) {
 static id<MTLBuffer> buffer_over_mapping(HvReplay *r, HvObject *o) {
     uint8_t *base = o->mapped;
     NSUInteger bytes = (NSUInteger)((o->length + 0x3fff) & ~0x3fffull);
+    if (o->direct_ram) {
+        return [r->device newBufferWithBytesNoCopy:base length:bytes options:MTLResourceStorageModeShared deallocator:nil];
+    }
     id<MTLBuffer> b = [r->device newBufferWithBytesNoCopy:base length:bytes options:MTLResourceStorageModeShared
                                               deallocator:^(void *at, NSUInteger size) { vm_deallocate(mach_task_self(), (vm_address_t)at, size); }];
     if (b) o->mapping_in_buffer = YES;
@@ -896,8 +921,9 @@ static void refresh_pages(HvReplay *r, uint32_t task, HvObject *o) {
     }
     uint8_t *old = o->mapped;
     BOOL old_in_buffer = o->mapping_in_buffer;
+    BOOL old_direct = o->direct_ram;
     if (!map_pages(r, task, o)) return;
-    if (!old_in_buffer) vm_deallocate(mach_task_self(), (vm_address_t)old, n << 14);
+    if (!old_in_buffer && !old_direct) vm_deallocate(mach_task_self(), (vm_address_t)old, n << 14);
     o->mapping_in_buffer = NO;
     o->generation++;
     o->guest_copy = nil;
@@ -1783,6 +1809,8 @@ static uint64_t plane_bytes(HvObject *s, uint32_t i) {
 /* And where it starts; NULL for 0 bytes. */
 static uint8_t *plane_at(HvObject *s, uint32_t i) { return plane_bytes(s, i) ? s->mapped + s->first + s->plane_from[i] : NULL; }
 
+static os_unfair_lock iosurface_hash_lock = OS_UNFAIR_LOCK_INIT;
+
 /* Guest pixels into its IOSurface, when they changed. */
 static void sync_iosurface(HvObject *s) {
     if (!s->iosurface) return;
@@ -1792,15 +1820,20 @@ static void sync_iosurface(HvObject *s) {
     uint32_t changed = 0;
     uint64_t *have = s->shared_hashes ? (uint64_t *)s->shared_hashes.mutableBytes : s->plane_hash;
     if (by_plane) {
-        for (uint32_t i = 0; i < s->plane_count && i < 4; i++) {
+        for (uint32_t i = 0; i < s->plane_count && i < 4; i++)
             hashes[i] = hv_pvg_hash_bytes(plane_at(s, i), plane_bytes(s, i));
+        os_unfair_lock_lock(&iosurface_hash_lock);
+        for (uint32_t i = 0; i < s->plane_count && i < 4; i++)
             if (hashes[i] != have[i]) changed |= 1u << i;
-        }
+        os_unfair_lock_unlock(&iosurface_hash_lock);
         if (!changed) return;
     } else {
         uint64_t hash = guest_hash(s);
-        if (hash == s->content_hash) return;
-        s->content_hash = hash;
+        os_unfair_lock_lock(&iosurface_hash_lock);
+        BOOL same = (hash == s->content_hash);
+        if (!same) s->content_hash = hash;
+        os_unfair_lock_unlock(&iosurface_hash_lock);
+        if (same) return;
     }
     IOSurfaceLock(s->iosurface, 0, NULL);
     /* HV_PVG_HOST_DUMP=prefix (debugging): the host surface as it is just before the guest's pixels go over it,
@@ -1833,7 +1866,9 @@ static void sync_iosurface(HvObject *s) {
            requested. Copy each changed video plane through its actual host layout. */
         for (uint32_t i = 0; i < s->plane_count && i < 4; i++) {
             if (!(changed & 1u << i)) continue;
+            os_unfair_lock_lock(&iosurface_hash_lock);
             have[i] = hashes[i];
+            os_unfair_lock_unlock(&iosurface_hash_lock);
             uint8_t *dst = IOSurfaceGetBaseAddressOfPlane(s->iosurface, i);
             size_t dst_row = IOSurfaceGetBytesPerRowOfPlane(s->iosurface, i);
             size_t rows = MIN((size_t)s->plane_h[i], IOSurfaceGetHeightOfPlane(s->iosurface, i));
@@ -1877,12 +1912,18 @@ static void sync_iosurface_to_guest(HvObject *s) {
             size_t bytes = MIN((size_t)dst_row, src_row);
             for (size_t y = 0; y < rows; y++)
                 memcpy(to + dst_off + y * dst_row, src + y * src_row, bytes);
-            have[i] = hv_pvg_hash_bytes(plane_at(s, i), plane_bytes(s, i));
+            uint64_t h = hv_pvg_hash_bytes(plane_at(s, i), plane_bytes(s, i));
+            os_unfair_lock_lock(&iosurface_hash_lock);
+            have[i] = h;
+            os_unfair_lock_unlock(&iosurface_hash_lock);
         }
     } else {
         const uint8_t *base = IOSurfaceGetBaseAddress(s->iosurface);
         if (base) memcpy(to, base, MIN(s->alloc, IOSurfaceGetAllocSize(s->iosurface)));
-        s->content_hash = guest_hash(s);
+        uint64_t h = guest_hash(s);
+        os_unfair_lock_lock(&iosurface_hash_lock);
+        s->content_hash = h;
+        os_unfair_lock_unlock(&iosurface_hash_lock);
     }
     IOSurfaceUnlock(s->iosurface, kIOSurfaceLockReadOnly, NULL);
 }
@@ -1998,36 +2039,53 @@ static uint32_t surface_page_entry(HvPvgLite *lite, uint32_t list, uint64_t n, u
     }
     surface->surface_w = (uint32_t)sw, surface->surface_h = (uint32_t)sh;
     uint64_t n = surface->length >> 14;
-    vm_address_t vm_base = 0;
     uint32_t page0 = n ? surface_page_entry(lite, list, n, 0) : 0;
-    if (!page0 || vm_allocate(mach_task_self(), &vm_base, surface->length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+    if (!page0) {
         [self complain:[NSString stringWithFormat:@"surface %llu has no pages", mapping]];
         return nil;
     }
-    surface->mapped = (uint8_t *)vm_base;
-    for (uint64_t i = 0; i < n;) {
-        uint32_t page = surface_page_entry(lite, list, n, i);
-        uint8_t *src = page ? hv_pvg_lite_phys(lite, (uint64_t)(page >> 2) << 14, 0x4000) : NULL;
-        if (!src) {
-            i++;
-            continue;
-        }
-        uint64_t run = 1;
-        while (i + run < n) {
-            uint32_t np = surface_page_entry(lite, list, n, i + run);
-            if (!np) break;
-            uint8_t *next = hv_pvg_lite_phys(lite, (uint64_t)(np >> 2) << 14, 0x4000);
-            if (next != src + (run << 14)) break;
-            run++;
-        }
-        vm_address_t to = vm_base + (i << 14);
-        vm_prot_t cur, max;
-        vm_remap(mach_task_self(), &to, (vm_size_t)(run << 14), 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
-        i += run;
+    uint8_t *src0 = hv_pvg_lite_phys(lite, (uint64_t)(page0 >> 2) << 14, 0x4000);
+    BOOL contig = src0 != nil;
+    for (uint64_t k = 1; contig && k < n; k++) {
+        uint32_t np = surface_page_entry(lite, list, n, k);
+        if (!np || hv_pvg_lite_phys(lite, (uint64_t)(np >> 2) << 14, 0x4000) != src0 + (k << 14)) contig = NO;
     }
-    surface->object = [device newBufferWithBytesNoCopy:surface->mapped length:surface->length options:MTLResourceStorageModeShared
-                                           deallocator:^(void *at, NSUInteger size) { vm_deallocate(mach_task_self(), (vm_address_t)at, size); }];
-    surface->mapping_in_buffer = surface->object != nil;
+    if (contig) {
+        surface->mapped = src0;
+        surface->direct_ram = YES;
+        surface->object = [device newBufferWithBytesNoCopy:surface->mapped length:surface->length options:MTLResourceStorageModeShared deallocator:nil];
+        surface->mapping_in_buffer = NO;
+    } else {
+        vm_address_t vm_base = 0;
+        if (vm_allocate(mach_task_self(), &vm_base, surface->length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+            [self complain:[NSString stringWithFormat:@"surface %llu has no pages", mapping]];
+            return nil;
+        }
+        surface->mapped = (uint8_t *)vm_base;
+        for (uint64_t i = 0; i < n;) {
+            uint32_t page = surface_page_entry(lite, list, n, i);
+            uint8_t *src = page ? hv_pvg_lite_phys(lite, (uint64_t)(page >> 2) << 14, 0x4000) : NULL;
+            if (!src) {
+                i++;
+                continue;
+            }
+            uint64_t run = 1;
+            while (i + run < n) {
+                uint32_t np = surface_page_entry(lite, list, n, i + run);
+                if (!np) break;
+                uint8_t *next = hv_pvg_lite_phys(lite, (uint64_t)(np >> 2) << 14, 0x4000);
+                if (next != src + (run << 14)) break;
+                run++;
+            }
+            vm_address_t to = vm_base + (i << 14);
+            vm_prot_t cur, max;
+            vm_remap(mach_task_self(), &to, (vm_size_t)(run << 14), 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
+            i += run;
+        }
+        surface->object = [device newBufferWithBytesNoCopy:surface->mapped length:surface->length options:MTLResourceStorageModeShared
+                                               deallocator:^(void *at, NSUInteger size) { vm_deallocate(mach_task_self(), (vm_address_t)at, size); }];
+        surface->mapping_in_buffer = surface->object != nil;
+    }
     surfaces[key] = surface;
     if (planes >= 2) {
         surface->alloc = alloc;
@@ -2048,7 +2106,7 @@ static uint32_t surface_page_entry(HvPvgLite *lite, uint32_t list, uint64_t n, u
         /* '444f' surfaces are sampled through MTLPixelFormatRGB8_444_2P (542), which Metal only permits on an
            IOSurface; creating the IOSurface up front keeps plane 0/1 views (R8/RG8) and 542 views on the same
            backing store, and sync_iosurface_to_guest writes GPU-drawn planes back to guest pages on completion. */
-        if (copy_all || !surface->mapping_in_buffer || surface->fourcc == 0x34343466u || surface->fourcc == 0x66343434u)
+        if (copy_all || !surface->object || surface->fourcc == 0x34343466u || surface->fourcc == 0x66343434u)
             [self newIOSurface:surface mapping:mapping];
     }
     static int surface_log = -1;
@@ -3449,32 +3507,35 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
     tracing = hv_pvg_trace_on() != 0;
     if (tracing) fprintf(stderr, "trace: exec task %u, %u resources, %u buffers\n", task, nres, nbuf);
     double t_begin = now_seconds();
-    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLCommandBuffer> cb = nil;
     id<MTLBlitCommandEncoder> blit = nil;
     BOOL sync_after = NO;
-    /* From here to the commit nothing may be thrown past: the queue gives out 64 command buffers and then waits for one to
-       finish, and one that is never committed never does. */
+    /* Allocate the Metal command buffer lazily so CPU-only type==4 info execs skip GPU round-trips. */
     for (uint32_t i = 0; i < nres; i++) {
         HvObject *o = [self object:res[i * 2] task:task];
         if (!o) continue;
         if (o->mapped) refresh_pages(self, task, o);
-        if (o->surface) sync_iosurface(o->surface);
+        uint32_t rflags = res[i * 2 + 1];
+        if (o->surface && !((rflags & 2) && !(rflags & 1))) sync_iosurface(o->surface);
         static int pvg_tally = -1;
         if (pvg_tally < 0) pvg_tally = getenv("HV_PVG_TALLY") != NULL;
         if (pvg_tally && (o->entry[0] & 0xff) == OBJ_MAPPED_TEXTURE) {
             static uint32_t seen[256];
-            uint32_t f = res[i * 2 + 1] & 0xff, key = res[i * 2] & 0xff;
+            uint32_t f = rflags & 0xff, key = res[i * 2] & 0xff;
             if (seen[key] != f + 1) {
                 seen[key] = f + 1;
-                fprintf(stderr, "pvgres task %u ref %u mapped flags %x\n", task, res[i * 2], res[i * 2 + 1]);
+                fprintf(stderr, "pvgres task %u ref %u mapped flags %x\n", task, res[i * 2], rflags);
             }
         }
-        if (res[i * 2 + 1] & 1) o->guest_stale = NO, o->host_valid = NO; /* the guest wrote it */
+        if (rflags & 1) o->guest_stale = NO, o->host_valid = NO; /* the guest wrote it */
         if (o->guest_backed && !o->host_valid) {
-            if (!o->guest_stale) [self tryPage:o toGuest:NO task:task blit:&blit commandBuffer:cb];
+            if (!o->guest_stale) {
+                if (!cb) cb = [queue commandBuffer];
+                [self tryPage:o toGuest:NO task:task blit:&blit commandBuffer:cb];
+            }
             o->host_valid = YES;
         }
-        if (res[i * 2 + 1] & 4) sync_after = YES;
+        if (rflags & 4) sync_after = YES;
     }
     [blit endEncoding];
     /* Bit 1: this exec writes it, so the guest's copy is out of date from here on. Never
@@ -3490,12 +3551,6 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
                 }
             }
         }
-    if (written_iosurfaces.count) {
-        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            (void)done;
-            for (HvObject *s in written_iosurfaces) sync_iosurface_to_guest(s);
-        }];
-    }
     id e = nil; /* the open encoder */
     uint32_t etype = 0;
     for (uint32_t b = 0; b < nbuf; b++) {
@@ -3550,6 +3605,7 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
             continue;
         }
         if (e && type != etype) { [e endEncoding]; e = nil; } /* said to go on with an encoder of another type */
+        if (!cb) cb = [queue commandBuffer];
         if (!e && type == 1) e = [cb computeCommandEncoder], pipeline_set = NO;
         if (!e && type == 2) e = [cb blitCommandEncoder];
         etype = type;
@@ -3590,10 +3646,21 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
             if (!(res[i * 2 + 1] & 4)) continue;
             HvObject *o = [self object:res[i * 2] task:task];
             if (!o || !o->guest_backed) continue;
+            if (!cb) cb = [queue commandBuffer];
             [self tryPage:o toGuest:YES task:task blit:&back commandBuffer:cb];
             o->guest_stale = NO;
         }
         [back endEncoding];
+    }
+    if (!cb) {
+        exec_seq = 0;
+        return NO;
+    }
+    if (written_iosurfaces.count) {
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            (void)done;
+            for (HvObject *s in written_iosurfaces) sync_iosurface_to_guest(s);
+        }];
     }
     double t1 = now_seconds();
     [self commit:cb channel:ch stamp:stamp complete:YES];
@@ -4008,7 +4075,17 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         // returned must not be followed by a commit to its old target.
         os_unfair_lock_lock(&screen_lock);
         if (layer_generation == generation && layer == target) {
+#if TARGET_OS_IPHONE
+            int tdiv = hv_pvg_lite_thermal_div(lite);
+            uint32_t bhz = hv_pvg_lite_base_hz(lite);
+            if (bhz > 0 && tdiv > 1) {
+                [cb presentDrawable:drawable afterMinimumDuration:0.9 * (double)tdiv / (double)bhz];
+            } else {
+                [cb presentDrawable:drawable];
+            }
+#else
             [cb presentDrawable:drawable];
+#endif
             [cb commit];
             gpu_frames++;
         } else {

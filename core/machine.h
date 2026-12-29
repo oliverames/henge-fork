@@ -87,6 +87,7 @@ typedef struct HvStats {
     uint64_t words_inline, words_ool, words_pool; /* translated code size by part */
     uint64_t refills;
     uint64_t refill_el0_va[4]; /* EL0 light refills by guest VA: the shared region (6-14 GB), elsewhere below 64 GB, below 512 GB, above (how much a direct-mapped window could cover) */
+    uint64_t refill_el0_va32[16]; /* 32 GB VA buckets [0, 512 GB) for sizing a secondary heap window */
     uint64_t refill_map[2][3]; /* light refills by EL (0, 1) and the guest mapping they found: a 16 KB page, a block up to 32 MB, a bigger block */
     uint64_t wc_hits, wc_misses; /* L2 page-walk cache (HV_WALK_CACHE) hits and misses */
     uint64_t ijc_light;       /* branch-cache misses resolved without the dispatcher (hv_ijc_resolve) */         /* TLB misses filled by the light path (hv_tlb_refill) */
@@ -339,6 +340,8 @@ typedef struct HvMachine {
     uint32_t *seg_slots[HV_JIT_MAX_SEGS];
     uint32_t seg_slots_len[HV_JIT_MAX_SEGS], seg_slots_cap[HV_JIT_MAX_SEGS];
     uint32_t slot_trash_head; /* lock-free singly linked list through slot_xnext for aborted/discarded translations */
+    uint64_t kicker_next_wake; /* mach_absolute_time when kicker_thread plans to wake next */
+    uint32_t kicker_wake_seq;  /* ulock word bumped when a vCPU arms an earlier timer */
     uint32_t nslots;         /* slots ever handed out since the last full flush (may run past max_slots) */
     /* Slots freed when a code-cache segment was taken back (their exits went with it), handed out again before new
        ones: slot_free[slot_take++] while slot_take < nslot_free. Only changed with every CPU stopped. */
@@ -521,6 +524,8 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq);
 /* The owner: do what other CPUs asked. */
 void hv_cpu_process_requests(HvCpu *cpu);
 void hv_cpu_ack_wake(HvCpu *cpu);
+void hv_kicker_wake(HvMachine *m);
+void hv_kicker_wait(HvMachine *m, uint32_t seq, uint32_t timeout_us);
 void hv_big_lock(HvMachine *m);
 void hv_big_unlock(HvMachine *m);
 /* Let a waiting CPU run (the lock is held again on return). */

@@ -1956,7 +1956,10 @@ HV_PRESERVE_MOST int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     uint64_t tag = e->tag;
     if (cpu->m->stats_interval) {
         cpu->m->stats.refills++;
-        if (!el) cpu->m->stats.refill_el0_va[va - 0x180000000ull < (8ull << 30) ? 0 : va < (1ull << 36) ? 1 : va < (1ull << 39) ? 2 : 3]++;
+        if (!el) {
+            cpu->m->stats.refill_el0_va[va - 0x180000000ull < (8ull << 30) ? 0 : va < (1ull << 36) ? 1 : va < (1ull << 39) ? 2 : 3]++;
+            if (va < (1ull << 39)) cpu->m->stats.refill_el0_va32[(va >> 35) & 15u]++;
+        }
         cpu->m->stats.refill_map[el][w.block_size <= (1ull << HV_TLB_PAGE_BITS) ? 0 : w.block_size <= (32ull << 20) ? 1 : 2]++;
     }
     if (hv_tlb_is_none(tag) || hv_tlb_tag_va(tag) != (va & ~(uint64_t)PAGE_MASK)) return 1;
@@ -2616,7 +2619,9 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             if (!(cpu->cntv_ctl & 2u) && !(cpu->cntp_ctl & 1u) && p->vtimer_level && (now - cpu->cntvoff) < new_cval) {
                 if (!__atomic_load_n(p->vtimer_level, __ATOMIC_RELAXED)) {
                     cpu->cntv_cval = new_cval;
-                    cpu->timer_due = new_cval + cpu->cntvoff;
+                    uint64_t due = new_cval + cpu->cntvoff;
+                    cpu->timer_due = due;
+                    if (due && due < __atomic_load_n(&m->kicker_next_wake, __ATOMIC_RELAXED)) hv_kicker_wake(m);
                     if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
                     return cpu->helper_ret;
                 }
@@ -2630,7 +2635,9 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
                         fast_gic_update_local_self(g, cpu, c);
                         hv_gic_cpu_unlock(k);
                         cpu->cntv_cval = new_cval;
-                        cpu->timer_due = new_cval + cpu->cntvoff;
+                        uint64_t due = new_cval + cpu->cntvoff;
+                        cpu->timer_due = due;
+                        if (due && due < __atomic_load_n(&m->kicker_next_wake, __ATOMIC_RELAXED)) hv_kicker_wake(m);
                         if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
                         return cpu->helper_ret;
                     }

@@ -230,6 +230,14 @@ void hv_pvg_lite_set_thermal_hz_div(HvPvgLite *lite, int div) {
     }
 }
 
+int hv_pvg_lite_thermal_div(HvPvgLite *lite) {
+    return lite ? atomic_load_explicit(&lite->thermal_hz_div, memory_order_acquire) : 1;
+}
+
+uint32_t hv_pvg_lite_base_hz(HvPvgLite *lite) {
+    return lite ? lite->base_hz : 60;
+}
+
 /* The mode list and what goes with it, as the guest reads it: physical size, then the mode list at its rate. */
 static void display_put_modes(uint8_t *d, uint32_t w, uint32_t h) {
 #define PUT32(off, v) (*(uint32_t *)(d + (off)) = (uint32_t)(v))
@@ -885,21 +893,6 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
             }
         }
         if (blocked) break;
-        uint32_t op = hdr[0] & 0xffff;
-        uint64_t swap_next_due = 0;
-        if (op == 8) {
-            int div = atomic_load_explicit(&p->thermal_hz_div, memory_order_acquire);
-            if (div > 1 && p->base_hz >= 60) {
-                uint64_t period = (24000000ull * (uint64_t)div) / p->base_hz;
-                uint64_t now = mach_absolute_time();
-                uint64_t next = atomic_load_explicit(&p->next_swap_tick, memory_order_relaxed);
-                if (next && now < next) {
-                    p->chan_pending |= 1u << ch;
-                    break;
-                }
-                swap_next_due = (next && now - next < period) ? next + period : now + period;
-            }
-        }
         uint32_t *copy = NULL;
         if (p->metal) {
             /* Too much waiting there, or no memory for more: the rest stays in the ring for a later poll. */
@@ -911,7 +904,6 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
             ring_read(p, table, size, rd, copy, hdr[1]);
             memcpy(copy, hdr, sizeof hdr); /* as checked above, whatever the ring says by now */
         }
-        if (swap_next_due) atomic_store_explicit(&p->next_swap_tick, swap_next_due, memory_order_relaxed);
         channel_command(p, table, size, rd, hdr);
         p->submitted[ch] = hdr[2];
         if (copy) {
