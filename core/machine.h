@@ -210,6 +210,7 @@ typedef struct HvPerCpu {
     pthread_mutex_t wake_mu;
     pthread_cond_t wake_cv;
     int wake_pending;
+    const uint8_t *vtimer_level; /* &gic->cpu[i].level[HV_PPI_VTIMER], for lock-free fast MSR CNTV_TVAL/CVAL */
     /* Work other CPUs ask of this one (only the owner may touch its TLB and
        branch cache while it runs). Posting bumps req_seq; the owner does the
        work at its next dispatcher entry and publishes ack_seq. */

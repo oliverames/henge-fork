@@ -267,6 +267,7 @@ int main(void) {
             0xd503201fu, /* nop (stop) */
         };
         memcpy(code, ttbr0_prog, sizeof ttbr0_prog);
+        hv_invalidate_code(&m, ADDR(code));
         TestProgram tp = {"fast_ttbr0", NULL, code, code + sizeof ttbr0_prog - 4};
         hv_cpu_reset(&c, &m);
         __uint128_t v0_want = ((__uint128_t)0x0123456789abcdefull << 64) | 0xfedcba9876543210ull;
@@ -284,6 +285,46 @@ int main(void) {
         check("fast_ttbr0", "v31 low preserved", (uint64_t)c.v[31], (uint64_t)v31_want);
         check("fast_ttbr0", "v31 high preserved", (uint64_t)(c.v[31] >> 64), (uint64_t)(v31_want >> 64));
         (void)tp;
+    }
+
+    /* Inline MRS CNTV_CTL_EL0 (flagless, 0 MRS traps) + zero-NEON fast MSR CNTV_TVAL_EL0. */
+    {
+        static const uint32_t timer_prog[] = {
+            0xd2aa0003u, /* movz x3, #0x5000, lsl #16 (NZCV = 0x50000000) */
+            0xd51b4203u, /* msr nzcv, x3 */
+            0xd53be320u, /* mrs x0, cntv_ctl_el0 */
+            0xd53be326u, /* mrs x6, cntv_ctl_el0 (stolen reg) */
+            0xd2802001u, /* movz x1, #0x100 */
+            0xd51be301u, /* msr cntv_tval_el0, x1 (fast zero-NEON path when disabled) */
+            0xd53b4202u, /* mrs x2, nzcv */
+            0xd503201fu, /* nop (stop) */
+        };
+        memcpy(code, timer_prog, sizeof timer_prog);
+        hv_invalidate_code(&m, ADDR(code));
+        m.stats_interval = 1000000;
+        static const struct { uint64_t ctl, cval, want; } tcases[4] = {
+            {0, 0, 0},
+            {1, 0, 5},
+            {3, 0, 7},
+            {1, ~0ull, 1},
+        };
+        for (int ti = 0; ti < 4; ti++) {
+            hv_cpu_reset(&c, &m);
+            c.cntv_ctl = tcases[ti].ctl;
+            c.cntv_cval = tcases[ti].cval;
+            __uint128_t v0_want = ((__uint128_t)0xabcdef0123456789ull << 64) | 0x13579bdf2468ace0ull;
+            c.v[0] = v0_want;
+            c.pc = ADDR(code);
+            m.stop_pc = ADDR(code) + sizeof timer_prog - 4;
+            uint64_t mrs_before = m.stats.helper[HV_OP_MRS];
+            hv_run(&c);
+            check("cntv_ctl_inline", "x0 matches expected ctl", c.x[0], tcases[ti].want);
+            check("cntv_ctl_inline", "stolen x6 matches expected ctl", c.x[6], tcases[ti].want);
+            check("cntv_ctl_inline", "NZCV preserved", c.x[2], 0x50000000ull);
+            check("cntv_ctl_inline", "v0 preserved", (uint64_t)c.v[0], (uint64_t)v0_want);
+            check("cntv_ctl_inline", "0 MRS traps", m.stats.helper[HV_OP_MRS] - mrs_before, 0);
+        }
+        m.stats_interval = 0;
     }
 
     printf("%d checks, %d failures\n", checks, failures);

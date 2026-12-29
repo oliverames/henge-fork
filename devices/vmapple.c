@@ -339,6 +339,7 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     m->tick = tick;
     m->timer_tick = timer_tick;
     m->tick_opaque = b;
+    for (int i = 0; i < b->ncpus; i++) m->percpu[i].vtimer_level = &b->gic->cpu[i].level[HV_PPI_VTIMER];
     cpu->m = m;
     return 0;
 }

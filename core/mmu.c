@@ -1601,10 +1601,33 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
     if (!m || !p || !m->chain || m->trace || m->log >= 2 || cpu->halted || cpu->off) return 0;
     uint32_t op = info->op & 0xffu;
     if (op == HV_OP_MSR) {
-        if (cpu->el == 0) return 0;
         uint32_t insn = info->insn;
         if (((insn >> 19) & 3u) == 0) return 0; /* MSR (immediate) */
         uint32_t reg = (insn >> 5) & 0xffffu;
+        /* CNTV_TVAL_EL0 (S3_3_C14_C3_0) / CNTV_CVAL_EL0 (S3_3_C14_C3_2): zero-NEON fast timer re-arm. */
+        if (reg == (3u << 14 | 3u << 11 | 14u << 7 | 3u << 3 | 0u) ||
+            reg == (3u << 14 | 3u << 11 | 14u << 7 | 3u << 3 | 2u)) {
+            if (cpu->el == 0 && !((cpu->cntkctl_el1 >> 8) & 1u)) return 0;
+            uint64_t now = fast_host_now();
+            if (now == ~0ull) return 0;
+            uint64_t new_cval = reg == (3u << 14 | 3u << 11 | 14u << 7 | 3u << 3 | 0u)
+                              ? (now - cpu->cntvoff + (uint64_t)(int64_t)(int32_t)xt) : xt;
+            if (!(cpu->cntv_ctl & 1u)) {
+                cpu->cntv_cval = new_cval;
+                if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
+                return cpu->helper_ret;
+            }
+            /* Enabled, unmasked virtual timer re-armed in the future while PPI line is low and physical timer is off. */
+            if (!(cpu->cntv_ctl & 2u) && !(cpu->cntp_ctl & 1u) && p->vtimer_level &&
+                (now - cpu->cntvoff) < new_cval && !__atomic_load_n(p->vtimer_level, __ATOMIC_RELAXED)) {
+                cpu->cntv_cval = new_cval;
+                cpu->timer_due = new_cval + cpu->cntvoff;
+                if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
+                return cpu->helper_ret;
+            }
+            return 0;
+        }
+        if (cpu->el == 0) return 0;
         /* TTBR0_EL1 (S3_0_C2_C0_0): process switch without saving/restoring NEON q0..q31. */
         if (reg != (3u << 14 | 0u << 11 | 2u << 7 | 0u << 3 | 0u)) return 0;
         if (hv_knob[HV_K_EL0WINDOW] || hv_knob[HV_K_SHAREDKEEP] >= 2 || hv_knob[HV_K_NOSTASH] ||

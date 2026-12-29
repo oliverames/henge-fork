@@ -152,10 +152,12 @@ typedef struct HvCpu {
     uint64_t commpage_tb;      /* 0x5e0: Darwin commpage timebase offset pointer (0xfffffc088) */
     char exit_req_pad_pre[0x600 - 0x5e8];
     uint32_t exit_req;         /* 0x600: set (by another thread too) to make chained blocks leave; isolated 128 B line */
+    char exit_req_pad_post[0x680 - 0x604];
+    uint64_t cntv_ctl;         /* 0x680: virtual timer control (ENABLE/IMASK), read inline by MRS CNTV_CTL_EL0 */
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from x28, as the
        translated code adds it with one ADD. */
-    char ret_pad[HV_CPU_RET_TAB - 0x604];
+    char ret_pad[HV_CPU_RET_TAB - 0x688];
     uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES];
 
     /* The rest is only touched by C. */
@@ -200,8 +202,7 @@ typedef struct HvCpu {
     uint32_t next_cid, kernel_gen;
     uint64_t ttbr0_changed_at; /* --stats: host time of the last TTBR0 change */
 
-    /* Generic timer: physical and virtual. The counter is host time scaled to 24 MHz. */
-    uint64_t cntv_ctl;
+    /* Generic timer: physical (virtual ctl/cval live above for inline MRS). Counter is host time at 24 MHz. */
     uint64_t cntp_ctl, cntp_cval;
 
     uint32_t index;          /* which CPU: m->percpu[index] holds its caches and interrupt lines */
@@ -236,6 +237,7 @@ typedef struct HvCpu {
 #define HV_CPU_ESR_EL1     0x3b0
 #define HV_CPU_FAR_EL1     0x3b8
 #define HV_CPU_EXIT_REQ    0x600
+#define HV_CPU_CNTV_CTL    0x680
 #define HV_CPU_COMMPAGE_TB 0x5e0
 #define HV_CPU_EL0_CNT     0x3c4
 #define HV_CPU_LAST_STUB   0x3c8
@@ -337,6 +339,7 @@ _Static_assert(offsetof(HvCpu, tpidr_el0) - HV_CPU_BASE == HV_CPU_TPIDR_EL0, "Hv
 _Static_assert(offsetof(HvCpu, daif) - HV_CPU_BASE == HV_CPU_DAIF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, far_el1) - HV_CPU_BASE == HV_CPU_FAR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, exit_req) - HV_CPU_BASE == HV_CPU_EXIT_REQ, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, cntv_ctl) - HV_CPU_BASE == HV_CPU_CNTV_CTL, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, last_stub) - HV_CPU_BASE == HV_CPU_LAST_STUB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ijc_salt) - HV_CPU_BASE == HV_CPU_IJC_SALT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, excl_addr) - HV_CPU_BASE == HV_CPU_EXCL_ADDR, "HvCpu layout");

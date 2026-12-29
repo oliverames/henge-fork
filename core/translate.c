@@ -2560,6 +2560,37 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
             }
         }
         return 1;
+    case SR(3, 3, 14, 3, 1): { /* CNTV_CTL_EL0: (ctl & 3) | (((ctl & 1) && now >= cval) ? 4 : 0), flagless */
+        if (!read || !el1) return 0;
+        static int cntv_type = -1;
+        if (cntv_type < 0) cntv_type = *(volatile uint8_t *)(uintptr_t)COMMPAGE_TIMEBASE_TYPE;
+        if (cntv_type == 0) return 0;
+        if (rt == 31) return 1;
+        rc_flush_all(e);
+        int dst = is_stolen(rt) ? 6 : rt;
+        if (cntv_type == 1) put(e, 0xd5033fdfu);
+        put(e, (cntv_type == 1 ? 0xd53be040u : cntv_type == 2 ? 0xd53be0c0u : 0xd53cfac0u) | 15u);
+        put(e, LDR_X(6, 28, HV_CPU_COMMPAGE_TB));
+        put(e, LDR_X(6, 6, 0));
+        put(e, ADD_LSL(15, 15, 6, 0));
+        put(e, LDR_X(6, 28, HV_CPU_CNTVOFF));
+        put(e, SUB_X(15, 15, 6));                                /* x15 = virtual now (a) */
+        put(e, LDR_X(6, 28, HV_CPU_CNTV_CVAL));                  /* x6 = cntv_cval (b) */
+        put(e, SUB_X(7, 15, 6));                                 /* x7 = a - b (d) */
+        put(e, 0xca000000u | (6u << 16) | (15u << 5) | 15u);     /* eor x15, x15, x6 (a ^ b) */
+        put(e, 0x8a000000u | (6u << 16) | (15u << 5) | 6u);      /* and x6, x15, x6 ((a ^ b) & b) */
+        put(e, 0x8a200000u | (15u << 16) | (7u << 5) | 7u);      /* bic x7, x7, x15 (d & ~(a ^ b)) */
+        put(e, 0xaa000000u | (7u << 16) | (6u << 5) | 6u);       /* orr x6, x6, x7 (bit 63 = a < b) */
+        put(e, UBFM_X(6, 6, 63, 63));                            /* lsr x6, x6, #63 */
+        put(e, 0x5280002fu);                                     /* movz w15, #1 */
+        put(e, 0x4b000000u | (6u << 16) | (15u << 5) | 6u);      /* sub w6, w15, w6 (w6 = a >= b) */
+        put(e, LDR_X(7, 28, HV_CPU_CNTV_CTL));
+        put(e, 0x12000400u | (7u << 5) | 7u);                    /* and w7, w7, #3 */
+        put(e, 0x0a000000u | (7u << 16) | (6u << 5) | 6u);       /* and w6, w6, w7 (enable & ge) */
+        put(e, 0x2a000000u | (6u << 16) | (2u << 10) | (7u << 5) | (uint32_t)dst); /* orr wdst, w7, w6, lsl #2 */
+        if (dst != rt) put(e, STR_X(dst, 28, slot_of(rt)));
+        return 1;
+    }
     case SR(3, 0, 1, 0, 0):  /* SCTLR_EL1 (writes use translate_msr_inline) */
     case SR(3, 0, 2, 0, 0):  /* TTBR0_EL1 (writes switch process) */
     case SR(3, 0, 2, 0, 1):  /* TTBR1_EL1 (writes use translate_msr_inline) */
