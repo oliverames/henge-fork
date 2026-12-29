@@ -170,7 +170,7 @@ typedef struct HvCpu {
     /* TLB slots (table << HV_TLB_BITS | index) filled with user addresses since the
        last user flush, so a context switch clears those instead of scanning all
        three tables. More than HV_USER_FILLS means: scan. */
-#define HV_USER_FILLS 2048
+#define HV_USER_FILLS 4096
     uint16_t user_fills[HV_USER_FILLS];
     uint32_t nuser_fills;
     /* The same for kernel entries, so a whole-TLB flush (macOS 27 asks for hundreds a second) clears

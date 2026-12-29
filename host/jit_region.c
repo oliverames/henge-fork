@@ -108,6 +108,13 @@ void hv_jit_finish_words(HvJitRegion *region, uint32_t *const *words, size_t n) 
     __asm__ volatile("dsb ish\n\tisb" ::: "memory");
 }
 
+void hv_jit_write_stw_begin(HvJitRegion *region) {
+    (void)region;
+#if TARGET_OS_OSX
+    if (!region->rw_diff) pthread_jit_write_protect_np(0);
+#endif
+}
+
 void hv_jit_poison(HvJitRegion *region, uint32_t *start, size_t words) {
 #if TARGET_OS_OSX
     if (!region->rw_diff) pthread_jit_write_protect_np(0); /* MAP_JIT: a direct write faults until this */

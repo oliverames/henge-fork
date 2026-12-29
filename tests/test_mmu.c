@@ -738,6 +738,43 @@ int main(void) {
         pt_ram->code_pages[pt_pg] = 0;
         pt_ram->code_pages[st_pg] = 0;
 
+        /* Spatial 4-page L3 prefill in hv_tlb_refill: fills empty neighbors in the same 64 KB group,
+           never evicts an occupied slot, and keeps code-page neighbors read-only. */
+        {
+            uint64_t gva = 0x100040000ull; /* 64 KB aligned */
+            map(r0b, 14, 48, gva + 0x0000, 3, (PT_PA + 0x20000) | PAGE | AF | AP(1), 0);
+            map(r0b, 14, 48, gva + 0x4000, 3, (PT_PA + 0x24000) | PAGE | AF | AP(1), 0);
+            map(r0b, 14, 48, gva + 0x8000, 3, (PT_PA + 0x28000) | PAGE | AF | AP(1), 0);
+            map(r0b, 14, 48, gva + 0xc000, 3, (PT_PA + 0x2c000) | PAGE | AF | AP(1), 0);
+            uint64_t code_pg = ((PT_PA + 0x28000) - pt_ram->pa) >> HV_TLB_PAGE_BITS;
+            pt_ram->code_pages[code_pg] = 1;
+            cpu.ttbr0_el1 = (1ull << 48) | r0b;
+            hv_tlb_flush(&cpu);
+            /* Occupy neighbor 3's slot with a sentinel entry to verify prefill never evicts live entries. */
+            uint32_t s3 = (uint32_t)((gva + 0xc000) >> 14) & (HV_TLB_SIZE - 1);
+            uint64_t sentinel_va = 0x20004c000ull;
+            hv_tlb_ent(&cpu, s3, 0)->tag = sentinel_va - HV_TLB_ADJ;
+            hv_tlb_ent(&cpu, s3, 0)->addend = 0x1234;
+            hv_tlb_refill(&cpu, gva + 0x0000, (1u << 9) | (0u << 1) | (7u << 3) | 1u);
+            uint64_t t1 = hv_tlb_ent(&cpu, (uint32_t)((gva + 0x4000) >> 14) & (HV_TLB_SIZE - 1), 0)->tag;
+            uint64_t t2 = hv_tlb_ent(&cpu, (uint32_t)((gva + 0x8000) >> 14) & (HV_TLB_SIZE - 1), 0)->tag;
+            uint64_t t3 = hv_tlb_ent(&cpu, s3, 0)->tag;
+            checks += 3;
+            if (!hv_tlb_is_rw(t1) || hv_tlb_tag_va(t1) != gva + 0x4000) {
+                printf("  FAIL spatial prefill missed empty RW neighbor 1: %llx\n", (unsigned long long)t1);
+                failures++;
+            }
+            if (!hv_tlb_is_r(t2) || hv_tlb_is_rw(t2) || hv_tlb_tag_va(t2) != gva + 0x8000) {
+                printf("  FAIL spatial prefill must mark code-page neighbor 2 RO: %llx\n", (unsigned long long)t2);
+                failures++;
+            }
+            if (hv_tlb_tag_va(t3) != sentinel_va) {
+                printf("  FAIL spatial prefill evicted occupied neighbor 3: %llx\n", (unsigned long long)t3);
+                failures++;
+            }
+            pt_ram->code_pages[code_pg] = 0;
+        }
+
         m.stats_interval = 0;
         hv_knob[HV_K_WALKCACHE] = saved_wc;
     }

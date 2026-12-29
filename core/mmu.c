@@ -77,8 +77,15 @@ static void wc_bump_remote(HvCpu *target) {
     if (target->pc_state) __atomic_fetch_add(&target->pc_state->wc_gen, 1, __ATOMIC_SEQ_CST);
 }
 
-static void mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out, int use_cache) {
+typedef struct HvL3Ctx {
+    const uint64_t *l3_host;
+    uint32_t l3_idx;
+    int ap_table;
+} HvL3Ctx;
+
+static void mmu_walk_ctx(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out, int use_cache, HvL3Ctx *l3ctx) {
     *out = (HvWalk){0};
+    if (l3ctx) l3ctx->l3_host = NULL;
     uint64_t sctlr = cpu->sctlr_el1;
     if (!(sctlr & 1)) {
         /* MMU off: flat, everything allowed. Data is Device-nGnRnE, fetches Normal. */
@@ -116,7 +123,7 @@ static void mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out,
     uint64_t ttbr_base = (hi ? cpu->ttbr1_el1 : cpu->ttbr0_el1) & OA_MASK & ~1ull;
     uint64_t base = ttbr_base;
     int ap_table = 0, pxn_table = 0, uxn_table = 0;
-    const uint64_t *l3_host = NULL;
+    const uint64_t *l3_host = NULL, *l3_tbl = NULL;
 
     HvPerCpu *pc = (use_cache && levels >= 2) ? cpu->pc_state : NULL;
     uint64_t wc_tag = 0;
@@ -144,7 +151,7 @@ static void mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out,
                                                                                         : NULL;
         if (hit) {
             uint64_t val = hit->l3_val;
-            l3_host = (const uint64_t *)(uintptr_t)(val & ~0xfffull);
+            l3_host = l3_tbl = (const uint64_t *)(uintptr_t)(val & ~0xfffull);
             ap_table = (int)(val & 3);
             pxn_table = (int)((val >> 2) & 1);
             uxn_table = (int)((val >> 3) & 1);
@@ -184,6 +191,7 @@ static void mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out,
                 if (r && base + (1ull << g) - r->pa <= r->size) {
                     uintptr_t hp = (uintptr_t)(r->host + (base - r->pa));
                     if (!(hp & 0xfffull)) {
+                        l3_tbl = (const uint64_t *)hp;
                         HvWalkCacheEntry *w0 = &pc->wc_ent[wc_base];
                         if (w0->tag && (w0->tag != wc_tag || w0->ttbr_base != ttbr_base)) pc->wc_ent[wc_base + 1] = *w0;
                         w0->l3_val = (uint64_t)hp | (uint64_t)(ap_table & 3) | ((uint64_t)pxn_table << 2) | ((uint64_t)uxn_table << 3);
@@ -230,9 +238,21 @@ static void mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out,
         }
         if ((sctlr >> 19) & 1 && !read_only && (el == 0 ? el0_access : 1)) out->x = 0; /* WXN */
         int ok = acc == HV_ACC_READ ? out->r : acc == HV_ACC_WRITE ? out->w : out->x;
-        if (!ok) out->fsc = HV_FSC_PERMISSION(level);
+        if (!ok) {
+            out->fsc = HV_FSC_PERMISSION(level);
+            return;
+        }
+        if (l3ctx && level == 3 && g == HV_TLB_PAGE_BITS && l3_tbl) {
+            l3ctx->l3_host = l3_tbl;
+            l3ctx->l3_idx = (uint32_t)idx;
+            l3ctx->ap_table = ap_table;
+        }
         return;
     }
+}
+
+static void mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out, int use_cache) {
+    mmu_walk_ctx(cpu, va, acc, el, out, use_cache, NULL);
 }
 
 void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
@@ -926,7 +946,8 @@ static void itlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
    HV_WALK_ANY: a process switch, which saves and restores many entries and the stashes. */
 #define HV_WALK_ANY (~0ull)
 #define WALK_LOG 8
-#define WALK_PAGE_BITS 0x00ffffffffffc000ull /* by the low 56 bits, as drops compare tagged addresses */
+#define WALK_PAGE_BITS 0x00ffffffffffc000ull  /* by the low 56 bits, as drops compare tagged addresses */
+#define WALK_GROUP_BITS 0x00ffffffffff0000ull /* 64 KB aligned 4-page spatial prefill group */
 
 static void walk_begin(HvCpu *cpu, uint64_t va) {
     HvPerCpu *p = cpu->pc_state;
@@ -936,6 +957,14 @@ static void walk_begin(HvCpu *cpu, uint64_t va) {
        A release store (walks_elsewhere's acquire fence pairs with it; walk_end's release does not order a later store). */
     __atomic_store_n(&p->walk_page[k & (WALK_LOG - 1)], va == HV_WALK_ANY ? HV_WALK_ANY : va & WALK_PAGE_BITS, __ATOMIC_RELEASE);
     __atomic_add_fetch(&p->walk_seq, 1, __ATOMIC_SEQ_CST); /* after the log entry, as its release */
+}
+
+static void walk_begin_group(HvCpu *cpu, uint64_t va) {
+    HvPerCpu *p = cpu->pc_state;
+    if (!p) return;
+    uint32_t k = p->walk_seq >> 1;
+    __atomic_store_n(&p->walk_page[k & (WALK_LOG - 1)], (va & WALK_GROUP_BITS) | 1ull, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&p->walk_seq, 1, __ATOMIC_SEQ_CST);
 }
 
 static void walk_end(HvCpu *cpu) {
@@ -982,7 +1011,15 @@ static int walks_elsewhere(HvCpu *target, uint32_t s1, uint32_t s2, uint64_t va,
     uint64_t lo = va & WALK_PAGE_BITS, span = npages << HV_TLB_PAGE_BITS;
     for (uint32_t k = k1; k != k2; k++) {
         uint64_t pg = __atomic_load_n(&p->walk_page[k & (WALK_LOG - 1)], __ATOMIC_RELAXED);
-        if (pg == HV_WALK_ANY || ((pg - lo) & 0x00ffffffffffffffull) < span) return 0;
+        if (pg == HV_WALK_ANY) return 0;
+        if (pg & 1u) {
+            uint64_t g_lo = pg & ~1ull;
+            if (((g_lo - lo) & 0x00ffffffffffffffull) < span ||
+                ((lo - g_lo) & 0x00ffffffffffffffull) < (4ull << HV_TLB_PAGE_BITS))
+                return 0;
+        } else if (((pg - lo) & 0x00ffffffffffffffull) < span) {
+            return 0;
+        }
     }
     /* and no later walk wrote over an entry while it was read: walk k1 + WALK_LOG writes k1's entry once walk_seq is
        2 (k1 + WALK_LOG), before it goes odd */
@@ -1197,6 +1234,62 @@ const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *av
    the page). Called by hv_helper_thunk with the guest's SIMD registers live,
    so nothing here may use them (see read_desc). flags: bit 0 write, bits 2..1
    the TLB table (0 EL0 or unprivileged, 1 EL1, 2 EL1 with PAN), bits 8..3 bytes - 1. */
+/* Prefill up to 3 neighbor 16 KB pages in the same 64 KB aligned L3 sub-line (already in L1d)
+   into EMPTY TLB slots only, so sequential scans take 1/4 as many light refills without evicting
+   any live working-set entry. Runs inside walk_begin_group .. walk_end. */
+static void prefill_l3_neighbors(HvCpu *cpu, uint64_t va, int el, const HvL3Ctx *ctx) {
+    if (cpu->m->watch_va || cpu->m->watch_pa) return;
+    int is_kern = ((va >> 55) & 1) != 0;
+    if (!is_kern) {
+        if (cpu->nuser_fills + 4 >= HV_USER_FILLS) return;
+    } else {
+        if (cpu->nkernel_fills + 4 >= HV_KERNEL_FILLS) return;
+    }
+    int table = hv_tlb_table(cpu, el);
+    int pan_on = el != 0 && (cpu->pstate_extra & HV_PSTATE_PAN) != 0;
+    uint32_t base_idx = ctx->l3_idx & ~3u;
+    uint64_t base_va = va & ~(uint64_t)0xffffull;
+    int ap_table = ctx->ap_table;
+    for (uint32_t k = 0; k < 4; k++) {
+        uint32_t idx_k = base_idx + k;
+        if (idx_k == ctx->l3_idx) continue;
+        uint64_t va_k = base_va + ((uint64_t)k << HV_TLB_PAGE_BITS);
+        uint32_t slot_k = (uint32_t)(va_k >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+        HvTlbEntry *ek = hv_tlb_ent(cpu, slot_k, table);
+        if (!hv_tlb_is_none(ek->tag)) continue; /* never evict an existing entry */
+        uint64_t desc = __atomic_load_n(&ctx->l3_host[idx_k], __ATOMIC_RELAXED);
+        if ((desc & 0x403ull) != 0x403ull) continue; /* must be valid 16 KB L3 leaf with AF=1 */
+        int ap = (int)((desc >> 6) & 3u);
+        int el0_access = (ap & 1) && !(ap_table & 1);
+        int read_only = (ap & 2) || (ap_table & 2);
+        int r_k, w_k;
+        if (el == 0) {
+            r_k = el0_access;
+            w_k = el0_access && !read_only;
+        } else {
+            int pan = pan_on && el0_access;
+            r_k = !pan;
+            w_k = !pan && !read_only;
+        }
+        if (!r_k) continue;
+        uint64_t pa_k = desc & OA_MASK & ~PAGE_MASK;
+        HvRam *rk = ram_of(cpu->m, pa_k);
+        if (!rk || pa_k < rk->pa || pa_k + PAGE_MASK + 1 - rk->pa > rk->size) continue;
+        uint64_t pg_k = (pa_k - rk->pa) >> HV_TLB_PAGE_BITS;
+        int rw_k = w_k && !rk->readonly && !__atomic_load_n(&rk->code_pages[pg_k], __ATOMIC_RELAXED);
+        if (!is_kern) {
+            cpu->user_fills[cpu->nuser_fills++] = (uint16_t)hv_tlb_code(slot_k, table);
+        } else {
+            cpu->kernel_fills[cpu->nkernel_fills++] = (uint16_t)hv_tlb_code(slot_k, table);
+        }
+        if (rw_k) write_bloom_set(cpu->pc_state, pg_k);
+        int64_t addend = (int64_t)((uint64_t)(uintptr_t)(rk->host + (pa_k - rk->pa)) - va_k);
+        uint64_t tag = rw_k ? va_k - HV_TLB_ADJ : va_k - (HV_TLB_ADJ + 1);
+        __atomic_store_n(&ek->addend, addend, __ATOMIC_RELAXED);
+        __atomic_store_n(&ek->tag, tag, __ATOMIC_RELEASE);
+    }
+}
+
 HV_PRESERVE_MOST int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     int write = flags & 1, table = (flags >> 1) & 3;
     uint32_t bytes = ((flags >> 3) & 63) + 1;
@@ -1209,9 +1302,13 @@ HV_PRESERVE_MOST int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
        back off in their fast check, so any aligned offset inside the page passes. */
     if (!(flags & (1u << 10)) && bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) return 1;
     HvWalk w;
-    walk_begin(cpu, va);
-    mmu_walk(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w, hv_knob[HV_K_WALKCACHE]);
-    if (!w.fsc) tlb_fill(cpu, va, el, &w);
+    HvL3Ctx l3ctx;
+    walk_begin_group(cpu, va);
+    mmu_walk_ctx(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w, hv_knob[HV_K_WALKCACHE], &l3ctx);
+    if (!w.fsc) {
+        tlb_fill(cpu, va, el, &w);
+        if (l3ctx.l3_host) prefill_l3_neighbors(cpu, va, el, &l3ctx);
+    }
     walk_end(cpu);
     if (w.fsc) return 1;
     HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);

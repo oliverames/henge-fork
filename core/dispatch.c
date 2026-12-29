@@ -202,6 +202,7 @@ void hv_evict_blocks(HvMachine *m) {
         m->slot_free[nfree++] = idx;
     }
     m->seg_slots_len[seg] = 0;
+    hv_jit_write_stw_begin(r);
     for (uint32_t k = m->tseg_head[seg]; k;) {
         uint32_t idx = k - 1u;
         k = m->slot_tnext[idx];
@@ -227,13 +228,13 @@ void hv_evict_blocks(HvMachine *m) {
                 if (!w) abort();
                 words = w, nwords_cap = cap;
             }
-            hv_jit_write(r, site, &insn, 4);
+            hv_jit_write_stw_u32(r, site, insn);
             words[nwords++] = site;
             uint32_t *cond = hv_slot_dec(m, m->slot_cond[idx]);
             if (cond) { /* the hot part's conditional branch went to the exit's B before it was chained */
                 insn = *cond;
                 if (hv_branch_retarget(&insn, site - cond)) {
-                    hv_jit_write(r, cond, &insn, 4);
+                    hv_jit_write_stw_u32(r, cond, insn);
                     words[nwords++] = cond;
                 }
             }

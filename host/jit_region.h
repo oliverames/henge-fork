@@ -56,6 +56,11 @@ void hv_jit_finish_branch(HvJitRegion *region, uint32_t *word);
 void hv_jit_finish_words(HvJitRegion *region, uint32_t *const *words, size_t n);
 /* Debugging (HV_JIT_POISON): zero `words` instructions at start (an executable address), so running them faults. */
 void hv_jit_poison(HvJitRegion *region, uint32_t *start, size_t words);
+/* Stop-the-world batch patching (all vCPUs parked): enable writes once, write words without per-word barriers, then hv_jit_finish_words. */
+void hv_jit_write_stw_begin(HvJitRegion *region);
+static inline void hv_jit_write_stw_u32(HvJitRegion *region, uint32_t *site, uint32_t word) {
+    *(uint32_t *)((uint8_t *)site + region->rw_diff) = word;
+}
 
 /* Space for `words` instructions, or NULL when the region is full. */
 uint32_t *hv_jit_reserve(HvJitRegion *region, size_t words);

@@ -152,7 +152,7 @@ _Static_assert(HV_MAX_CPUS <= UINT16_MAX, "HvBlock.maker width");
    tagged by ASID keeps them. Any TLBI that could touch the address space
    (here or from another CPU) bumps gen; a stash whose gen moved is dropped. */
 #define HV_STASHES 16
-#define HV_STASH_CAP 1024
+#define HV_STASH_CAP 2048
 typedef struct HvTlbStash {
     uint64_t ttbr0;      /* the address space (0: empty); read by other CPUs */
     uint32_t gen;        /* bumped by TLBIs (atomic) */
@@ -178,7 +178,8 @@ typedef struct HvPerCpu {
     /* Interrupt lines into this CPU, driven by the GIC. First and together:
        translated code reads both with one load (HvCpu.lines_ptr). Isolated on
        its own 128 B Apple Silicon cache line from local-only IJC fields. */
-    _Alignas(128) int irq_line, fiq_line;
+    _Alignas(128) int irq_line;
+    int fiq_line;
     _Alignas(128) uint64_t *ijc; /* indirect-branch cache tables (cpu->ijc points here) */
     uint64_t ijc_pages[2][1024]; /* hashed bitmap of the user pages any process cached targets in (for all-ASID TLBIs) */
     /* Hashed bitmap of (page, salt) pairs with cached targets: a TLBI for one
@@ -218,7 +219,8 @@ typedef struct HvPerCpu {
     struct { uint32_t op1, crn, crm, op2; uint64_t xt; } req[64]; /* TLBIs to apply */
     uint32_t nijc_page;
     uint64_t ijc_page[16];       /* code changed: cached targets to forget (hv_ijc_drop_code_page), queued as req */
-    _Alignas(128) uint64_t req_seq, ack_seq;
+    _Alignas(128) uint64_t req_seq;
+    _Alignas(128) uint64_t ack_seq;
     /* active: inside the dispatcher loop (0 while parked: WFI, powered off, at a
        flush barrier). tlb_live: active and not itself waiting for acks, i.e. it
        may be using TLB entries right now. */
@@ -242,6 +244,7 @@ typedef struct HvPerCpu {
     _Alignas(128) uint64_t seg_hits[HV_JIT_MAX_SEGS]; /* per-CPU block resolution hits per JIT segment (no cross-CPU atomic ping-pong) */
     uint64_t write_bloom[HV_WRITE_BLOOM_WORDS]; /* RAM pages mapped writable since last full TLB flush */
 } HvPerCpu;
+_Static_assert(offsetof(HvPerCpu, fiq_line) == offsetof(HvPerCpu, irq_line) + 4, "irq_line and fiq_line must be adjacent for 8-byte load");
 
 enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
 #define HV_REQ_TLB_ALL 1u   /* drop the whole TLB and branch cache */
