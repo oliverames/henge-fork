@@ -2370,7 +2370,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 uint32_t go = ~0u;
                 int kwin_paired = 0;
                 int w2s_g = (gwin == 1) ? hv_window_win2_shift() : 0;
-                int gwin2_hot = (gwin == 1 && w2s_g && e->block_va >= (1ull << 36) &&
+                int gwin2_hot = (gwin == 1 && w2s_g &&
+                                 (e->block_va >= (1ull << 36) || (hv_knob[HV_K_WIN2FIRST] && win_bits == 2)) &&
                                  !((e->sp_derived_mask >> op.rn) & 1u) && !gwin_const_in && ch != 7);
                 if (gwin2_hot) grp->win = 3;
                 if (!gwin_const_in) {
@@ -2440,9 +2441,10 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 host = 7;
                 use_pin2 = 1;
             }
-            int reuse_win = grp->win && !grp->has_slot && e->pin_win;
-            uint32_t addend_off = (grp->win && !grp->has_slot) ? (grp->win == 2 ? HV_CPU_KWIN_BASE : HV_CPU_WIN_BASE)
-                                                               : HV_CPU_GADDEND + 8 * grp->slot;
+            int reuse_win = grp->win && grp->win != 3 && !grp->has_slot && e->pin_win;
+            uint32_t addend_off = (grp->win && !grp->has_slot)
+                ? (grp->win == 2 ? HV_CPU_KWIN_BASE : grp->win == 3 ? HV_CPU_WIN2_BASE : HV_CPU_WIN_BASE)
+                : HV_CPU_GADDEND + 8 * grp->slot;
             uint8_t dst_bit = use_pin2 ? 2u : 4u;
             int dst_slot = use_pin2 ? 1 : 2;
             if (is_stolen(op.rn)) {
@@ -2792,7 +2794,9 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             }
         }
         int kwin_paired = 0;
-        if (win == 1 && w2s_hot && e->block_va >= (1ull << 36) && !sp_base && !((e->sp_derived_mask >> op.rn) & 1u) &&
+        if (win == 1 && w2s_hot &&
+            (e->block_va >= (1ull << 36) || (hv_knob[HV_K_WIN2FIRST] && win_bits == 2)) &&
+            !literal && !sp_base && !((e->sp_derived_mask >> op.rn) & 1u) &&
             !win_const_in && !swin_hot && T == 7 && T != addr && T != U && (reg_offset || host != addr) && win_cold_ok) {
             win2_hot = 1;
             win_reused = 0;
@@ -3059,14 +3063,39 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         int restore_win = win_keep && (e->unroll_keep_win || (e->cur_i < HV_MAX_BLOCK_INSNS && e->win_live_after[e->cur_i]));
         cold_on(e);
         int use_cold_win1 = win2_hot && win_cbnz != ~0u && addr != 7 && addr != 15 && (reg_offset || host != addr);
+        int w2s_b = (win == 1 && !swin_hot) ? hv_window_win2_shift() : 0;
+        int use_win2b_hot = win2_hot && w2s_b && win_cbnz != ~0u && addr != 7 && addr != 15 && (reg_offset || host != addr);
         int w2s = (win == 1 && !win2_hot && !swin_hot) ? hv_window_win2_shift() : 0;
         int use_win2 = w2s && win_cbnz != ~0u && win_cold_ok && addr != 7 && addr != 15 && (reg_offset || host != addr);
         int use_swin = (win == 1 && win_bits == 2 && !swin_hot && !op.store && !rmw && win_cbnz != ~0u && (win_cold_ok || win2_hot) &&
                         addr != 7 && addr != 15 && (reg_offset || host != addr));
+        uint32_t win2b_hot_miss = ~0u, win2b_hot_adr = ~0u;
+        if (use_win2b_hot) {
+            uint32_t cold_win2b_hot = e->n;
+            plink(e, win_cbnz, 0, cold_win2b_hot, 1);
+            put(e, LDP_X(15, 7, HV_HOST_CPU, HV_CPU_WIN2B_TAG));
+            put(e, EOR_LSR(15, 15, addr, w2s_b));
+            win2b_hot_miss = e->n;
+            put(e, CBNZ_X(15));
+            if (!reg_offset) put(e, ADD_LSL(host, addr, 7, 0));
+            if (rt_stolen && !plain_load) put(e, LDR_X(rt, HV_HOST_CPU, slot_of(op.rt)));
+            if (rt2_stolen && rt2 != rt && !plain_load) put(e, LDR_X(rt2, HV_HOST_CPU, slot_of(op.rt2)));
+            put(e, out);
+            win2b_hot_adr = e->n;
+            put(e, 0x1000001fu); /* adr xzr, cold_full (Lsw_tlb) */
+            if (op.load) {
+                if (rt_stolen) put(e, STR_X(rt, HV_HOST_CPU, slot_of(op.rt)));
+                if (rt2_stolen) put(e, STR_X(rt2, HV_HOST_CPU, slot_of(op.rt2)));
+            }
+            if (op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST) put_add_imm(e, op.rn, op.rn, op.imm);
+            put(e, B_OP);
+            plink(e, e->n - 1, 1, win_join_hot, 0);
+        }
         uint32_t win1_miss = ~0u, win1_adr = ~0u;
         if (use_cold_win1) {
             uint32_t cold_win1 = e->n;
-            plink(e, win_cbnz, 0, cold_win1, 1);
+            if (use_win2b_hot) plink(e, win2b_hot_miss, 1, cold_win1, 1);
+            else plink(e, win_cbnz, 0, cold_win1, 1);
             put_win_check(e, 15, addr, win_bits);
             win1_miss = e->n;
             put(e, CBNZ_X(15));
@@ -3092,6 +3121,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         if (use_swin) {
             uint32_t cold_swin = e->n;
             if (use_cold_win1) plink(e, win1_miss, 1, cold_swin, 1);
+            else if (use_win2b_hot) plink(e, win2b_hot_miss, 1, cold_swin, 1);
             else plink(e, win_cbnz, 0, cold_swin, 1);
             put_swin_mask_check(e, addr, &swin_miss, &swin_miss2);
             put(e, LDR_X(7, HV_HOST_CPU, HV_CPU_SWIN_BASE));
@@ -3110,7 +3140,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             put(e, B_OP);
             plink(e, e->n - 1, 1, win_join_hot, 0);
         }
-        uint32_t win2_miss = ~0u, win2_adr = ~0u;
+        uint32_t win2_miss = ~0u, win2_adr = ~0u, win2b_miss = ~0u, win2b_adr = ~0u;
         if (use_win2) {
             uint32_t cold_win2 = e->n;
             if (use_swin) plink(e, swin_miss, 1, cold_win2, 1);
@@ -3133,8 +3163,33 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             if (restore_win) put(e, LDR_X(7, HV_HOST_CPU, HV_CPU_WIN_BASE));
             put(e, B_OP);
             plink(e, e->n - 1, 1, win_join_hot, 0);
+
+            uint32_t cold_win2b = e->n;
+            plink(e, win2_miss, 1, cold_win2b, 1);
+            put(e, LDP_X(15, 7, HV_HOST_CPU, HV_CPU_WIN2B_TAG));
+            put(e, EOR_LSR(15, 15, addr, w2s));
+            win2b_miss = e->n;
+            put(e, CBNZ_X(15));
+            if (!reg_offset) put(e, ADD_LSL(host, addr, 7, 0));
+            if (rt_stolen && !plain_load) put(e, LDR_X(rt, HV_HOST_CPU, slot_of(op.rt)));
+            if (rt2_stolen && rt2 != rt && !plain_load) put(e, LDR_X(rt2, HV_HOST_CPU, slot_of(op.rt2)));
+            put(e, out);
+            win2b_adr = e->n;
+            put(e, 0x1000001fu); /* adr xzr, cold_full (Lsw_tlb) */
+            if (op.load) {
+                if (rt_stolen) put(e, STR_X(rt, HV_HOST_CPU, slot_of(op.rt)));
+                if (rt2_stolen) put(e, STR_X(rt2, HV_HOST_CPU, slot_of(op.rt2)));
+            }
+            if (op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST) put_add_imm(e, op.rn, op.rn, op.imm);
+            if (restore_win) put(e, LDR_X(7, HV_HOST_CPU, HV_CPU_WIN_BASE));
+            put(e, B_OP);
+            plink(e, e->n - 1, 1, win_join_hot, 0);
         }
         uint32_t cold_full = e->n;
+        if (use_win2b_hot) {
+            plink(e, win2b_hot_adr, 1, cold_full, 1);
+            if (!use_cold_win1 && !use_swin) plink(e, win2b_hot_miss, 1, cold_full, 1);
+        }
         if (use_cold_win1) {
             plink(e, win1_adr, 1, cold_full, 1);
             if (!use_swin) plink(e, win1_miss, 1, cold_full, 1);
@@ -3146,9 +3201,10 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         }
         if (use_win2) {
             plink(e, win2_adr, 1, cold_full, 1);
-            plink(e, win2_miss, 1, cold_full, 1);
+            plink(e, win2b_adr, 1, cold_full, 1);
+            plink(e, win2b_miss, 1, cold_full, 1);
         }
-        if (!use_swin && !use_win2 && !use_cold_win1 && win_cbnz != ~0u) {
+        if (!use_swin && !use_win2 && !use_cold_win1 && !use_win2b_hot && win_cbnz != ~0u) {
             plink(e, win_cbnz, 0, cold_full, 1);
         }
         if (win_wft_hot) {
@@ -3311,7 +3367,7 @@ static void translate_dc_zva(Emit *e, uint32_t insn, uint64_t pc) {
         int restore_zva = e->cur_i < HV_MAX_BLOCK_INSNS && e->win_live_after[e->cur_i];
         cold_on(e);
         int w2s = (zva_win == 1) ? hv_window_win2_shift() : 0;
-        uint32_t w2_miss = ~0u, w2_adr = ~0u;
+        uint32_t w2_miss = ~0u, w2_adr = ~0u, w2b_miss = ~0u, w2b_adr = ~0u;
         if (w2s) {
             uint32_t cold_win2 = e->n;
             plink(e, win_cbnz, 0, cold_win2, 1);
@@ -3326,11 +3382,26 @@ static void translate_dc_zva(Emit *e, uint32_t insn, uint64_t pc) {
             if (restore_zva) put(e, LDR_X(7, HV_HOST_CPU, HV_CPU_WIN_BASE));
             put(e, B_OP);
             plink(e, e->n - 1, 1, join_hot, 0);
+
+            uint32_t cold_win2b = e->n;
+            plink(e, w2_miss, 1, cold_win2b, 1);
+            put(e, LDP_X(6, 7, HV_HOST_CPU, HV_CPU_WIN2B_TAG));
+            put(e, EOR_LSR(6, 6, 15, w2s));
+            w2b_miss = e->n;
+            put(e, CBNZ_X(6));
+            put(e, ADD_LSL(15, 15, 7, 0));
+            put(e, 0xd50b7420u | 15u); /* dc zva, x15 */
+            w2b_adr = e->n;
+            put(e, 0x1000001fu); /* adr xzr, cold_sys */
+            if (restore_zva) put(e, LDR_X(7, HV_HOST_CPU, HV_CPU_WIN_BASE));
+            put(e, B_OP);
+            plink(e, e->n - 1, 1, join_hot, 0);
         }
         uint32_t cold_at = e->n;
         if (w2s) {
-            plink(e, w2_miss, 1, cold_at, 1);
             plink(e, w2_adr, 1, cold_at, 1);
+            plink(e, w2b_miss, 1, cold_at, 1);
+            plink(e, w2b_adr, 1, cold_at, 1);
         } else {
             plink(e, win_cbnz, 0, cold_at, 1);
         }
@@ -4388,9 +4459,22 @@ static void emit_ool(Emit *e) {
             Group *g = &e->grp[o->pc];
             if (g->win && !g->win_reloaded && compact(e) && !e->flat && !hv_knob[HV_K_TEST3] && !o->cold) {
                 int w2s = (g->win == 1) ? hv_window_win2_shift() : 0;
+                int w2s_b = (g->win == 1 || g->win == 3) ? hv_window_win2_shift() : 0;
                 uint32_t wb_off = (g->win == 2) ? HV_CPU_KWIN_BASE : HV_CPU_WIN_BASE;
                 int g_el_idx = (g->win == 2) ? ((e->flags & HV_BLOCK_PAN) ? 2 : 1) : 0;
                 int g_restore_win = (g->win != 3 && g->first < HV_MAX_BLOCK_INSNS && e->win_live_after[g->first]);
+                if (g->win == 3 && w2s_b && o->addr != 7 && o->addr != 15) {
+                    /* win2-first group missed win2a: try win2b before win1/swin/SW-TLB. */
+                    put(e, LDP_X(15, 7, HV_HOST_CPU, HV_CPU_WIN2B_TAG));
+                    put(e, EOR_LSR(15, 15, o->addr, w2s_b));
+                    uint32_t w2b_miss = e->n;
+                    put(e, CBNZ_X(15));
+                    if (g->has_slot) put(e, STR_X(7, HV_HOST_CPU, HV_CPU_GADDEND + 8 * g->slot));
+                    put(e, ADD_LSL(15, o->addr, 7, 0));
+                    put(e, B_OP);
+                    plink(e, e->n - 1, 1, o->join, 0);
+                    link_here(e, w2b_miss, 1);
+                }
                 if (g->win == 3 && o->addr != 7 && o->addr != 15) {
                     /* win2-first JSC JIT group missed win2: try primary EL0 win1 before swin/SW-TLB. */
                     put_win_check(e, 15, o->addr, hv_window_enabled());
@@ -4418,7 +4502,7 @@ static void emit_ool(Emit *e) {
                     link_here(e, sw_m1, 1);
                 }
                 if (w2s && o->addr != 7 && o->addr != 15) {
-                    /* Dynamic secondary EL0 heap window (HV_WIN2). */
+                    /* Dynamic secondary EL0 heap window (HV_WIN2 win2a, then win2b). */
                     put(e, LDP_X(15, 7, HV_HOST_CPU, HV_CPU_WIN2_TAG));
                     put(e, EOR_LSR(15, 15, o->addr, w2s));
                     uint32_t w2_miss = e->n;
@@ -4429,6 +4513,17 @@ static void emit_ool(Emit *e) {
                     put(e, B_OP);
                     plink(e, e->n - 1, 1, o->join, 0);
                     link_here(e, w2_miss, 1);
+
+                    put(e, LDP_X(15, 7, HV_HOST_CPU, HV_CPU_WIN2B_TAG));
+                    put(e, EOR_LSR(15, 15, o->addr, w2s));
+                    uint32_t w2b_miss = e->n;
+                    put(e, CBNZ_X(15));
+                    if (g->has_slot) put(e, STR_X(7, HV_HOST_CPU, HV_CPU_GADDEND + 8 * g->slot));
+                    put(e, ADD_LSL(15, o->addr, 7, 0));
+                    if (g_restore_win) put(e, LDR_X(7, HV_HOST_CPU, wb_off));
+                    put(e, B_OP);
+                    plink(e, e->n - 1, 1, o->join, 0);
+                    link_here(e, w2b_miss, 1);
                 }
                 if (g_sw_m2 != ~0u) link_here(e, g_sw_m2, 1);
                 /* Out-of-window group (e.g. 64-512 GB EL0 heap or out-of-kwin EL1 region): check the software

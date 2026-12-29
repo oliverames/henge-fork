@@ -21,7 +21,7 @@
 #define CPU_FPCR 0x1e0
 #define CPU_FPSR 0x1e8
 #define CPU_HELPER_RET 0x1d8
-#define CPU_HELPER_FROM 0x1f0
+#define CPU_HELPER_FROM 0x5e8
 #define CPU_SP 0xf8
 #define CPU_HOST_SP 0x4a0
 #define CPU_PC 0x100

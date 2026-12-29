@@ -1488,6 +1488,7 @@ int main(void) {
     {
         int saved_win = hv_knob[HV_K_EL0WINDOW], saved_w2 = hv_knob[HV_K_WIN2];
         int saved_grp = hv_knob[HV_K_GROUPS], saved_cmp = hv_knob[HV_K_COMPACT];
+        int saved_w2f = hv_knob[HV_K_WIN2FIRST];
         static HvMachine wm;
         static HvCpu wcpu;
         if (hv_machine_init(&wm, 4 << 20) != 0) {
@@ -2234,6 +2235,244 @@ int main(void) {
                             }
                         }
                     }
+                    /* Wave 77A: decoupled dual-slot win2a + win2b slabs, adaptive win2b re-latching,
+                       and HV_WIN2_FIRST=1 codegen on <64 GB EL0 blocks. */
+                    {
+                        hv_knob[HV_K_EL0WINDOW] = 2;
+                        hv_knob[HV_K_WIN2] = 31;
+                        hv_knob[HV_K_WIN2FIRST] = 0;
+                        hv_knob[HV_K_GROUPS] = 1;
+                        hv_knob[HV_K_COMPACT] = 1;
+                        hv_window_pool_free(&wm);
+                        hv_flush_blocks(&wm);
+                        checks++;
+                        if (hv_window_reserve(&wm, 1) != 0 || !wm.win_pool || hv_window_win2_shift() != 31) {
+                            printf("  FAIL Wave 77A: hv_window_reserve failed\n");
+                            failures++;
+                        } else {
+                            pt_next = 0;
+                            uint64_t r77 = alloc_table();
+                            uint64_t code77_va = 0x1000c0000ull; /* <64 GB, inside win1 [4 GB, 6 GB) */
+                            uint64_t win1_va   = 0x1000c4000ull; /* win1 grouped */
+                            uint64_t win1b_va  = 0x1000c8000ull; /* win1 ungrouped + stack */
+                            uint64_t bkt_a     = 0x1000000000ull; /* 64 GB (2 GB bucket A) */
+                            uint64_t bkt_b     = 0x1080000000ull; /* 66 GB (2 GB bucket B) */
+                            uint64_t bkt_c     = 0x1100000000ull; /* 68 GB (2 GB bucket C) */
+                            uint64_t pa_base   = PT_PA + (1u << 20);
+                            uint64_t pa_code   = pa_base + 0x00000ull;
+                            uint64_t pa_w1     = pa_base + 0x04000ull;
+                            uint64_t pa_w1b    = pa_base + 0x08000ull;
+                            uint64_t pa_a0     = pa_base + 0x0c000ull;
+                            uint64_t pa_a1     = pa_base + 0x10000ull;
+                            uint64_t pa_b0     = pa_base + 0x14000ull;
+                            uint64_t pa_b1     = pa_base + 0x18000ull;
+                            uint64_t pa_c0     = pa_base + 0x1c000ull;
+                            uint64_t pa_c1     = pa_base + 0x20000ull;
+
+                            map(r77, 14, 48, code77_va, 3, pa_code | PAGE | AF | AP(1), 0);
+                            map(r77, 14, 48, win1_va,   3, pa_w1   | PAGE | AF | AP(1) | UXN, 0);
+                            map(r77, 14, 48, win1b_va,  3, pa_w1b  | PAGE | AF | AP(1) | UXN, 0);
+                            map(r77, 14, 48, bkt_a,            3, pa_a0 | PAGE | AF | AP(1) | UXN, 0);
+                            map(r77, 14, 48, bkt_a + 0x4000ull, 3, pa_a1 | PAGE | AF | AP(1) | UXN, 0);
+                            map(r77, 14, 48, bkt_b,            3, pa_b0 | PAGE | AF | AP(1) | UXN, 0);
+                            map(r77, 14, 48, bkt_b + 0x4000ull, 3, pa_b1 | PAGE | AF | AP(1) | UXN, 0);
+                            map(r77, 14, 48, bkt_c,            3, pa_c0 | PAGE | AF | AP(1) | UXN, 0);
+                            map(r77, 14, 48, bkt_c + 0x4000ull, 3, pa_c1 | PAGE | AF | AP(1) | UXN, 0);
+
+                            /* EL0 test program (<64 GB):
+                               ungrouped [x0] (win2a), ungrouped [x1] (win2b), ungrouped [x20] (win1),
+                               grouped [x8] (win2a), grouped [x9] (win2b), grouped [x10] (win1),
+                               stack [sp] (win1). */
+                            uint32_t prog77[] = {
+                                0xf9000002u, /* str x2,  [x0]      (ungrouped win2a) */
+                                0xf9400003u, /* ldr x3,  [x0] */
+                                0xf9000024u, /* str x4,  [x1]      (ungrouped win2b) */
+                                0xf9400025u, /* ldr x5,  [x1] */
+                                0xf9000284u, /* str x4,  [x20]     (ungrouped win1) */
+                                0xf9400295u, /* ldr x21, [x20] */
+                                0xf9000102u, /* str x2,  [x8, #0]  (grouped win2a) */
+                                0xf9000504u, /* str x4,  [x8, #8] */
+                                0xf940010bu, /* ldr x11, [x8, #0] */
+                                0xf940050cu, /* ldr x12, [x8, #8] */
+                                0xf9000124u, /* str x4,  [x9, #0]  (grouped win2b) */
+                                0xf9000522u, /* str x2,  [x9, #8] */
+                                0xf940012du, /* ldr x13, [x9, #0] */
+                                0xf940052eu, /* ldr x14, [x9, #8] */
+                                0xf9000142u, /* str x2,  [x10, #0] (grouped win1) */
+                                0xf9000544u, /* str x4,  [x10, #8] */
+                                0xf9400150u, /* ldr x16, [x10, #0] */
+                                0xf9400551u, /* ldr x17, [x10, #8] */
+                                0xf90003e2u, /* str x2,  [sp, #0]  (stack win1) */
+                                0xf94003f3u, /* ldr x19, [sp, #0] */
+                                0xd503201fu, /* nop (stop_pc) */
+                            };
+                            memcpy(wmem + (pa_code - PT_PA), prog77, sizeof prog77);
+
+                            wcpu.el = 0;
+                            wcpu.pstate_extra = 0;
+                            wcpu.ttbr0_el1 = (14ull << 48) | r77;
+                            hv_window_attach(&wcpu);
+                            hv_tlb_flush(&wcpu);
+                            wm.stats_interval = 1;
+                            uint64_t lat0 = wm.stats.win2_latches;
+
+                            /* (a) Latch win2a (bucket A) and win2b (bucket B) simultaneously. */
+                            for (int p = 0; p < 8; p++)
+                                hv_window_note_hi_refill(&wcpu, bkt_a + (uint64_t)p * 0x4000ull);
+                            checks += 2;
+                            if (wcpu.win2_tag != (bkt_a >> 31) || wcpu.win2_base == 0 ||
+                                wcpu.win2b_tag != ~0ull || wcpu.win2b_base != 0) {
+                                printf("  FAIL Wave 77A win2a latch state: tag=%llx base=%llx tagb=%llx baseb=%llx\n",
+                                       (unsigned long long)wcpu.win2_tag, (unsigned long long)wcpu.win2_base,
+                                       (unsigned long long)wcpu.win2b_tag, (unsigned long long)wcpu.win2b_base);
+                                failures++;
+                            }
+                            if (wm.stats.win2_latches != lat0 + 1) {
+                                printf("  FAIL Wave 77A win2a latches=%llu want %llu\n",
+                                       (unsigned long long)wm.stats.win2_latches, (unsigned long long)(lat0 + 1));
+                                failures++;
+                            }
+
+                            for (int p = 0; p < 8; p++)
+                                hv_window_note_hi_refill(&wcpu, bkt_b + (uint64_t)p * 0x4000ull);
+                            checks += 2;
+                            if (wcpu.win2_tag != (bkt_a >> 31) || wcpu.win2_base == 0 ||
+                                wcpu.win2b_tag != (bkt_b >> 31) || wcpu.win2b_base == 0) {
+                                printf("  FAIL Wave 77A win2b latch state: tag=%llx base=%llx tagb=%llx baseb=%llx\n",
+                                       (unsigned long long)wcpu.win2_tag, (unsigned long long)wcpu.win2_base,
+                                       (unsigned long long)wcpu.win2b_tag, (unsigned long long)wcpu.win2b_base);
+                                failures++;
+                            }
+                            if (wm.stats.win2_latches != lat0 + 2) {
+                                printf("  FAIL Wave 77A win2b latches=%llu want %llu\n",
+                                       (unsigned long long)wm.stats.win2_latches, (unsigned long long)(lat0 + 2));
+                                failures++;
+                            }
+
+                            /* Run EL0 JIT code reading/writing both win2a and win2b through hardware window faults. */
+                            uint64_t maps0 = wm.stats.win2_maps;
+                            wcpu.pc = code77_va;
+                            wcpu.sp = win1b_va + 0x100ull;
+                            wcpu.x[0] = bkt_a;
+                            wcpu.x[1] = bkt_b;
+                            wcpu.x[2] = 0x1122334455667788ull;
+                            wcpu.x[4] = 0x99aabbccddeeff00ull;
+                            wcpu.x[8] = bkt_a + 0x4000ull;
+                            wcpu.x[9] = bkt_b + 0x4000ull;
+                            wcpu.x[10] = win1_va;
+                            wcpu.x[20] = win1b_va;
+                            wcpu.x[3] = wcpu.x[5] = wcpu.x[11] = wcpu.x[12] = 0;
+                            wcpu.x[13] = wcpu.x[14] = wcpu.x[16] = wcpu.x[17] = wcpu.x[19] = wcpu.x[21] = 0;
+                            wm.stop_pc = code77_va + 20 * 4;
+                            hv_run(&wcpu);
+                            checks += 4;
+                            if (wcpu.x[3] != wcpu.x[2] || wcpu.x[5] != wcpu.x[4] || wcpu.x[21] != wcpu.x[4] ||
+                                wcpu.x[11] != wcpu.x[2] || wcpu.x[12] != wcpu.x[4] ||
+                                wcpu.x[13] != wcpu.x[4] || wcpu.x[14] != wcpu.x[2] ||
+                                wcpu.x[16] != wcpu.x[2] || wcpu.x[17] != wcpu.x[4] || wcpu.x[19] != wcpu.x[2]) {
+                                printf("  FAIL Wave 77A dual win2a+win2b read/write mismatch\n");
+                                failures++;
+                            }
+                            if (wm.stats.win2_maps < maps0 + 2) {
+                                printf("  FAIL Wave 77A dual win2a+win2b did not fault both slabs (maps=%llu -> %llu)\n",
+                                       (unsigned long long)maps0, (unsigned long long)wm.stats.win2_maps);
+                                failures++;
+                            }
+                            if (hv_window_try_drop_fast(&wcpu, bkt_a, 16384, 14) != 0) {
+                                printf("  FAIL Wave 77A try_drop_fast missed mapped win2a page\n");
+                                failures++;
+                            }
+                            if (hv_window_try_drop_fast(&wcpu, bkt_b, 16384, 14) != 0) {
+                                printf("  FAIL Wave 77A try_drop_fast missed mapped win2b page\n");
+                                failures++;
+                            }
+
+                            /* (b) Adaptive re-latching of win2b to bucket C after 64 refills (refcount == 1). */
+                            for (int p = 0; p < 63; p++)
+                                hv_window_note_hi_refill(&wcpu, bkt_c + (uint64_t)p * 0x4000ull);
+                            checks++;
+                            if (wcpu.win2b_tag != (bkt_b >> 31)) {
+                                printf("  FAIL Wave 77A win2b re-latched prematurely at 63 refills (tag=%llx)\n",
+                                       (unsigned long long)wcpu.win2b_tag);
+                                failures++;
+                            }
+                            hv_window_note_hi_refill(&wcpu, bkt_c + 63ull * 0x4000ull);
+                            checks += 3;
+                            if (wcpu.win2_tag != (bkt_a >> 31) || wcpu.win2b_tag != (bkt_c >> 31) ||
+                                wcpu.win2b_base == 0 || wm.stats.win2_latches != lat0 + 3) {
+                                printf("  FAIL Wave 77A win2b adaptive re-latch failed: tag=%llx tagb=%llx latches=%llu\n",
+                                       (unsigned long long)wcpu.win2_tag, (unsigned long long)wcpu.win2b_tag,
+                                       (unsigned long long)wm.stats.win2_latches);
+                                failures++;
+                            }
+                            if (hv_window_try_drop_fast(&wcpu, bkt_b, 16384, 14) != 1) {
+                                printf("  FAIL Wave 77A old win2b bucket B page still mapped after re-latch\n");
+                                failures++;
+                            }
+                            /* Verify bucket C works through hardware faults on win2b while bucket A stays live on win2a. */
+                            uint64_t maps1 = wm.stats.win2_maps;
+                            wcpu.pc = code77_va;
+                            wcpu.sp = win1b_va + 0x100ull;
+                            wcpu.x[0] = bkt_a;
+                            wcpu.x[1] = bkt_c;
+                            wcpu.x[2] = 0xfeedface01234567ull;
+                            wcpu.x[4] = 0xcafebabe89abcdefull;
+                            wcpu.x[8] = bkt_a + 0x4000ull;
+                            wcpu.x[9] = bkt_c + 0x4000ull;
+                            wcpu.x[10] = win1_va;
+                            wcpu.x[20] = win1b_va;
+                            wcpu.x[3] = wcpu.x[5] = wcpu.x[11] = wcpu.x[12] = 0;
+                            wcpu.x[13] = wcpu.x[14] = wcpu.x[16] = wcpu.x[17] = wcpu.x[19] = wcpu.x[21] = 0;
+                            hv_run(&wcpu);
+                            if (wcpu.x[3] != wcpu.x[2] || wcpu.x[5] != wcpu.x[4] || wcpu.x[21] != wcpu.x[4] ||
+                                wcpu.x[11] != wcpu.x[2] || wcpu.x[12] != wcpu.x[4] ||
+                                wcpu.x[13] != wcpu.x[4] || wcpu.x[14] != wcpu.x[2] ||
+                                wcpu.x[16] != wcpu.x[2] || wcpu.x[17] != wcpu.x[4] || wcpu.x[19] != wcpu.x[2] ||
+                                wm.stats.win2_maps <= maps1 ||
+                                hv_window_try_drop_fast(&wcpu, bkt_c, 16384, 14) != 0) {
+                                printf("  FAIL Wave 77A post-relatch bucket C access failed\n");
+                                failures++;
+                            }
+
+                            /* (c) HV_WIN2_FIRST=1 codegen on <64 GB EL0 block accessing win1, win2a, and win2b. */
+                            hv_knob[HV_K_WIN2FIRST] = 1;
+                            hv_flush_blocks(&wm);
+                            hv_window_drop_range_asid(&wcpu, bkt_a, 2 * 16384, 14);
+                            hv_window_drop_range_asid(&wcpu, bkt_c, 2 * 16384, 14);
+                            hv_window_drop_range_asid(&wcpu, win1_va, 2 * 16384, 14);
+                            uint64_t maps2 = wm.stats.win2_maps;
+                            wcpu.pc = code77_va;
+                            wcpu.sp = win1b_va + 0x100ull;
+                            wcpu.x[0] = bkt_a;
+                            wcpu.x[1] = bkt_c;
+                            wcpu.x[2] = 0x0102030405060708ull;
+                            wcpu.x[4] = 0x8070605040302010ull;
+                            wcpu.x[8] = bkt_a + 0x4000ull;
+                            wcpu.x[9] = bkt_c + 0x4000ull;
+                            wcpu.x[10] = win1_va;
+                            wcpu.x[20] = win1b_va;
+                            wcpu.x[3] = wcpu.x[5] = wcpu.x[11] = wcpu.x[12] = 0;
+                            wcpu.x[13] = wcpu.x[14] = wcpu.x[16] = wcpu.x[17] = wcpu.x[19] = wcpu.x[21] = 0;
+                            hv_run(&wcpu);
+                            checks += 2;
+                            if (wcpu.x[3] != wcpu.x[2] || wcpu.x[5] != wcpu.x[4] || wcpu.x[21] != wcpu.x[4] ||
+                                wcpu.x[11] != wcpu.x[2] || wcpu.x[12] != wcpu.x[4] ||
+                                wcpu.x[13] != wcpu.x[4] || wcpu.x[14] != wcpu.x[2] ||
+                                wcpu.x[16] != wcpu.x[2] || wcpu.x[17] != wcpu.x[4] || wcpu.x[19] != wcpu.x[2]) {
+                                printf("  FAIL Wave 77A HV_WIN2_FIRST=1 read/write mismatch\n");
+                                failures++;
+                            }
+                            if (wm.stats.win2_maps < maps2 + 2 ||
+                                hv_window_try_drop_fast(&wcpu, bkt_a, 16384, 14) != 0 ||
+                                hv_window_try_drop_fast(&wcpu, bkt_c, 16384, 14) != 0 ||
+                                hv_window_try_drop_fast(&wcpu, win1_va, 16384, 14) != 0) {
+                                printf("  FAIL Wave 77A HV_WIN2_FIRST=1 did not map win2a+win2b+win1 via window faults\n");
+                                failures++;
+                            }
+                            hv_knob[HV_K_WIN2FIRST] = 0;
+                            wm.stats_interval = 0;
+                        }
+                    }
                     /* Quick smoke check for HV_EL0_WINDOW=4 ([4 GB, 8 GB)). */
                     hv_knob[HV_K_EL0WINDOW] = 4;
                     hv_window_pool_free(&wm);
@@ -2260,6 +2499,7 @@ int main(void) {
         hv_knob[HV_K_WIN2] = saved_w2;
         hv_knob[HV_K_GROUPS] = saved_grp;
         hv_knob[HV_K_COMPACT] = saved_cmp;
+        hv_knob[HV_K_WIN2FIRST] = saved_w2f;
     }
 
     printf("%d checks, %d failures\n", checks, failures);

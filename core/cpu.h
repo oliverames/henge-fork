@@ -102,8 +102,8 @@ typedef struct HvCpu {
     uint64_t helper_ret;     /* 0x1d8: where hv_helper_entry returns into the block */
     uint64_t fpcr;           /* 0x1e0 */
     uint64_t fpsr;           /* 0x1e8 */
-    uint64_t helper_came_from; /* 0x1f0: where hv_helper_entry was called from */
-    uint64_t commpage_tb;    /* 0x1f8: Darwin commpage timebase offset pointer (0xfffffc088) */
+    uint64_t win2b_tag;      /* 0x1f0: HV_WIN2: second latched secondary VA >> win2_shift, or ~0ull when off */
+    uint64_t win2b_base;     /* 0x1f8: HV_WIN2: (uintptr_t)slab1->base - slab1->lo, or 0 */
     __uint128_t v[32];       /* 0x200..0x3ff: 128-B aligned; STP/LDP q30,q31 at 0x3e0 <= 0x3f0 max imm7 */
     /* System registers translated code reads and writes directly. */
     uint64_t tpidr_el0;      /* 0x400 */
@@ -153,7 +153,9 @@ typedef struct HvCpu {
     uint64_t ret_miss_thunk;   /* 0x5d0: hv_ret_miss_thunk */
     uint64_t refill_thunk;     /* 0x5d8: hv_refill_thunk */
     uint64_t swin_base;        /* 0x5e0: HV_EL0_WINDOW=2: global RO shared-dyld [6,14GB) base - 6GB, or 0 */
-    char exit_req_pad_pre[0x600 - 0x5e8];
+    uint64_t helper_came_from; /* 0x5e8: where hv_helper_entry was called from */
+    uint64_t commpage_tb;      /* 0x5f0: Darwin commpage timebase offset pointer (0xfffffc088) */
+    char exit_req_pad_pre[0x600 - 0x5f8];
     uint32_t exit_req;         /* 0x600: set (by another thread too) to make chained blocks leave; isolated 128 B line */
     char exit_req_pad_post[0x680 - 0x604];
     /* 0x680..0x6df: 12 inline-accessible sysregs fitting cleanly between exit_req (0x600) and ret_salt (0x700). */
@@ -263,8 +265,8 @@ typedef struct HvCpu {
 #define HV_CPU_HELPER_RET  0x1d8
 #define HV_CPU_FPCR        0x1e0
 #define HV_CPU_FPSR        0x1e8
-#define HV_CPU_HELPER_FROM 0x1f0
-#define HV_CPU_COMMPAGE_TB 0x1f8
+#define HV_CPU_WIN2B_TAG   0x1f0
+#define HV_CPU_WIN2B_BASE  0x1f8
 #define HV_CPU_V           0x200
 #define HV_CPU_TPIDR_EL0   0x400
 #define HV_CPU_TPIDRRO_EL0 0x408
@@ -307,6 +309,8 @@ typedef struct HvCpu {
 #define HV_CPU_RET_MISS    0x5d0
 #define HV_CPU_REFILL_THUNK 0x5d8
 #define HV_CPU_SWIN_BASE   0x5e0
+#define HV_CPU_HELPER_FROM 0x5e8
+#define HV_CPU_COMMPAGE_TB 0x5f0
 #define HV_CPU_EXIT_REQ    0x600
 #define HV_CPU_TTBR0_EL1   0x680
 #define HV_CPU_TTBR1_EL1   0x688
@@ -371,10 +375,13 @@ _Static_assert(offsetof(HvCpu, tcr_el1) - HV_CPU_BASE == HV_CPU_TCR_EL1, "HvCpu 
 _Static_assert(offsetof(HvCpu, cntvoff) - HV_CPU_BASE == HV_CPU_CNTVOFF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_came_from) - HV_CPU_BASE == HV_CPU_HELPER_FROM, "HvCpu layout");
 _Static_assert(HV_CPU_WIN2_TAG <= 0x1f0 && HV_CPU_WIN2_BASE == HV_CPU_WIN2_TAG + 8, "win2 LDP_X reach");
+_Static_assert(HV_CPU_WIN2B_TAG <= 0x1f0 && HV_CPU_WIN2B_BASE == HV_CPU_WIN2B_TAG + 8, "win2b LDP_X reach");
 _Static_assert(HV_CPU_KWIN_TAG <= 0x1f0 && HV_CPU_KWIN_BASE == HV_CPU_KWIN_TAG + 8, "kwin LDP_X reach");
 _Static_assert(HV_CPU_SP_TLB + 32 <= 0x1f0, "sp_tlb LDP_X reach");
 _Static_assert(offsetof(HvCpu, win2_tag) - HV_CPU_BASE == HV_CPU_WIN2_TAG, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, win2_base) - HV_CPU_BASE == HV_CPU_WIN2_BASE, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, win2b_tag) - HV_CPU_BASE == HV_CPU_WIN2B_TAG, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, win2b_base) - HV_CPU_BASE == HV_CPU_WIN2B_BASE, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, win_base) - HV_CPU_BASE == HV_CPU_WIN_BASE, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ttbr0_el1) - HV_CPU_BASE == HV_CPU_TTBR0_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ttbr1_el1) - HV_CPU_BASE == HV_CPU_TTBR1_EL1, "HvCpu layout");

@@ -33,7 +33,7 @@ extern void hv_refill_thunk(void);
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_SHARED_KEEP", "HV_EL0_WINDOW", "HV_WIN2", "HV_EL1_WINDOW", "HV_WALK_CACHE", "HV_REGCACHE", "HV_COMPACT", "HV_NO_STASH", "HV_NO_PIC", "HV_SP_TLB", "HV_PA_TPL", "HV_SHARED_IJC"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_SHARED_KEEP", "HV_EL0_WINDOW", "HV_WIN2", "HV_EL1_WINDOW", "HV_WALK_CACHE", "HV_REGCACHE", "HV_COMPACT", "HV_NO_STASH", "HV_NO_PIC", "HV_SP_TLB", "HV_PA_TPL", "HV_SHARED_IJC", "HV_WIN2_FIRST"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -977,6 +977,8 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->excl_addr = ~0ull;
     cpu->win2_tag = ~0ull;
     cpu->win2_base = 0;
+    cpu->win2b_tag = ~0ull;
+    cpu->win2b_base = 0;
     cpu->kwin_tag = ~0ull;
     cpu->kwin_base = 0;
     cpu->swin_base = 0;
