@@ -1358,15 +1358,16 @@ static int use_ras(const Emit *e) {
     return !hv_knob[HV_K_NO_RAS] && !e->no_ijc; /* HV_NO_RAS: every return through the indirect-branch cache */
 }
 
-static void put_call(Emit *e, uint64_t ret, int x15_live) {
+/* Branchless call return-table push: ADR loads the deferred return trampoline H
+   placed immediately after the call's target exit, eliminating a taken BL + host RSB push
+   (and MOV x15, x30 on STP calls) on every BL/BLR while remaining 100% PA-template relative. */
+static uint32_t put_call_begin(Emit *e, uint64_t ret, int x15_live) {
     uint32_t off = HV_CPU_RET_TAB + (e->flags & (HV_IJC_TABLES - 1)) * HV_RET_TAB_BYTES + (((uint32_t)ret >> 2) & ((1u << HV_RET_BITS) - 1)) * 16;
-    uint32_t to_l = e->n;
-    put(e, 0x94000000u); /* bl L */
-    put_branch_exit(e, ret, 1);
-    patch_branch(&e->w[to_l], (int64_t)e->n - to_l);
     uint32_t hi = off >> 12, lo = off & 0xfffu;
     int use_stp = !x15_live && (lo <= 496 || lo >= 3584);
     uint8_t plus1 = (uint8_t)(use_stp && lo >= 3584);
+    uint32_t adr_at = e->n;
+    put(e, 0x10000000u | (uint32_t)(use_stp ? 15u : 6u));                 /* adr x15/x6, H (patched by put_call_end) */
     if (e->ncall_hi < 64) {
         e->call_hi[e->ncall_hi].at = e->n;
         e->call_hi[e->ncall_hi].ret = ret;
@@ -1377,22 +1378,26 @@ static void put_call(Emit *e, uint64_t ret, int x15_live) {
         e->tpl_ok = 0;
     }
     if (use_stp) {
-        /* When the entry fits signed STP's [-512, +504] range, write {tag, H} with one 16-byte STP (same 6 words). */
         int32_t soff = lo <= 496 ? (int32_t)lo : (int32_t)lo - 4096;
         put(e, 0x91400000u | (hi + plus1) << 10 | 28 << 5 | 7);           /* add x7, x28, #hi, lsl #12 */
-        put(e, MOV_X(15, 30));                                            /* x15 = H */
         put_va_lit(e, 30, ret);
         put(e, LDR_X(6, 28, HV_CPU_RET_SALT(e->flags & HV_BLOCK_EL1)));
         put(e, 0xca000000u | 30 << 16 | 6 << 5 | 6);                      /* eor x6, x6, x30 */
         put(e, STP_X_S(6, 15, 7, soff));
     } else {
         put(e, 0x91400000u | hi << 10 | 28 << 5 | 7);                     /* add x7, x28, #off, lsl #12 */
-        put(e, STR_X(30, 7, lo + 8));
+        put(e, STR_X(6, 7, lo + 8));
         put_va_lit(e, 30, ret);
         put(e, LDR_X(6, 28, HV_CPU_RET_SALT(e->flags & HV_BLOCK_EL1)));
         put(e, 0xca000000u | 30 << 16 | 6 << 5 | 6);                      /* eor x6, x6, x30 */
         put(e, STR_X(6, 7, lo));
     }
+    return adr_at;
+}
+
+static void put_call_end(Emit *e, uint32_t adr_at, uint64_t ret) {
+    patch_branch(&e->w[adr_at], (int64_t)e->n - adr_at);
+    put_branch_exit(e, ret, 1);
 }
 
 /* The other half: a return. A miss goes through the indirect-branch cache. */
@@ -1523,11 +1528,13 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         rc_reset(e);
         e->pin_grp = -1;
         e->pin_grp2 = -1;
+        uint32_t call_adr = ~0u;
         if (insn >> 31) {
-            if (use_ras(e)) put_call(e, pc + 4, 0);
+            if (use_ras(e)) call_adr = put_call_begin(e, pc + 4, 0);
             else put_va_const_to(e, 30, pc + 4);
         }
         put_branch_exit(e, target, 1);
+        if (call_adr != ~0u) put_call_end(e, call_adr, pc + 4);
         if (!(insn >> 31) && !e->in_cold && e->cur_i < 64 && ((e->dead_after_mask >> e->cur_i) & 1ull)) {
             e->pin_win = 0;
             memset(e->val_kind, 0, sizeof e->val_kind);
@@ -1684,8 +1691,9 @@ static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
     rc_reset(e);
     e->pin_grp = -1;
     e->pin_grp2 = -1;
+    uint32_t call_adr = ~0u;
     if (opc == 1) { /* BLR: after reading Rn */
-        if (use_ras(e)) put_call(e, pc + 4, src == 15);
+        if (use_ras(e)) call_adr = put_call_begin(e, pc + 4, src == 15);
         else put_va_lit(e, 30, pc + 4);
     }
     /* Dyld / GOT stubs (ADRP + [ADD] + LDR + BR/BLR): guard runtime target == expected and jump via
@@ -1702,15 +1710,18 @@ static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
         link_here(e, to_miss, 0);
         put_ijc_jump_reg(e, 1, src);
         cold_off(e);
+        if (call_adr != ~0u) put_call_end(e, call_adr, pc + 4);
         return;
     }
     if ((opc == 0 || opc == 1) && !e->no_ijc && !hv_knob[HV_K_NOPIC] && !hv_knob[HV_K_TEST3] &&
         (src != 15 || compact(e)) &&
         (e->flags == 0 || e->flags == (HV_BLOCK_EL1 | HV_BLOCK_SPX | HV_BLOCK_PAN))) {
         put_pic_ijc_jump_reg(e, 1, src, pc);
+        if (call_adr != ~0u) put_call_end(e, call_adr, pc + 4);
         return;
     }
     put_ijc_jump_reg(e, 1, src);
+    if (call_adr != ~0u) put_call_end(e, call_adr, pc + 4);
 }
 
 /* Loads and stores. A, T and U are borrowed host registers: A holds the guest

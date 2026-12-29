@@ -867,8 +867,11 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                 }
             } else {
                 if (existing >= 0) erase(w, (uint32_t)existing);
-                /* Contiguous-run batch L3 prefaulting: peek up to 15 subsequent pages in the same
-                   32 MiB L2 table under win_lock(w) (serialized with concurrent TLBIs and code_protect). */
+                /* Direct L3 table lookup via WalkCache (1 lookup instead of 8-32 full hv_mmu_walk calls). */
+                int ap_table = 0;
+                const uint64_t *l3_host = hv_mmu_el0_l3_table(cpu, va, &ap_table);
+                uint32_t l3_idx0 = (uint32_t)((va >> HV_TLB_PAGE_BITS) & 2047u);
+                const uint64_t oa_mask = 0x0000ffffffffffffull;
                 uint32_t run = 1;
                 uint64_t l2_end = (va & ~(L2_REGION_BYTES - 1)) + L2_REGION_BYTES;
                 uint64_t run_lim = l2_end < w->va_hi ? l2_end : w->va_hi;
@@ -877,30 +880,45 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                     uint64_t va_k = va + (uint64_t)k * WPAGE;
                     if (va_k >= run_lim) break;
                     if (find(w, va_k) >= 0) break;
-                    HvWalk wk;
-                    hv_mmu_walk(cpu, va_k, acc, 0, &wk);
-                    if (wk.fsc || wk.block_size < WPAGE || !wk.r) break;
-                    uint64_t pa_k = wk.pa & ~(WPAGE - 1);
+                    uint64_t pa_k;
+                    int wk_w;
+                    if (l3_host) {
+                        uint64_t desc = __atomic_load_n(&l3_host[l3_idx0 + k], __ATOMIC_RELAXED);
+                        if ((desc & 0x403ull) != 0x403ull) break; /* valid 16 KB L3 leaf with AF=1 */
+                        int ap = (int)((desc >> 6) & 3u);
+                        int el0_acc = (ap & 1) && !(ap_table & 1);
+                        if (!el0_acc) break;
+                        wk_w = !((ap & 2) || (ap_table & 2));
+                        if (write && !wk_w) break;
+                        pa_k = desc & oa_mask & ~(WPAGE - 1);
+                    } else {
+                        HvWalk wk;
+                        hv_mmu_walk(cpu, va_k, acc, 0, &wk);
+                        if (wk.fsc || wk.block_size < WPAGE || !wk.r) break;
+                        pa_k = wk.pa & ~(WPAGE - 1);
+                        wk_w = wk.w;
+                    }
                     if (pa_k < ram->pa || pa_k + WPAGE - ram->pa > ram->size) break;
                     const uint8_t *host_k = ram->host + (pa_k - ram->pa);
                     if (host_k != host0 + (uint64_t)k * WPAGE) break;
                     uint64_t pg_k = (pa_k - ram->pa) >> HV_TLB_PAGE_BITS;
-                    int rw_k = wk.w && !ram->readonly && !__atomic_load_n(&ram->code_pages[pg_k], __ATOMIC_SEQ_CST);
+                    int rw_k = wk_w && !ram->readonly && !__atomic_load_n(&ram->code_pages[pg_k], __ATOMIC_SEQ_CST);
                     if (rw_k != rw) break;
                     run++;
                 }
                 if (map_run_locked(m, w, va, host0, run, rw) == 0) {
                     done = 1;
                     mapped_pages = run;
-                    /* Non-contiguous 128 KB cluster prefaulting: XNU allocates 16 KB user RAM pages
-                       non-contiguously so contiguous runs usually stop at 1 page. Amortize the expensive
-                       Darwin SIGBUS trap by mapping already-valid neighbor pages in the same 128 KB
-                       aligned cluster (up to 8 pages) with direct vm_remap calls under win_lock(w). */
-                    if (run < 4 && w->n + 8 < MAXPAGES) {
-                        uint64_t cl_base = va & ~(128ull * 1024 - 1);
+                    /* Non-contiguous 256 KB cluster prefaulting via direct L3 loads (2 host cache lines,
+                       0 extra page-table walks): amortizes Darwin SIGBUS traps across up to 16 neighbor
+                       pages in the same 32 MiB L2 table while coalescing contiguous sub-runs. */
+                    if (run < 6 && w->n + 16 < MAXPAGES) {
+                        uint64_t cl_bytes = l3_host ? (256ull * 1024) : (128ull * 1024);
+                        uint64_t cl_base = va & ~(cl_bytes - 1);
                         uint64_t cl_lo = cl_base < w->va_lo ? w->va_lo : cl_base;
-                        uint64_t cl_hi = cl_base + 128ull * 1024;
+                        uint64_t cl_hi = cl_base + cl_bytes;
                         if (cl_hi > w->va_hi) cl_hi = w->va_hi;
+                        if (cl_hi > l2_end) cl_hi = l2_end;
                         uint64_t skip_end = va + (uint64_t)run * WPAGE;
                         uint64_t r_va = 0;
                         const uint8_t *r_host = NULL;
@@ -911,17 +929,34 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                             const uint8_t *hk = NULL;
                             int rw_k = 0;
                             if (vk != 0 && !(vk >= va && vk < skip_end) && find(w, vk) < 0) {
-                                HvWalk wk;
-                                hv_mmu_walk(cpu, vk, HV_ACC_READ, 0, &wk);
-                                if (!wk.fsc && wk.block_size >= WPAGE && wk.r) {
-                                    uint64_t pa_k = wk.pa & ~(WPAGE - 1);
-                                    if (pa_k >= ram->pa && pa_k + WPAGE - ram->pa <= ram->size) {
-                                        hk = ram->host + (pa_k - ram->pa);
-                                        uint64_t pg_k = (pa_k - ram->pa) >> HV_TLB_PAGE_BITS;
-                                        rw_k = wk.w && !ram->readonly &&
-                                               !__atomic_load_n(&ram->code_pages[pg_k], __ATOMIC_SEQ_CST);
-                                        ok_k = 1;
+                                uint64_t pa_k = 0;
+                                int wk_ok = 0, wk_w = 0;
+                                if (l3_host) {
+                                    uint32_t idx_k = (uint32_t)((vk >> HV_TLB_PAGE_BITS) & 2047u);
+                                    uint64_t desc = __atomic_load_n(&l3_host[idx_k], __ATOMIC_RELAXED);
+                                    if ((desc & 0x403ull) == 0x403ull) {
+                                        int ap = (int)((desc >> 6) & 3u);
+                                        if ((ap & 1) && !(ap_table & 1)) {
+                                            pa_k = desc & oa_mask & ~(WPAGE - 1);
+                                            wk_w = !((ap & 2) || (ap_table & 2));
+                                            wk_ok = 1;
+                                        }
                                     }
+                                } else {
+                                    HvWalk wk;
+                                    hv_mmu_walk(cpu, vk, HV_ACC_READ, 0, &wk);
+                                    if (!wk.fsc && wk.block_size >= WPAGE && wk.r) {
+                                        pa_k = wk.pa & ~(WPAGE - 1);
+                                        wk_w = wk.w;
+                                        wk_ok = 1;
+                                    }
+                                }
+                                if (wk_ok && pa_k >= ram->pa && pa_k + WPAGE - ram->pa <= ram->size) {
+                                    hk = ram->host + (pa_k - ram->pa);
+                                    uint64_t pg_k = (pa_k - ram->pa) >> HV_TLB_PAGE_BITS;
+                                    rw_k = wk_w && !ram->readonly &&
+                                           !__atomic_load_n(&ram->code_pages[pg_k], __ATOMIC_SEQ_CST);
+                                    ok_k = 1;
                                 }
                             }
                             if (ok_k && r_len && vk == r_va + (uint64_t)r_len * WPAGE &&

@@ -300,6 +300,15 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
     mmu_walk(cpu, va, acc, el, out, hv_knob[HV_K_WALKCACHE]);
 }
 
+const uint64_t *hv_mmu_el0_l3_table(HvCpu *cpu, uint64_t va, int *ap_table_out) {
+    HvWalk w;
+    HvL3Ctx ctx = {0};
+    mmu_walk_ctx(cpu, va, HV_ACC_READ, 0, &w, hv_knob[HV_K_WALKCACHE], &ctx);
+    if (!ctx.l3_host) return NULL;
+    if (ap_table_out) *ap_table_out = ctx.ap_table;
+    return ctx.l3_host;
+}
+
 int hv_tlb_tmajor;
 
 static inline uint64_t empty_tag(const HvCpu *cpu, const HvTlbEntry *e) {
@@ -2675,11 +2684,13 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             if (m->stats_interval) m->stats.helper[HV_OP_SYS]++;
             return cpu->helper_ret;
         }
-        /* Fast single-page TLBI VAE1/VALE1/VAE1IS/VALE1IS (asid >= 0 so ijc_drop_va never calls memset/reset). */
-        if (crn == 8 && op1 == 0 && (crm == 1 || crm == 3 || crm == 7) && (op2 == 1 || op2 == 5)) {
+        /* Fast single-page TLBI VAE1/VAAE1/VALE1/VAALE1 + IS variants (all-ASID op2==3/7 gated to kernel so ijc_drop_va never calls memset). */
+        if (crn == 8 && op1 == 0 && (crm == 1 || crm == 3 || crm == 7) && (op2 == 1 || op2 == 3 || op2 == 5 || op2 == 7)) {
             uint64_t va = (uint64_t)((int64_t)((xt & 0xfffffffffffull) << 20) >> 8);
             int kernel = (int)((va >> 55) & 1);
-            int asid = (int)(xt >> 48);
+            int all_asids = (op2 == 3 || op2 == 7);
+            if (all_asids && !kernel) return 0;
+            int asid = all_asids ? -1 : (int)(xt >> 48);
             if (!kernel && hv_knob[HV_K_EL0WINDOW] && !hv_window_try_drop_fast(cpu, va, 1, asid)) return 0;
             /* If TLBI hits the page currently executing, or ret_salt is about to wrap (which calls memset), fall back. */
             if ((va & 0x00ffffffffffc000ull) == (info->pc & 0x00ffffffffffc000ull)) return 0;
@@ -2688,7 +2699,7 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
                 (((va & 0x00ffffffffffffffull) - SHARED_LO) >> 25) < SHARED_CHUNKS &&
                 ucode_has(cpu->pc_state, cpu->pc_state->shared_ijc_cid, va))
                 return 0;
-            int leaf = op2 == 5;
+            int leaf = (op2 == 5 || op2 == 7);
             if ((crm == 1 || crm == 3) && m->ncpus > 1) {
                 for (int i = 0; i < m->ncpus; i++) {
                     HvCpu *c = m->cpus[i];
@@ -2706,8 +2717,8 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             if (m->stats_interval) m->stats.helper[HV_OP_SYS]++;
             return cpu->helper_ret;
         }
-        /* Fast range TLBI RVAE1/RVALE1/RVAE1IS/RVALE1IS (up to 256 pages, asid >= 0). */
-        if (crn == 8 && op1 == 0 && (crm == 2 || crm == 5 || crm == 6) && (op2 == 1 || op2 == 5)) {
+        /* Fast range TLBI RVAE1/RVAAE1/RVALE1/RVAALE1 + IS variants (up to 256 pages; all-ASID op2==3/7 gated to kernel). */
+        if (crn == 8 && op1 == 0 && (crm == 2 || crm == 5 || crm == 6) && (op2 == 1 || op2 == 3 || op2 == 5 || op2 == 7)) {
             uint32_t tg = (uint32_t)((xt >> 46) & 3u);
             int shift = tg == 1 ? 12 : tg == 2 ? 14 : tg == 3 ? 16 : 0;
             if (!shift) return 0;
@@ -2716,7 +2727,9 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             if (len > (256ull << HV_TLB_PAGE_BITS)) return 0;
             uint64_t va = (uint64_t)((int64_t)((xt & 0x1fffffffffull) << (64 - 37)) >> (64 - 37 - shift));
             int kernel = (int)((va >> 55) & 1);
-            int asid = (int)(xt >> 48);
+            int all_asids = (op2 == 3 || op2 == 7);
+            if (all_asids && !kernel) return 0;
+            int asid = all_asids ? -1 : (int)(xt >> 48);
             if (!kernel && hv_knob[HV_K_EL0WINDOW] && !hv_window_try_drop_fast(cpu, va, len, asid)) return 0;
             uint64_t pc_page = info->pc & 0x00ffffffffffc000ull;
             uint64_t first = va & 0x00ffffffffffc000ull;
@@ -2731,7 +2744,7 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
                 for (uint64_t c = c0; c <= c1; c++)
                     if ((cpu->pc_state->shared_ijc_cached[c >> 6] >> (c & 63)) & 1u) return 0;
             }
-            int leaf = op2 == 5;
+            int leaf = (op2 == 5 || op2 == 7);
             uint64_t npages = (((va + len) - (va & ~PAGE_MASK)) + PAGE_MASK) >> HV_TLB_PAGE_BITS;
             if ((crm == 2 || crm == 5) && m->ncpus > 1) {
                 for (int i = 0; i < m->ncpus; i++) {
