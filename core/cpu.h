@@ -72,9 +72,9 @@ _Static_assert(HV_RET_BITS >= 8 && HV_RET_BITS <= 14, "return table size");
 /* Guest CPU state. While a translated block runs, host x14 points at &cpu->x[0]
    (offset HV_CPU_BASE inside HvCpu), so the software TLB sits at negative
    offsets from x14 (reaching tag+addend in one LDP)
-   and the hot fields sit at small positive offsets. Guest x0..x13, x16..x17,
+   and the hot fields sit at small positive offsets. Guest x0..x11, x16..x17,
    x19..x30 (including JSC's x28 notCellMaskRegister) live in the same host registers;
-   guest x6, x7, x14, x15, x18 and SP stay here. */
+   guest x12, x13, x14, x15, x18 and SP stay here (x14 = &cpu->x[0], x12/x13/x15 = scratch). */
 typedef struct HvCpu {
     /* Four TLB tables before x14: entry `code` lives at tlb[HV_TLB_ENTRIES - 1 - code],
        byte address x14 - (code + 1) * 16. */
