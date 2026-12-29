@@ -193,6 +193,10 @@ PROGRAM atomics
     mov x16, x2
     mov x17, x3
     casp x16, x17, x10, x11, [x14]
+    mov x6, x10
+    mov x7, x11
+    casp x6, x7, x2, x3, [x14]
+    casp x2, x3, x6, x7, [x14]
     ldp x19, x20, [x14]
     ldar x21, [x1]
     stlr x22, [x14]

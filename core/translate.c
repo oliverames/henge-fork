@@ -1429,11 +1429,14 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         translate_excl(e, insn, pc);
         return;
     }
-    /* CASP on the host address, as the guest wrote it, when its two pairs are guest registers that live
-       in their own host registers (pairs must be even and consecutive: no stand-ins). macOS 27 runs tens of
-       thousands a second, and each took the helper. */
+    /* CASP on the host address: pairs must be even and consecutive. When at most one pair touches a
+       stolen register (e.g. x6/x7, x14/x15, x18/x19, x28/x29) and free scratch x6/x7/x15 are available,
+       host address lives in x15 and x6/x7 serve as the aligned stand-in pair with zero spills. */
     int casp = op.kind == HV_MEM_CASP;
-    if (casp && (is_stolen(op.rs) || is_stolen(op.rs + 1) || is_stolen(op.rt) || is_stolen((op.rt + 1) & 31))) casp = -1;
+    int casp_rs_st = casp && (is_stolen(op.rs) || is_stolen(op.rs + 1));
+    int casp_rt_st = casp && (is_stolen(op.rt) || is_stolen((op.rt + 1) & 31));
+    int casp_st = casp_rs_st || casp_rt_st;
+    if (casp_st && (hv_knob[HV_K_TEST3] || (casp_rs_st && casp_rt_st && op.rs != op.rt))) casp = -1;
     if (e->slow_mem || op.kind == HV_MEM_EXCL || casp < 0) {
         rc_flush_all(e);
         put_helper(e, pc, insn, HV_OP_MEM);
@@ -1661,7 +1664,11 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     /* Guest x6, x7 and x15 live in the HvCpu: their host registers are as free as ever. */
     if (!hv_knob[HV_K_TEST3]) used &= ~(1u << 6 | 1u << 7 | 1u << 15);
     uint8_t s[3];
-    for (int i = 0; i < 3; i++) s[i] = pick(&used);
+    if (casp_st) {
+        s[0] = 15, s[1] = 6, s[2] = 7; /* host addr in x15 leaves aligned even pair (x6, x7) free for stolen CASP pair */
+    } else {
+        for (int i = 0; i < 3; i++) s[i] = pick(&used);
+    }
     int A = s[0], T = s[1], U = s[2];
     uint32_t retry = e->n; /* a refilled TLB miss runs the access again from here */
     spill(e, s, 3);
@@ -1830,10 +1837,26 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     /* Stand-ins for stolen operands: when reg_offset && !role, T holds addend so Rt uses U;
        else T and U are both free (except win && PAIR && host==T, where rt_stolen is already 0). */
     int rt = op.rt, rt2 = op.rt2, rs = op.rs;
-    int rt_stolen = !op.vec && is_stolen(op.rt);
+    int rt_stolen = !op.vec && !casp && is_stolen(op.rt);
     int rt2_stolen = pair && !op.vec && is_stolen(op.rt2);
-    int rs_stolen = rmw && is_stolen(op.rs);
-    if (reg_offset && !role) {
+    int rs_stolen = rmw && !casp && is_stolen(op.rs);
+    if (casp_st) {
+        int st_pair = casp_rs_st ? op.rs : op.rt;
+        if (st_pair == 6) {
+            put(e, LDP_X(6, 7, 28, HV_CPU_X(6)));
+        } else if (st_pair == 14) {
+            put(e, MOV_X(6, 14));
+            put(e, LDR_X(7, 28, HV_CPU_X(15)));
+        } else if (st_pair == 18) {
+            put(e, LDR_X(6, 28, HV_CPU_X(18)));
+            put(e, MOV_X(7, 19));
+        } else { /* st_pair == 28 */
+            put(e, LDR_X(6, 28, HV_CPU_X(28)));
+            put(e, MOV_X(7, 29));
+        }
+        if (casp_rs_st) rs = 6;
+        if (casp_rt_st) rt = 6;
+    } else if (reg_offset && !role) {
         if (rt_stolen) rt = U;
     } else if (rmw) {
         if (rs_stolen) rs = T;
@@ -1892,6 +1915,20 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     }
 
     if (rmw) {
+        if (casp_rs_st) {
+            if (op.rs == 6) {
+                put(e, STP_X(6, 7, 28, HV_CPU_X(6)));
+            } else if (op.rs == 14) {
+                put(e, MOV_X(14, 6));
+                put(e, STR_X(7, 28, HV_CPU_X(15)));
+            } else if (op.rs == 18) {
+                put(e, STR_X(6, 28, HV_CPU_X(18)));
+                put(e, MOV_X(19, 7));
+            } else { /* op.rs == 28 */
+                put(e, STR_X(6, 28, HV_CPU_X(28)));
+                put(e, MOV_X(29, 7));
+            }
+        }
         if (rs_stolen && op.kind == HV_MEM_CAS) put(e, STR_X(rs, 28, slot_of(op.rs)));
         if (rt_stolen && op.kind == HV_MEM_ATOMIC) put(e, STR_X(rt, 28, slot_of(op.rt)));
     } else if (op.load) {

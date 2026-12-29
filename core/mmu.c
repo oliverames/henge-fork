@@ -1533,17 +1533,61 @@ static inline uint64_t fast_host_now(void) {
 #endif
 }
 
-/* Zero-NEON fast path for SVC and ERET (compiled with -mgeneral-regs-only, zero libc calls).
+/* Zero-NEON fast path for SVC, ERET, AT S1E*, and single-page TLBI VAE1(IS)/VALE1(IS)
+   (compiled with -mgeneral-regs-only, zero libc calls).
    Returns:
      0   : not handled (caller falls back to full hv_helper)
      2   : exception/ERET taken, fast resume refused (caller saves remaining regs and exits to dispatcher)
-     >=4 : exception/ERET taken and resumed directly into target block (bit 0 = caller must run ISB) */
+     >=4 : resume directly into target block or cpu->helper_ret (bit 0 = caller must run ISB) */
 HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr) {
     const HvHelperInfo *info = (const HvHelperInfo *)info_ptr;
     HvMachine *m = cpu->m;
     HvPerCpu *p = cpu->pc_state;
-    if (!m || !p || !m->chain || m->trace || m->log >= 2 || m->no_fast_resume || cpu->halted || cpu->off) return 0;
+    if (!m || !p || !m->chain || m->trace || m->log >= 2 || cpu->halted || cpu->off) return 0;
     uint32_t op = info->op & 0xffu;
+    if (op == HV_OP_SYS) {
+        if (cpu->el == 0) return 0;
+        uint32_t insn = info->insn;
+        uint32_t rt = insn & 0x1fu;
+        /* BEFORE_C_NO_X30 only saves x0..x5, x8, x16, x17 (and x6, x7, x15, x18, x28, x30 are already in HvCpu). */
+        if (!((0x500781ffu >> rt) & 1u) && rt != 31u) return 0;
+        uint64_t xt = rt == 31u ? 0 : cpu->x[rt];
+        uint32_t op1 = (insn >> 16) & 7u, crn = (insn >> 12) & 0xfu, crm = (insn >> 8) & 0xfu, op2 = (insn >> 5) & 7u;
+        if (crn == 7 && crm == 8 && op1 == 0 && op2 <= 3) { /* AT S1E1R, S1E1W, S1E0R, S1E0W */
+            HvWalk w;
+            mmu_walk(cpu, xt, (op2 & 1) ? HV_ACC_WRITE : HV_ACC_READ, op2 >= 2 ? 0 : 1, &w, hv_knob[HV_K_WALKCACHE]);
+            if (w.fsc) cpu->par_el1 = 1 | (uint64_t)w.fsc << 1 | (uint64_t)w.s1ptw << 9 | 1ull << 11;
+            else cpu->par_el1 = (w.pa & 0x0000fffffffff000ull) | (uint64_t)w.attr << 56 | 3u << 7;
+            if (m->stats_interval) m->stats.helper[HV_OP_SYS]++;
+            return cpu->helper_ret;
+        }
+        /* Fast single-page TLBI VAE1/VALE1/VAE1IS/VALE1IS (asid >= 0 so ijc_drop_va never calls memset/reset). */
+        if (crn == 8 && op1 == 0 && (crm == 1 || crm == 3 || crm == 7) && (op2 == 1 || op2 == 5) && !hv_window_enabled()) {
+            uint64_t va = (uint64_t)((int64_t)((xt & 0xfffffffffffull) << 20) >> 8);
+            int kernel = (int)((va >> 55) & 1);
+            /* If TLBI hits the page currently executing, or ret_salt is about to wrap (which calls memset), fall back. */
+            if ((va & 0x00ffffffffffc000ull) == (info->pc & 0x00ffffffffffc000ull)) return 0;
+            if ((cpu->ret_salt[kernel] >> 48) >= 0xfffdu) return 0;
+            int asid = (int)(xt >> 48);
+            int leaf = op2 == 5;
+            if ((crm == 1 || crm == 3) && m->ncpus > 1) {
+                for (int i = 0; i < m->ncpus; i++) {
+                    HvCpu *c = m->cpus[i];
+                    if (!c || c == cpu) continue;
+                    int r = 0;
+                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_va_leaf(c, va, asid, leaf)) == 0; t++)
+                        for (int s = 0; s < 64; s++) __asm__ volatile("yield");
+                    if (r != 1) return 0; /* rare race or fallback: let full hv_helper post and wait */
+                }
+            }
+            hv_tlb_flush_va_page_leaf(cpu, va, asid, leaf);
+            m->stats.tlb_flushes++;
+            if (m->stats_interval) m->stats.helper[HV_OP_SYS]++;
+            return cpu->helper_ret;
+        }
+        return 0;
+    }
+    if (m->no_fast_resume) return 0;
     static const uint64_t extra_mask = (1ull << 22) | (1ull << 23) | (1ull << 12) | (1ull << 24) | (1ull << 25);
     if (op == HV_OP_EXCEPTION) {
         uint32_t insn = info->insn;
