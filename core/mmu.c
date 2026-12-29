@@ -357,6 +357,15 @@ void hv_ijc_drop_code_range(HvCpu *cpu, const void *lo, const void *hi) {
             }
         }
     }
+    for (int b = 0; b < 2; b++) {
+        for (size_t i = 0; i < (1u << HV_PIC_BITS); i++) {
+            uintptr_t code = (uintptr_t)cpu->pic_tab[b][i][1];
+            if (code >= lo_a && code < hi_a) {
+                cpu->pic_tab[b][i][0] = 0;
+                cpu->pic_tab[b][i][1] = 0;
+            }
+        }
+    }
     size_t ret_n = HV_RET_TAB_BYTES / 16;
     for (int t = 0; t < HV_IJC_TABLES; t++) {
         uint64_t *rt = (uint64_t *)cpu->ret_tab[t];
@@ -673,6 +682,7 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
     int kernel = (va >> 55) & 1;
     HvMachine *m = cpu->m;
     HvPerCpu *p = cpu->pc_state;
+    int ret_bumped = 0;
     {   /* A return may lead into the page. For the kernel only if it is code the CPU has run;
            xnu remaps data all the time and its code hardly ever. For a process only if it is the
            one running: a switch forgets the returns of the others anyway. */
@@ -691,6 +701,7 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
         if (some) {
             if (!remote) ret_new(cpu, kernel);
             else if (!ret_new_remote(cpu, kernel)) return 0;
+            ret_bumped = 1;
         }
     }
     if (m && p) {
@@ -707,6 +718,10 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
         }
         if (drop) {
             if (remote && !kernel && asid < 0) return 0;
+            if (!ret_bumped) {
+                if (!remote) ret_new(cpu, kernel);
+                else if (!ret_new_remote(cpu, kernel)) return 0;
+            }
             m->stats.reset_why[kernel ? 3 : 2]++;
             uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
             if (kernel) ijc_clear_page(cpu, page, 1, cpu->ijc_salt[1], !remote);

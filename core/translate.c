@@ -420,6 +420,104 @@ static void put_ijc_jump(Emit *e, int check) {
     put_ijc_jump_reg(e, check, 15);
 }
 
+/* L1d-resident per-site monomorphic PIC in front of the 4 MiB IJC for BR/BLR (flags 0 or EL1+SPX+PAN).
+   Tags use ret_salt[bank], saved to spill[0] before the cold IJC lookup so concurrent remote TLBIs that
+   bump ret_salt can never race a stale target into pic_tab. */
+static void put_pic_ijc_jump_reg(Emit *e, int check, int src, uint64_t pc) {
+    int p0 = e->in_cold;
+    uint32_t bank = (e->flags & HV_BLOCK_EL1) ? 1u : 0u;
+    uint32_t pic_id = (uint32_t)(((pc >> 2) ^ (pc >> 11)) & ((1u << HV_PIC_BITS) - 1u));
+    uint32_t pic_off = HV_CPU_PIC_TAB + bank * HV_PIC_TAB_BYTES + pic_id * 16u;
+    uint32_t hi = pic_off >> 12, lo = pic_off & 0xfffu;
+    uint32_t to_exit = 0;
+    if (check) {
+        put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 6); /* ldr w6, [x28, #exit_req] */
+        to_exit = e->n;
+        put(e, 0x35000000u | 6);                                         /* cbnz w6, exit */
+    }
+    put(e, LDR_X(15, 28, HV_CPU_RET_SALT + 8u * bank));
+    put(e, 0xca000000u | 15u << 16 | (uint32_t)src << 5 | 15u);          /* eor x15, src, ret_salt */
+    put(e, 0x91400000u | hi << 10 | 28u << 5 | 6u);                      /* add x6, x28, #hi, lsl #12 */
+    if (lo > 504) put(e, 0x91000000u | lo << 10 | 6u << 5 | 6u);         /* add x6, x6, #lo */
+    put(e, LDP_X(7, 6, 6, lo > 504 ? 0 : (int)lo));                      /* x7 = cached_tag, x6 = code */
+    put(e, 0xca000000u | 15u << 16 | 7u << 5 | 7u);                      /* eor x7, x7, x15 */
+    uint32_t to_miss1 = e->n;
+    put(e, CBNZ_X(7));
+    uint32_t to_miss2 = e->n;
+    put(e, CBZ_X(6));                                                    /* guard empty {0, 0} if src == ret_salt */
+    put(e, BR_X(6));
+    if (!p0) cold_on(e);
+    link_here(e, to_miss1, p0);
+    link_here(e, to_miss2, p0);
+    /* Save pic_tag BEFORE reading the 2-way IJC so any concurrent ret_salt bump invalidates the fill. */
+    put(e, STR_X(15, 28, HV_CPU_SPILL(0)));
+    uint32_t salt = HV_CPU_IJC_SALT + 8u * bank;
+    uint32_t tab = HV_CPU_IJC_TAB + 8u * (e->flags & (HV_IJC_TABLES - 1));
+    put(e, LDR_X(15, 28, salt));
+    put(e, LDR_X(6, 28, tab));
+    put(e, 0xca400000u | (uint32_t)src << 16 | 16 << 10 | (uint32_t)src << 5 | 7);
+    put(e, 0xca000000u | 15 << 16 | (uint32_t)src << 5 | 15);
+    put(e, 0xca400000u | 15 << 16 | 46 << 10 | 7 << 5 | 7);
+    put(e, UBFM_X(7, 7, 2, 2 + HV_IJC_BITS - 2));
+    put(e, ADD_LSL(6, 6, 7, 5));
+    put(e, LDP_X(7, 6, 6, 0));                                           /* way 0 */
+    put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);
+    uint32_t hit0 = e->n;
+    put(e, CBZ_X(7));
+    /* Way 1 */
+    put(e, 0xca400000u | 15 << 16 | 16 << 10 | 15 << 5 | 7);
+    put(e, 0xca400000u | 15 << 16 | 46 << 10 | 7 << 5 | 7);
+    put(e, UBFM_X(7, 7, 2, 2 + HV_IJC_BITS - 2));
+    put(e, LDR_X(6, 28, tab));
+    put(e, ADD_LSL(6, 6, 7, 5));
+    put(e, LDP_X(7, 6, 6, 16));                                          /* way 1 */
+    put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);
+    uint32_t to_ijc_miss = e->n;
+    put(e, CBNZ_X(7));
+    /* IJC hit (way 0 or way 1): populate PIC slot and branch to x6. */
+    patch_branch(&e->w[hit0], (int64_t)e->n - hit0);
+    put(e, LDR_X(15, 28, HV_CPU_SPILL(0)));
+    put(e, 0x91400000u | hi << 10 | 28u << 5 | 7u);
+    if (lo > 504) put(e, 0x91000000u | lo << 10 | 7u << 5 | 7u);
+    put(e, STP_X(15, 6, 7, lo > 504 ? 0 : (int)lo));
+    put(e, BR_X(6));
+    /* IJC miss: resolve via compact island or hv_ijc_thunk. */
+    patch_branch(&e->w[to_ijc_miss], (int64_t)e->n - to_ijc_miss);
+    if (compact(e)) {
+        put_small(e, 7, e->flags);
+        put_island(e, ISLAND_IJC);
+        if (check) {
+            link_here(e, to_exit, p0);
+            put(e, MOV_X(15, src));
+            put_island(e, ISLAND_EXIT);
+        }
+        if (!p0) cold_off(e);
+        return;
+    }
+    put(e, LDR_X(7, 28, salt));
+    put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);
+    put(e, STR_X(30, 28, HV_CPU_X(30)));
+    put(e, LDR_X(15, 28, HV_CPU_IJC_THUNK));
+    put(e, BLR_X(15));
+    put(e, e->flags);
+    put(e, STP_X(0, 1, 28, 0));
+    put(e, MOV_X(0, 7));
+    if (check) {
+        uint32_t to_common = e->n;
+        put(e, B_OP);
+        link_here(e, to_exit, p0);
+        put(e, STP_X(0, 1, 28, 0));
+        put(e, MOV_X(0, src));
+        patch_branch(&e->w[to_common], (int64_t)e->n - to_common);
+    }
+    put(e, STR_X(0, 28, HV_CPU_PC));
+    put_lit(e, 1, e->cur_pc);
+    put(e, STR_X(1, 28, HV_CPU_MISS_SITE));
+    put(e, LDR_X(1, 28, HV_CPU_EXIT));
+    put(e, BR_X(1));
+    if (!p0) cold_off(e);
+}
+
 /* A direct branch to another page through hv_xjump_thunk (the cache lookup in
    one shared copy): a BR, so the CPU's own stack of return addresses gets nothing it
    would use on the guest's next return. check: test exit_req first. */
@@ -1367,6 +1465,11 @@ static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
         link_here(e, to_miss, 0);
         put_ijc_jump_reg(e, 1, src);
         cold_off(e);
+        return;
+    }
+    if ((opc == 0 || opc == 1) && !e->no_ijc && !hv_knob[HV_K_NOPIC] && !hv_knob[HV_K_TEST3] && src != 15 &&
+        (e->flags == 0 || e->flags == (HV_BLOCK_EL1 | HV_BLOCK_SPX | HV_BLOCK_PAN))) {
+        put_pic_ijc_jump_reg(e, 1, src, pc);
         return;
     }
     put_ijc_jump_reg(e, 1, src);

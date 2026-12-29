@@ -59,7 +59,10 @@ _Static_assert(HV_TLB_BITS >= 8 && HV_TLB_BITS <= 14, "a table's offset is added
 #endif
 _Static_assert(HV_RET_BITS >= 8 && HV_RET_BITS <= 14, "return table size");
 #define HV_RET_TAB_BYTES ((1u << HV_RET_BITS) * 16)
-#define HV_CPU_RET_TAB 0x1000 /* 4 KB past x28 */
+#define HV_PIC_BITS 9 /* 512 entries x 16 B = 8 KB per bank (2 banks = 16 KB L1d-resident BR/BLR PIC) */
+#define HV_PIC_TAB_BYTES ((1u << HV_PIC_BITS) * 16u)
+#define HV_CPU_PIC_TAB 0x1000 /* 4 KB past x28 */
+#define HV_CPU_RET_TAB (HV_CPU_PIC_TAB + 2u * HV_PIC_TAB_BYTES) /* 20 KB past x28, multiple of 4 KB */
 
 /* Guest CPU state. While a translated block runs, host x28 points at &cpu->x[0]
    (offset HV_CPU_BASE inside HvCpu), so the software TLB sits at negative
@@ -154,10 +157,13 @@ typedef struct HvCpu {
     uint32_t exit_req;         /* 0x600: set (by another thread too) to make chained blocks leave; isolated 128 B line */
     char exit_req_pad_post[0x680 - 0x604];
     uint64_t cntv_ctl;         /* 0x680: virtual timer control (ENABLE/IMASK), read inline by MRS CNTV_CTL_EL0 */
+    /* Per-site L1d indirect-branch PIC (0x1000..0x4fff): bank 0 = EL0 normal (flags 0), bank 1 = EL1+SPX+PAN (flags 7).
+       Tags are VA ^ ret_salt[bank]; empty entries hold {0, 0}. */
+    char ret_pad[HV_CPU_PIC_TAB - 0x688];
+    uint64_t pic_tab[2][1u << HV_PIC_BITS][2];
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from x28, as the
        translated code adds it with one ADD. */
-    char ret_pad[HV_CPU_RET_TAB - 0x688];
     uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES];
 
     /* The rest is only touched by C. */
@@ -332,6 +338,7 @@ _Static_assert(offsetof(HvCpu, amair_el1) - HV_CPU_BASE == HV_CPU_AMAIR_EL1, "Hv
 _Static_assert(offsetof(HvCpu, mpidr) - HV_CPU_BASE == HV_CPU_MPIDR, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, cntv_cval) - HV_CPU_BASE == HV_CPU_CNTV_CVAL, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, par_el1) - HV_CPU_BASE == HV_CPU_PAR_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, pic_tab) - HV_CPU_BASE == HV_CPU_PIC_TAB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_tab) - HV_CPU_BASE == HV_CPU_RET_TAB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, gaddend) - HV_CPU_BASE == HV_CPU_GADDEND, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, xjump_thunk) - HV_CPU_BASE == HV_CPU_XJUMP_THUNK, "HvCpu layout");
