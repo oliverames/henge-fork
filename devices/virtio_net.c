@@ -18,14 +18,47 @@ static void notify(HvVirtio *v, int q) {
     }
     if (q != TXQ) return;
     HvVirtqElem e;
-    static uint8_t frame[MAX_FRAME];
     int any = 0;
-    for (uint32_t left = v->q[q].size; left && hv_virtq_pop(v, q, &e) > 0; left--) {
-        uint32_t len = hv_virtq_read(v, &e, HDR_LEN, frame, sizeof frame);
-        if (n->transmit) n->transmit(n->opaque, frame, len);
-        n->tx_frames++;
-        hv_virtq_push(v, q, &e, 0);
-        any = 1;
+    if (n->transmit_batch) {
+        enum { TX_BATCH = 32, TX_INLINE = 2048 };
+        static uint8_t slabs[TX_BATCH][TX_INLINE];
+        static uint8_t jumbo[MAX_FRAME];
+        const uint8_t *ptrs[TX_BATCH];
+        uint32_t lens[TX_BATCH];
+        int nb = 0;
+        for (uint32_t left = v->q[q].size; left && hv_virtq_pop(v, q, &e) > 0; left--) {
+            uint32_t len = hv_virtq_read(v, &e, HDR_LEN, jumbo, sizeof jumbo);
+            n->tx_frames++;
+            hv_virtq_push(v, q, &e, 0);
+            any = 1;
+            if (len <= TX_INLINE) {
+                memcpy(slabs[nb], jumbo, len);
+                ptrs[nb] = slabs[nb];
+                lens[nb] = len;
+                nb++;
+                if (nb == TX_BATCH) {
+                    n->transmit_batch(n->opaque, ptrs, lens, nb);
+                    nb = 0;
+                }
+            } else {
+                if (nb) {
+                    n->transmit_batch(n->opaque, ptrs, lens, nb);
+                    nb = 0;
+                }
+                const uint8_t *jp = jumbo;
+                n->transmit_batch(n->opaque, &jp, &len, 1);
+            }
+        }
+        if (nb) n->transmit_batch(n->opaque, ptrs, lens, nb);
+    } else {
+        static uint8_t frame[MAX_FRAME];
+        for (uint32_t left = v->q[q].size; left && hv_virtq_pop(v, q, &e) > 0; left--) {
+            uint32_t len = hv_virtq_read(v, &e, HDR_LEN, frame, sizeof frame);
+            if (n->transmit) n->transmit(n->opaque, frame, len);
+            n->tx_frames++;
+            hv_virtq_push(v, q, &e, 0);
+            any = 1;
+        }
     }
     if (any) hv_virtio_interrupt(v);
 }

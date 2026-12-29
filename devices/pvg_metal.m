@@ -2006,10 +2006,8 @@ static void sync_iosurface_to_guest(HvObject *s) {
     if (surface->iosurface || !surface->planar_desc) return;
     const uint8_t *desc = surface->planar_desc.bytes;
     NSString *pk = surface->planar_want;
-    IOSurfaceRef made = make_iosurface(surface, desc, surface->alloc, surface->planar_compact);
     id shared = planar[pk];
-    if (shared && made) {
-        CFRelease(made);
+    if (shared) {
         surface->iosurface = (IOSurfaceRef)CFRetain((__bridge CFTypeRef)shared);
         surface->content_hash = guest_hash(surface);
         surface->shared_hashes = planar_hashes[pk];
@@ -2019,6 +2017,7 @@ static void sync_iosurface_to_guest(HvObject *s) {
         if (told++ < 8) fprintf(stderr, "hengevm: pvg-metal: surface %llu shares the host surface of the same guest memory (%s)\n", mapping, pk.UTF8String);
         return;
     }
+    IOSurfaceRef made = make_iosurface(surface, desc, surface->alloc, surface->planar_compact);
     surface->iosurface = made;
     if (made) {
         if (planar.count >= 512) [planar removeAllObjects], [planar_uses removeAllObjects], [planar_hashes removeAllObjects]; /* old ones only lose their sharing */
@@ -4477,8 +4476,9 @@ static void replay_one_cmd(HvReplay *r, HvPvgLite *lite, uint32_t ch, uint32_t *
             /* "May be thrown away": Apple's host only marks it purgeable, and the bytes stay
                until the system needs the memory. Here they just stay. */
         } else {
-            /* Flush any open coalesced command buffer before object/task deletes, syncs, invalidates, or swaps. */
-            if (r->batch_cb) [r flushBatchCb];
+            /* Flush any open coalesced command buffer before object/task deletes, syncs, or invalidates.
+               Keep batch_cb open across op == 8 so showOnLayer: encodes present_event onto it in one CB. */
+            if (r->batch_cb && op != 8) [r flushBatchCb];
             if ((op == 0x25 || op == 0x28) && n >= 8) { /* {task, ref} or {task, tag, size, ref} */
                 uint32_t ref = op == 0x25 ? args[1] : (n >= 16 ? args[3] : 0);
                 task_table_remove(replay_task_table(r, args[0], NO), ref);
@@ -4499,6 +4499,7 @@ static void replay_one_cmd(HvReplay *r, HvPvgLite *lite, uint32_t ch, uint32_t *
                     if (r->tracing) fprintf(stderr, "trace: swap to %llu\n", shown);
                     cp_note_swap(r, shown, args, n);
                     [r present:shown];
+                    if (r->batch_cb) [r flushBatchCb];
                 }
                 if (op == 4) [r cursorGlyph:args length:n];
                 if (op == 5 && n >= 8) {

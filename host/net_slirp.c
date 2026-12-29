@@ -338,6 +338,45 @@ static void transmit(void *opaque, const uint8_t *frame, uint32_t len) {
     if (push(&to_host, frame, len)) wake_net_thread();
 }
 
+/* CPU thread: enqueue a burst of guest TX frames under one lock and wake net_thread once. */
+static void transmit_batch(void *opaque, const uint8_t *const *frames, const uint32_t *lens, int count) {
+    (void)opaque;
+    int queued = 0;
+    int idx[32];
+    int nq = 0;
+    for (int i = 0; i < count; i++) {
+        const uint8_t *frame = frames[i];
+        uint32_t len = lens[i];
+        hv_net_tx_frames++;
+        log_frame("tx", frame, len);
+        if (to_this_host(frame, len)) continue;
+        if (hv_dns_proxy_take(frame, len, dns_send)) continue;
+        if (nq < 32) idx[nq++] = i;
+        else if (push(&to_host, frame, len)) queued = 1;
+    }
+    if (nq > 0) {
+        pthread_mutex_lock(&to_host.mu);
+        for (int k = 0; k < nq; k++) {
+            const uint8_t *data = frames[idx[k]];
+            uint32_t len = lens[idx[k]];
+            if (to_host.tail - to_host.head >= QUEUE) break;
+            Frame *f = &to_host.f[to_host.tail % QUEUE];
+            if (len <= INLINE_FRAME) f->data = f->inline_buf;
+            else {
+                f->data = malloc(len);
+                if (!f->data) break;
+            }
+            memcpy(f->data, data, len);
+            f->len = len;
+            to_host.tail++;
+            queued = 1;
+        }
+        if (queued) atomic_store_explicit(&to_host.pending, to_host.tail - to_host.head, memory_order_seq_cst);
+        pthread_mutex_unlock(&to_host.mu);
+    }
+    if (queued) wake_net_thread();
+}
+
 void hv_net_poll(void) {
     if (!net || !atomic_load_explicit(&to_guest.pending, memory_order_acquire)) return;
     enum { BATCH = 32 };
@@ -421,6 +460,7 @@ int hv_net_attach(HvMachine *m, HvVirtioNet *n) {
     }
     net = n;
     n->transmit = transmit;
+    n->transmit_batch = transmit_batch;
     n->rx_ready = rx_ready_cb;
     if (pthread_create(&network_thread, NULL, net_thread, NULL) != 0) { hv_net_detach(); return -1; }
     thread_started = 1;
