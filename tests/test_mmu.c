@@ -2470,6 +2470,137 @@ int main(void) {
                                 failures++;
                             }
                             hv_knob[HV_K_WIN2FIRST] = 0;
+
+                            /* (d) Wave 78B: intra-block window bounds proof (win_ok_mask) + lower WGUARD.
+                               Test proving x0 at [x0, #16], then negative offset [x0, #0], ADD-derived [x1],
+                               and MOV-derived [x2, #24], across:
+                               (1) in-window win1_va, (2) out-of-window bkt_a (proof cold-exit to next_pc),
+                               (3) lower WGUARD boundary (x0 = va_lo = 4 GB, accessing [x0, #0] then [x0, #-16]). */
+                            uint64_t code78_va = 0x1000cc000ull;
+                            uint64_t lo_va     = 0x100000000ull; /* exact win1 va_lo (4 GB) */
+                            uint64_t below_va  = 0x0ffffc000ull; /* 16 KB below va_lo (lands in lower WGUARD) */
+                            uint64_t pa_c78    = pa_base + 0x24000ull;
+                            uint64_t pa_lo     = pa_base + 0x28000ull;
+                            uint64_t pa_below  = pa_base + 0x2c000ull;
+                            map(r77, 14, 48, code78_va, 3, pa_c78   | PAGE | AF | AP(1), 0);
+                            map(r77, 14, 48, lo_va,     3, pa_lo    | PAGE | AF | AP(1) | UXN, 0);
+                            map(r77, 14, 48, below_va,  3, pa_below | PAGE | AF | AP(1) | UXN, 0);
+                            uint32_t prog78[] = {
+                                0xf9400803u, /* ldr  x3, [x0, #16]  (proves x0 -> off -16) */
+                                0xf9400004u, /* ldr  x4, [x0, #0]   (consumed: negative offset -16 from V0) */
+                                0x91008001u, /* add  x1, x0, #32    (propagates win_ok to x1 -> off +16) */
+                                0xf9400025u, /* ldr  x5, [x1, #0]   (consumed via ADD) */
+                                0xaa0003e2u, /* mov  x2, x0         (propagates win_ok to x2 -> off -16) */
+                                0xf9400c46u, /* ldr  x6, [x2, #24]  (consumed via MOV) */
+                                0xd503201fu, /* nop (stop_pc) */
+                            };
+                            uint32_t prog78_lo[] = {
+                                0xf9400003u, /* ldr  x3, [x0, #0]   (proves x0 at va_lo -> off 0) */
+                                0xf85f0004u, /* ldur x4, [x0, #-16] (consumed -> hits lower WGUARD -> SW-TLB) */
+                                0xd503201fu, /* nop (stop_pc) */
+                            };
+                            memcpy(wmem + (pa_c78 - PT_PA), prog78, sizeof prog78);
+                            memcpy(wmem + (pa_c78 - PT_PA) + 0x100u, prog78_lo, sizeof prog78_lo);
+                            /* Seed distinct 64-bit words in win1_va, bkt_a, lo_va, and below_va+0x3ff0. */
+                            uint64_t *p_w1 = (uint64_t *)(wmem + (pa_w1 - PT_PA));
+                            uint64_t *p_a0 = (uint64_t *)(wmem + (pa_a0 - PT_PA));
+                            p_w1[0] = 0xaaaa000000000001ull;
+                            p_w1[2] = 0xaaaa000000000002ull;
+                            p_w1[3] = 0xaaaa000000000003ull;
+                            p_w1[4] = 0xaaaa000000000004ull;
+                            p_a0[0] = 0xbbbb000000000001ull;
+                            p_a0[2] = 0xbbbb000000000002ull;
+                            p_a0[3] = 0xbbbb000000000003ull;
+                            p_a0[4] = 0xbbbb000000000004ull;
+                            *(uint64_t *)(wmem + (pa_lo - PT_PA)) = 0xcccc000000000001ull;
+                            *(uint64_t *)(wmem + (pa_below - PT_PA) + 0x3ff0u) = 0xdddd000000000002ull;
+
+                            hv_knob[HV_K_GROUPS] = 0; /* exercise individual translate_mem win_ok_mask proofs */
+                            hv_flush_blocks(&wm);
+                            hv_tlb_flush(&wcpu);
+                            wcpu.pc = code78_va;
+                            wcpu.x[0] = win1_va;
+                            wcpu.x[3] = wcpu.x[4] = wcpu.x[5] = wcpu.x[6] = 0;
+                            wm.stop_pc = code78_va + 6 * 4;
+                            hv_run(&wcpu);
+                            checks++;
+                            if (wcpu.x[3] != p_w1[2] || wcpu.x[4] != p_w1[0] ||
+                                wcpu.x[5] != p_w1[4] || wcpu.x[6] != p_w1[3]) {
+                                printf("  FAIL Wave 78B win_ok_mask in-window mismatch: %llx %llx %llx %llx\n",
+                                       (unsigned long long)wcpu.x[3], (unsigned long long)wcpu.x[4],
+                                       (unsigned long long)wcpu.x[5], (unsigned long long)wcpu.x[6]);
+                                failures++;
+                            }
+                            /* Out-of-window base on the SAME translated block: cold miss on insn 0 must exit to next_pc. */
+                            wcpu.pc = code78_va;
+                            wcpu.x[0] = bkt_a;
+                            wcpu.x[3] = wcpu.x[4] = wcpu.x[5] = wcpu.x[6] = 0;
+                            wm.stop_pc = code78_va + 6 * 4;
+                            hv_run(&wcpu);
+                            checks++;
+                            if (wcpu.x[3] != p_a0[2] || wcpu.x[4] != p_a0[0] ||
+                                wcpu.x[5] != p_a0[4] || wcpu.x[6] != p_a0[3]) {
+                                printf("  FAIL Wave 78B win_ok_mask out-of-window exit mismatch: %llx %llx %llx %llx\n",
+                                       (unsigned long long)wcpu.x[3], (unsigned long long)wcpu.x[4],
+                                       (unsigned long long)wcpu.x[5], (unsigned long long)wcpu.x[6]);
+                                failures++;
+                            }
+                            /* Lower WGUARD boundary: [va_lo, #0] proves x0, then [va_lo, #-16] traps lower WGUARD to SW-TLB. */
+                            wcpu.pc = code78_va + 0x100u;
+                            wcpu.x[0] = lo_va;
+                            wcpu.x[3] = wcpu.x[4] = 0;
+                            wm.stop_pc = code78_va + 0x100u + 2 * 4;
+                            hv_run(&wcpu);
+                            checks++;
+                            if (wcpu.x[3] != 0xcccc000000000001ull || wcpu.x[4] != 0xdddd000000000002ull) {
+                                printf("  FAIL Wave 78B lower WGUARD trap mismatch: x3=%llx x4=%llx\n",
+                                       (unsigned long long)wcpu.x[3], (unsigned long long)wcpu.x[4]);
+                                failures++;
+                            }
+
+                            /* (e) Wave 78D: win2 SIGBUS-storm circuit breaker unlatches & blacklists after 64 misses. */
+                            uint64_t bkt_d   = 0x1180000000ull; /* 70 GB (2 GB bucket D) */
+                            uint64_t pa_d0   = pa_base + 0x30000ull;
+                            /* Map bkt_d WITHOUT UXN (executable data page) so slab_signal rejects it on every fault. */
+                            map(r77, 14, 48, bkt_d, 3, pa_d0 | PAGE | AF | AP(1), 0);
+                            *(uint64_t *)(wmem + (pa_d0 - PT_PA)) = 0x55aa55aa12345678ull;
+                            uint32_t prog78_cb[] = {
+                                0xf9400003u, /* ldr x3, [x0] */
+                                0xd503201fu, /* nop */
+                            };
+                            memcpy(wmem + (pa_c78 - PT_PA) + 0x200u, prog78_cb, sizeof prog78_cb);
+                            for (int p = 0; p < 64; p++)
+                                hv_window_note_hi_refill(&wcpu, bkt_d + (uint64_t)p * 0x4000ull);
+                            checks++;
+                            if (wcpu.win2b_tag != (bkt_d >> 31)) {
+                                printf("  FAIL Wave 78D setup: win2b did not latch bkt_d (tag=%llx)\n",
+                                       (unsigned long long)wcpu.win2b_tag);
+                                failures++;
+                            }
+                            int cb_val_ok = 1;
+                            for (int iter = 0; iter < 70; iter++) {
+                                wcpu.pc = code78_va + 0x200u;
+                                wcpu.x[0] = bkt_d;
+                                wcpu.x[3] = 0;
+                                wm.stop_pc = code78_va + 0x200u + 4;
+                                hv_run(&wcpu);
+                                if (wcpu.x[3] != 0x55aa55aa12345678ull) cb_val_ok = 0;
+                            }
+                            checks += 2;
+                            if (!cb_val_ok || wcpu.win2b_tag != ~0ull) {
+                                printf("  FAIL Wave 78D circuit breaker did not unlatch win2b (val_ok=%d tagb=%llx)\n",
+                                       cb_val_ok, (unsigned long long)wcpu.win2b_tag);
+                                failures++;
+                            }
+                            for (int p = 0; p < 80; p++)
+                                hv_window_note_hi_refill(&wcpu, bkt_d + (uint64_t)p * 0x4000ull);
+                            if (wcpu.win2b_tag != ~0ull) {
+                                printf("  FAIL Wave 78D blacklisted bkt_d re-latched (tagb=%llx)\n",
+                                       (unsigned long long)wcpu.win2b_tag);
+                                failures++;
+                            }
+
+                            hv_knob[HV_K_GROUPS] = 1;
                             wm.stats_interval = 0;
                         }
                     }
