@@ -94,14 +94,23 @@ enum Autopilot {
             guard xy.count == 2 else { HengeLog.log("autopilot", "\(parts[0]) wants X Y"); return }
             let useUsb = henge_vm_usb_mouse_ready() != 0
             var px: Int32 = 0, py: Int32 = 0
-            for _ in 0..<1500 {
+            var startX: Int32 = -1, startY: Int32 = -1
+            var steps = 0
+            for i in 0..<250 {
                 guard henge_vm_pointer(&px, &py) == 0 else { break }
+                if i == 0 { startX = px; startY = py }
                 let dx = xy[0] - px, dy = xy[1] - py
                 if abs(dx) < 3 && abs(dy) < 3 { break }
                 let sx = max(-16, min(16, dx)), sy = max(-16, min(16, dy))
                 if useUsb { henge_vm_usb_mouse_move(sx, sy) } else { henge_vm_mouse_move(sx, sy) }
+                steps = i + 1
                 try? await Task.sleep(nanoseconds: 30_000_000)
+                if i == 25 && px == startX && py == startY {
+                    // If the selected path did not move the pointer at all, try the other path once before bailing.
+                    if useUsb { henge_vm_mouse_move(sx, sy) } else { henge_vm_usb_mouse_move(sx, sy) }
+                }
             }
+            HengeLog.log("autopilot", "\(parts[0]) \(xy[0]),\(xy[1]) usb=\(useUsb ? 1 : 0) steps=\(steps) end=\(px),\(py)")
             if parts[0] == "click" {
                 if useUsb { henge_vm_usb_mouse_buttons(1) } else { henge_vm_mouse_button(0, 1) }
                 try? await Task.sleep(nanoseconds: 120_000_000)

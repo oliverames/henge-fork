@@ -38,6 +38,7 @@ typedef struct HvVirtio {
     uint64_t features, driver_features;
     uint32_t dfsel, gfsel;
     uint8_t status, isr, config_gen;
+    int isr_lock; /* protects isr and INTx transitions across CPU + worker threads */
     uint16_t qsel, nq;
     HvVirtq q[HV_VIRTQ_MAX];
     uint8_t config[256];

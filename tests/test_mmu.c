@@ -1453,6 +1453,49 @@ int main(void) {
                                (unsigned long long)wcpu.x[0], (unsigned long long)wcpu.x[1]);
                         failures++;
                     }
+
+                    /* Wave 67: multi-object HV_WIN2 (g->has_slot), grouped LDAR/STLR, and computed-goto BR xN. */
+                    uint64_t g67_pa = PT_PA + (1u << 20) + 0x68000ull;
+                    uint64_t g67_va = 0x100048000ull;
+                    map(r0, 14, 48, g67_va, 3, g67_pa | PAGE | AF | AP(1), 0);
+                    uint32_t g67_code[16] = {
+                        0xf9000004u, /* str x4, [x0, #0]       (group 0 in win2) */
+                        0xf9000025u, /* str x5, [x1, #0]       (group 1 in win2, spills group 0 to gaddend) */
+                        0xf9400006u, /* ldr x6, [x0, #0]       (reloads group 0 from gaddend) */
+                        0xc89ffc26u, /* stlr x6, [x1]          (grouped ordered store in win2) */
+                        0xc8dffc27u, /* ldar x7, [x1]          (grouped ordered load in win2) */
+                        0xf9400408u, /* ldr x8, [x0, #8]       (group 0) */
+                        0xf8637849u, /* ldr x9, [x2, x3, lsl #3] (computed-goto table load) */
+                        0xd61f0120u, /* br x9                  (bypasses 2-way PIC -> 2-way IJC) */
+                        0xd2800f4au, /* mov x10, #0x7a (target at +32) */
+                        0xd503201fu, /* nop (stop_pc at +36) */
+                    };
+                    memcpy(wmem + (g67_pa - PT_PA), g67_code, sizeof g67_code);
+                    uint64_t obj0_va = 0x7000000000ull + 0x100ull;
+                    uint64_t obj1_va = 0x7000000000ull + 0x200ull;
+                    uint64_t jtab_va = 0x7000000000ull + 0x300ull;
+                    uint64_t v_init = 0x55aa112233445566ull;
+                    uint64_t jt_ent = g67_va + 8 * 4;
+                    memcpy(wmem + (data_pa - PT_PA) + 0x108, &v_init, 8);
+                    memcpy(wmem + (data_pa - PT_PA) + 0x308, &jt_ent, 8);
+                    wcpu.pc = g67_va;
+                    wcpu.x[0] = obj0_va;
+                    wcpu.x[1] = obj1_va;
+                    wcpu.x[2] = jtab_va;
+                    wcpu.x[3] = 1;
+                    wcpu.x[4] = 0x123456789abcdef0ull;
+                    wcpu.x[5] = 0x0fedcba987654321ull;
+                    wcpu.x[6] = wcpu.x[7] = wcpu.x[8] = wcpu.x[10] = 0;
+                    wm.stop_pc = g67_va + 9 * 4;
+                    hv_run(&wcpu);
+                    checks++;
+                    if (wcpu.x[6] != 0x123456789abcdef0ull || wcpu.x[7] != 0x123456789abcdef0ull ||
+                        wcpu.x[8] != v_init || wcpu.x[10] != 0x7a) {
+                        printf("  FAIL Wave 67 multi-obj win2/LDAR/computed-goto got x6=%llx x7=%llx x8=%llx x10=%llx\n",
+                               (unsigned long long)wcpu.x[6], (unsigned long long)wcpu.x[7],
+                               (unsigned long long)wcpu.x[8], (unsigned long long)wcpu.x[10]);
+                        failures++;
+                    }
                 }
 
                 /* Zero-NEON-save SIMD hv_fast_slow_mem: page-crossing STP/LDP Q and code-page non-code-chunk STR/LDR Q

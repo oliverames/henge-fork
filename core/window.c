@@ -1059,6 +1059,15 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
     int64_t off = (int64_t)((((uint64_t)marker >> 5 & 0x7ffff) << 2) | (marker >> 29 & 3)) << 43 >> 43;
     uint64_t tlb_path = pc + 4 + (uint64_t)off;
 
+    /* Alignment faults (e.g. misaligned LDAR/STLR/LDAPR, ARM64 DFSC 0x21) cannot be fixed by mapping the page:
+       fall back to cold TLB/emulate even if the host pointer came from a SW-TLB group shortcut. Do not check
+       BUS_ADRALN: Darwin delivers PROT_NONE SIGBUS with si_code=1. */
+    if ((uc->uc_mcontext->__es.__esr & 0x3fu) == 0x21u) {
+        if (m->stats_interval) m->stats.win_misses++;
+        uc->uc_mcontext->__ss.__pc = tlb_path;
+        return 1;
+    }
+
     HvWindow *w = cpu->pc_state ? __atomic_load_n(&cpu->pc_state->win, __ATOMIC_ACQUIRE) : NULL;
     if (!w) {
         if (cpu->win_base != HV_WINDOW_DUMMY_BASE) return 0;
@@ -1090,13 +1099,6 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
         return 0;
     }
 
-    /* Alignment faults (e.g. misaligned LDAR/STLR, ARM64 DFSC 0x21) cannot be fixed by mapping the page:
-       fall back to cold TLB/emulate. Do not check BUS_ADRALN: Darwin delivers PROT_NONE SIGBUS with si_code=1. */
-    if ((uc->uc_mcontext->__es.__esr & 0x3fu) == 0x21u) {
-        if (m->stats_interval) m->stats.win_misses++;
-        uc->uc_mcontext->__ss.__pc = tlb_path;
-        return 1;
-    }
     int write = (uc->uc_mcontext->__es.__esr >> 6) & 1; /* WnR */
     int done = 0;
     uint32_t mapped_pages = 0;

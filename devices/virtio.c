@@ -31,14 +31,22 @@ static void add_cap(HvVirtio *v, uint8_t at, uint8_t next, uint8_t type, uint32_
     }
 }
 
+static inline void isr_lock(HvVirtio *v) {
+    while (__atomic_exchange_n(&v->isr_lock, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&v->isr_lock, __ATOMIC_RELAXED)) {}
+}
+static inline void isr_unlock(HvVirtio *v) { __atomic_store_n(&v->isr_lock, 0, __ATOMIC_RELEASE); }
+
 static void reset(HvVirtio *v) {
     v->driver_features = 0;
     v->dfsel = v->gfsel = 0;
     v->status = 0;
-    v->isr = 0;
     v->qsel = 0;
     for (int i = 0; i < v->nq; i++) v->q[i] = (HvVirtq){.size = HV_VIRTQ_MAX_SIZE};
+    isr_lock(v);
+    v->isr = 0;
     hv_pci_set_intx(&v->pci, 0);
+    isr_unlock(v);
 }
 
 static uint64_t common_read(HvVirtio *v, uint64_t off) {
@@ -110,9 +118,11 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
     if (bar != BAR) return ~0ull;
     if (off < ISR) return common_read(v, off);
     if (off < DEVICE) { /* ISR: reading clears it and drops the line */
+        isr_lock(v);
         uint8_t isr = v->isr;
         v->isr = 0;
         hv_pci_set_intx(&v->pci, 0);
+        isr_unlock(v);
         return isr;
     }
     if (off < NOTIFY) {
@@ -162,14 +172,18 @@ void hv_virtio_init(HvVirtio *v, HvMachine *m, int device_id, uint32_t class_cod
 }
 
 void hv_virtio_interrupt(HvVirtio *v) {
+    isr_lock(v);
     v->isr |= 1;
     hv_pci_set_intx(&v->pci, 1);
+    isr_unlock(v);
 }
 
 void hv_virtio_config_changed(HvVirtio *v) {
     v->config_gen++;
+    isr_lock(v);
     v->isr |= 2;
     hv_pci_set_intx(&v->pci, 1);
+    isr_unlock(v);
 }
 
 int hv_virtq_pop(HvVirtio *v, int qi, HvVirtqElem *e) {

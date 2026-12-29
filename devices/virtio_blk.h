@@ -40,14 +40,16 @@ typedef struct HvVirtioBlk {
     int inflight;        /* taken, not done */
     int fence;           /* a flush or barrier waits for everything before it: nothing else is taken meanwhile */
     pthread_cond_t done_cv;
-    uint32_t published;  /* CPU thread: completions pushed to the used ring */
-    uint64_t queued_bytes; /* CPU thread: in the requests submitted and not yet pushed */
-    int look;            /* CPU thread: requests may be waiting that no notify will come for (after a pause) */
+    uint32_t published;  /* under vq_mu: completions pushed to the used ring */
+    uint32_t pushed_count; /* atomic count of completions pushed to used ring (lockless poll fast exit) */
+    uint64_t queued_bytes; /* under vq_mu: in the requests submitted and not yet pushed */
+    int look;            /* requests may be waiting that no notify will come for (after a pause) */
+    pthread_mutex_t vq_mu; /* serializes virtqueue pop/push between CPU notify and direct worker completions */
     pthread_mutex_t mu;
     pthread_cond_t cv;
     pthread_t worker[HV_VBLK_WORKERS];
     int stopping, workers_started;
-    int wake_pending;    /* coalesces hv_machine_wake across concurrent worker completions */
+    int wake_pending;    /* unused: kept for struct layout compatibility */
 } HvVirtioBlk;
 
 HvVirtioBlk *hv_virtio_blk_create(HvMachine *m, HvPcie *bus, HvDisk *disk, int apple_variant);

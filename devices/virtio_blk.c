@@ -236,8 +236,9 @@ static void *worker(void *opaque) {
         if (b->fence && b->inflight == 0) pthread_cond_broadcast(&b->done_cv);
         if (fence) pthread_cond_broadcast(&b->cv);
         pthread_mutex_unlock(&b->mu);
-        if (__atomic_exchange_n(&b->wake_pending, 1, __ATOMIC_SEQ_CST) == 0)
-            hv_machine_wake(b->vio.m);
+        /* Push completions to the used ring and assert INTx directly from the worker thread,
+           avoiding a CPU 0 JIT exit and dev_mu round-trip on every disk I/O completion. */
+        hv_virtio_blk_poll(b);
     }
     return NULL;
 }
@@ -252,12 +253,13 @@ static void fail_request(HvVirtio *v, const HvVirtqElem *e) {
     }
 }
 
-/* CPU thread: hand everything the driver made available to the worker, while the ring has room. What stays
-   behind for room is taken when a request before it completes. */
-static void notify(HvVirtio *v, int q) {
-    HvVirtioBlk *b = v->dev;
+/* Caller holds b->vq_mu. Hand everything the driver made available to the worker, while the ring has room.
+   Returns 1 if a malformed request was failed immediately and needs an interrupt after unlocking vq_mu. */
+static int notify_locked(HvVirtioBlk *b, int q) {
+    HvVirtio *v = &b->vio;
     uint32_t added = 0;
-    if (b->stopping) return; /* nobody to work on it: it stays in the guest's ring until the workers are back */
+    int need_irq = 0;
+    if (__atomic_load_n(&b->stopping, __ATOMIC_ACQUIRE)) return 0; /* nobody to work on it: stays in guest ring until workers are back */
     uint32_t next = b->submitted;
     for (uint32_t left = v->q[q].size; left && next - b->published < HV_VBLK_RING && b->queued_bytes < MAX_BYTES; left--) {
         HvVblkReq *r = &b->ring[next % HV_VBLK_RING];
@@ -274,7 +276,7 @@ static void notify(HvVirtio *v, int q) {
                         r->e.nseg, (unsigned long long)bytes);
             fail_request(v, &r->e);
             hv_virtq_push(v, q, &r->e, 1);
-            hv_virtio_interrupt(v);
+            need_irq = 1;
             continue;
         }
         r->q = q;
@@ -293,17 +295,26 @@ static void notify(HvVirtio *v, int q) {
         else pthread_cond_broadcast(&b->cv);
         pthread_mutex_unlock(&b->mu);
     }
+    return need_irq;
+}
+
+static void notify(HvVirtio *v, int q) {
+    HvVirtioBlk *b = v->dev;
+    pthread_mutex_lock(&b->vq_mu);
+    int need_irq = notify_locked(b, q);
+    pthread_mutex_unlock(&b->vq_mu);
+    if (need_irq) hv_virtio_interrupt(v);
 }
 
 void hv_virtio_blk_drain(HvVirtioBlk *b) {
-    while (__atomic_load_n(&b->completed, __ATOMIC_ACQUIRE) != b->submitted) usleep(100);
+    while (__atomic_load_n(&b->completed, __ATOMIC_ACQUIRE) != __atomic_load_n(&b->submitted, __ATOMIC_ACQUIRE)) usleep(100);
     hv_virtio_blk_poll(b);
 }
 
 void hv_virtio_blk_stop(HvVirtioBlk *b) {
     if (!b) return;
     pthread_mutex_lock(&b->mu);
-    b->stopping = 1;
+    __atomic_store_n(&b->stopping, 1, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&b->cv);
     pthread_mutex_unlock(&b->mu);
     for (int i = 0; i < b->workers_started; i++) pthread_join(b->worker[i], NULL);
@@ -314,9 +325,9 @@ void hv_virtio_blk_stop(HvVirtioBlk *b) {
 int hv_virtio_blk_start(HvVirtioBlk *b) {
     if (!b || b->workers_started) return 0;
     pthread_mutex_lock(&b->mu);
-    b->stopping = 0;
+    __atomic_store_n(&b->stopping, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&b->mu);
-    b->look = 1;
+    __atomic_store_n(&b->look, 1, __ATOMIC_RELEASE);
     for (int i = 0; i < HV_VBLK_WORKERS; i++) {
         if (pthread_create(&b->worker[i], NULL, worker, b) != 0) break;
         b->workers_started++;
@@ -328,12 +339,16 @@ int hv_virtio_blk_start(HvVirtioBlk *b) {
 int hv_virtio_blk_idle(HvVirtioBlk *b) {
     if (!b) return 1;
     hv_virtio_blk_poll(b);
-    return !b->workers_started && b->published == b->submitted && !b->inflight;
+    pthread_mutex_lock(&b->vq_mu);
+    int idle = !b->workers_started && b->published == b->submitted && !b->inflight;
+    pthread_mutex_unlock(&b->vq_mu);
+    return idle;
 }
 
 void hv_virtio_blk_destroy(HvVirtioBlk *b) {
     if (!b) return;
     hv_virtio_blk_stop(b);
+    pthread_mutex_destroy(&b->vq_mu);
     pthread_mutex_destroy(&b->mu);
     pthread_cond_destroy(&b->cv);
     pthread_cond_destroy(&b->done_cv);
@@ -341,21 +356,29 @@ void hv_virtio_blk_destroy(HvVirtioBlk *b) {
     free(b);
 }
 
-/* CPU thread: hand finished requests back, in whatever order they finished;
+/* Worker or CPU thread: hand finished requests back, in whatever order they finished;
    a slot is reused once it and every slot before it are back. */
 void hv_virtio_blk_poll(HvVirtioBlk *b) {
     if (!b) return;
-    __atomic_store_n(&b->wake_pending, 0, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&b->completed, __ATOMIC_ACQUIRE) == __atomic_load_n(&b->pushed_count, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&b->look, __ATOMIC_ACQUIRE))
+        return;
+    pthread_mutex_lock(&b->vq_mu);
     int q = -1;
+    int need_irq = 0;
+    uint32_t newly_pushed = 0;
     for (uint32_t i = b->published; i != b->submitted; i++) {
         HvVblkReq *r = &b->ring[i % HV_VBLK_RING];
         if (r->pushed || !__atomic_load_n(&r->done, __ATOMIC_ACQUIRE)) continue;
-        hv_virtq_push(&b->vio, r->q, &r->e, r->written);
+        if ((b->vio.status & 4) && b->vio.q[r->q].enabled)
+            hv_virtq_push(&b->vio, r->q, &r->e, r->written);
         r->pushed = 1;
         b->queued_bytes -= r->bytes;
         q = r->q;
         b->requests++;
+        newly_pushed++;
     }
+    if (newly_pushed) __atomic_add_fetch(&b->pushed_count, newly_pushed, __ATOMIC_RELEASE);
     while (b->published != b->submitted && b->ring[b->published % HV_VBLK_RING].pushed) {
         HvVblkReq *r = &b->ring[b->published % HV_VBLK_RING];
         r->pushed = 0;
@@ -363,13 +386,16 @@ void hv_virtio_blk_poll(HvVirtioBlk *b) {
         b->published++;
     }
     if (q >= 0) {
-        hv_virtio_interrupt(&b->vio);
-        notify(&b->vio, q); /* requests that waited for room in the ring */
+        need_irq = 1;
+        if ((b->vio.status & 4) && b->vio.q[q].enabled)
+            need_irq |= notify_locked(b, q); /* requests that waited for room in the ring */
     }
-    if (b->look && (b->vio.status & 4) && b->vio.q[0].enabled) { /* DRIVER_OK */
-        b->look = 0;
-        notify(&b->vio, 0);
+    if (__atomic_load_n(&b->look, __ATOMIC_ACQUIRE) && (b->vio.status & 4) && b->vio.q[0].enabled) { /* DRIVER_OK */
+        __atomic_store_n(&b->look, 0, __ATOMIC_RELEASE);
+        need_irq |= notify_locked(b, 0);
     }
+    pthread_mutex_unlock(&b->vq_mu);
+    if (need_irq) hv_virtio_interrupt(&b->vio);
 }
 
 HvVirtioBlk *hv_virtio_blk_create(HvMachine *m, HvPcie *bus, HvDisk *disk, int apple_variant) {
@@ -384,6 +410,7 @@ HvVirtioBlk *hv_virtio_blk_create(HvMachine *m, HvPcie *bus, HvDisk *disk, int a
     b->disk = disk;
     b->look = 1; /* a restored machine's ring */
     b->ring = calloc(HV_VBLK_RING, sizeof *b->ring);
+    pthread_mutex_init(&b->vq_mu, NULL);
     pthread_mutex_init(&b->mu, NULL);
     pthread_cond_init(&b->cv, NULL);
     pthread_cond_init(&b->done_cv, NULL);

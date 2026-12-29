@@ -48,11 +48,17 @@ uint64_t hv_pci_bar_addr(HvPciDev *d, int bar) {
     return lo;
 }
 
+static inline void intx_lock(HvPcie *p) {
+    while (__atomic_exchange_n(&p->intx_lock, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&p->intx_lock, __ATOMIC_RELAXED)) {}
+}
+static inline void intx_unlock(HvPcie *p) { __atomic_store_n(&p->intx_lock, 0, __ATOMIC_RELEASE); }
+
 static void update_line(HvPcie *p, int line) {
     hv_gicv3_set_irq(p->gic, p->intx_base + line, p->line_count[line] > 0);
 }
 
-void hv_pci_set_intx(HvPciDev *d, int level) {
+static void set_intx_locked(HvPciDev *d, int level) {
     HvPcie *p = d->bus;
     uint16_t cmd = get16(d->config + PCI_COMMAND);
     int eff = level && !(cmd & CMD_INTX_DISABLE);
@@ -66,6 +72,14 @@ void hv_pci_set_intx(HvPciDev *d, int level) {
     int line = d->slot;
     p->line_count[line] += eff ? 1 : -1;
     update_line(p, line);
+}
+
+void hv_pci_set_intx(HvPciDev *d, int level) {
+    HvPcie *p = d->bus;
+    if (!p) return;
+    intx_lock(p);
+    set_intx_locked(d, level);
+    intx_unlock(p);
 }
 
 static uint64_t ecam_read(void *opaque, uint64_t off, unsigned size) {
@@ -101,6 +115,7 @@ static void ecam_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     uint32_t bus = (uint32_t)(off >> 20), slot = (off >> 15) & 31, fn = (off >> 12) & 7, reg = off & 0xfff;
     HvPciDev *d = bus == 0 && fn == 0 ? p->dev[slot] : NULL;
     if (!d) return;
+    intx_lock(p);
     uint16_t old_cmd = get16(d->config + PCI_COMMAND);
     for (unsigned i = 0; i < size && reg + i < 256; i++) {
         uint8_t w = d->wmask[reg + i], b = (uint8_t)(v >> (i * 8));
@@ -108,8 +123,9 @@ static void ecam_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     }
     if ((old_cmd ^ get16(d->config + PCI_COMMAND)) & CMD_INTX_DISABLE) {
         int level = (get16(d->config + PCI_STATUS) & STATUS_INTX) != 0;
-        hv_pci_set_intx(d, level);
+        set_intx_locked(d, level);
     }
+    intx_unlock(p);
     if (reg < 0x28 && reg + size > PCI_COMMAND) rebuild_bars(p);
 }
 
