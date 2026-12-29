@@ -324,7 +324,7 @@ int hv_window_reserve(HvMachine *m, int ncpus) {
     pool->size = size;
     int want = pool_target_count(size, ncpus);
     /* Hold a temporary VA headroom guard while reserving windows so Metal/iOS allocators never starve. */
-    uint64_t headroom = size >= (8ull << 30) ? (24ull << 30) : (2ull << 30);
+    uint64_t headroom = size >= (32ull << 30) ? (8ull << 30) : size >= (8ull << 30) ? (12ull << 30) : (2ull << 30);
     void *guard = mmap(NULL, headroom, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (guard == MAP_FAILED && headroom > (2ull << 30)) {
         headroom = 2ull << 30;

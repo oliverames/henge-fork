@@ -1061,6 +1061,36 @@ int main(void) {
                 printf("  FAIL code-bearing remote range drop kept stale ret_salt[0]: rdr1=%d\n", rdr1);
                 failures++;
             }
+
+            /* Wave 51: 2-slot wr_slot handles dual (physmap + user) writable aliases in O(1) without whole-TLB scan. */
+            uint64_t alias_pa = PT_PA + 0xc000;
+            uint64_t alias_pg = (alias_pa - m.ram[0].pa) >> HV_TLB_PAGE_BITS;
+            uint64_t alias_u = 0x100024000ull;
+            uint64_t alias_k = 0xffffffc012358000ull; /* distinct TLB slot from alias_u */
+            map(r0a, 14, 48, alias_u, 3, alias_pa | PAGE | AF | AP(1), 0);
+            map(r1a, 14, 39, alias_k, 3, alias_pa | PAGE | AF, 0);
+            m.ram[0].wr_slot[alias_pg] = 0;
+            hv_tlb_refill(&cpu, alias_u, (1u << 9) | 1u | (0u << 1) | (7u << 3));
+            hv_tlb_refill(&cpu, alias_k, (1u << 9) | 1u | (1u << 1) | (7u << 3));
+            uint64_t p1_before = m.stats.protect_kind[1], p2_before = m.stats.protect_kind[2];
+            hv_tlb_protect_code_page(&cpu, &m.ram[0], alias_pg);
+            HvTlbEntry *eu = hv_tlb_ent(&cpu, (uint32_t)(alias_u >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
+            HvTlbEntry *ek = hv_tlb_ent(&cpu, (uint32_t)(alias_k >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1);
+            checks += 4;
+            if (m.stats.protect_kind[1] != p1_before + 1 || m.stats.protect_kind[2] != p2_before) {
+                printf("  FAIL 2-slot wr_slot fell back to whole-TLB scan: p1=%llu p2=%llu\n",
+                       (unsigned long long)(m.stats.protect_kind[1] - p1_before),
+                       (unsigned long long)(m.stats.protect_kind[2] - p2_before));
+                failures++;
+            }
+            if (hv_tlb_is_rw(eu->tag) || !hv_tlb_is_r(eu->tag)) {
+                printf("  FAIL 2-slot wr_slot left user alias RW or invalid: tag=%llx\n", (unsigned long long)eu->tag);
+                failures++;
+            }
+            if (hv_tlb_is_rw(ek->tag) || !hv_tlb_is_r(ek->tag)) {
+                printf("  FAIL 2-slot wr_slot left kernel alias RW or invalid: tag=%llx\n", (unsigned long long)ek->tag);
+                failures++;
+            }
         }
 
         m.stats_interval = 0;

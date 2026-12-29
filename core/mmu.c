@@ -380,14 +380,19 @@ static inline void write_bloom_set(HvPerCpu *p, uint64_t pg) {
     if (!(cur & mask)) __atomic_store_n(&p->write_bloom[b >> 6], cur | mask, __ATOMIC_RELAXED);
 }
 
-/* Record which TLB slot (0..HV_TLB_SIZE-1) mapped RAM page pg writable (0 = never, slot+1 = single, ~0u = multi). */
+/* Record up to two TLB slots (0..HV_TLB_SIZE-1) that mapped RAM page pg writable (packed into one u32:
+   0 = never writable, lo = slot0+1, hi = 0 or slot1+1, hi == 0xffffu = 3+ distinct slots -> full scan).
+   Two slots cover macOS's standard (kernel physmap VA, user VA) alias pair in O(1). */
+_Static_assert(HV_TLB_SIZE <= 0xfffdu, "wr_slot 16-bit packing");
 static inline void wr_slot_note(HvRam *r, uint64_t pg, uint32_t slot) {
     if (!r || !r->wr_slot) return;
     uint32_t want = slot + 1u;
     uint32_t cur = __atomic_load_n(&r->wr_slot[pg], __ATOMIC_RELAXED);
-    while (cur != want && cur != ~0u) {
-        uint32_t next = cur == 0 ? want : ~0u;
-        if (__atomic_compare_exchange_n(&r->wr_slot[pg], &cur, next, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) break;
+    for (;;) {
+        uint32_t lo = cur & 0xffffu, hi = cur >> 16;
+        if (lo == want || hi == want || hi == 0xffffu) return;
+        uint32_t next = lo == 0 ? want : hi == 0 ? (lo | (want << 16)) : (lo | (0xffffu << 16));
+        if (__atomic_compare_exchange_n(&r->wr_slot[pg], &cur, next, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
     }
 }
 
@@ -851,8 +856,8 @@ void hv_tlb_protect_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
             return;
         }
     }
-    if (ws != ~0u) {
-        uint32_t slot = ws - 1u;
+    uint32_t lo = ws & 0xffffu, hi = ws >> 16;
+    if (hi != 0xffffu) {
         for (int t = 0; t < 3; t++) {
             HvTlbEntry *se = &cpu->sp_tlb[t];
             uint64_t stag = __atomic_load_n(&se->tag, __ATOMIC_ACQUIRE);
@@ -861,12 +866,24 @@ void hv_tlb_protect_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
                 if ((const uint8_t *)(uintptr_t)(hv_tlb_tag_va(stag) + (uint64_t)saddend) == host_page)
                     __atomic_compare_exchange_n(&se->tag, &stag, 0, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
             }
-            HvTlbEntry *e = hv_tlb_ent(cpu, slot, t);
-            uint64_t tag = __atomic_load_n(&e->tag, __ATOMIC_ACQUIRE);
-            if (!hv_tlb_is_rw(tag)) continue;
-            int64_t addend = __atomic_load_n(&e->addend, __ATOMIC_RELAXED);
-            if ((const uint8_t *)(uintptr_t)(hv_tlb_tag_va(tag) + (uint64_t)addend) == host_page)
-                __atomic_compare_exchange_n(&e->tag, &tag, tag & ~1ull, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+            if (lo) {
+                HvTlbEntry *e = hv_tlb_ent(cpu, lo - 1u, t);
+                uint64_t tag = __atomic_load_n(&e->tag, __ATOMIC_ACQUIRE);
+                if (hv_tlb_is_rw(tag)) {
+                    int64_t addend = __atomic_load_n(&e->addend, __ATOMIC_RELAXED);
+                    if ((const uint8_t *)(uintptr_t)(hv_tlb_tag_va(tag) + (uint64_t)addend) == host_page)
+                        __atomic_compare_exchange_n(&e->tag, &tag, tag & ~1ull, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+                }
+            }
+            if (hi) {
+                HvTlbEntry *e = hv_tlb_ent(cpu, hi - 1u, t);
+                uint64_t tag = __atomic_load_n(&e->tag, __ATOMIC_ACQUIRE);
+                if (hv_tlb_is_rw(tag)) {
+                    int64_t addend = __atomic_load_n(&e->addend, __ATOMIC_RELAXED);
+                    if ((const uint8_t *)(uintptr_t)(hv_tlb_tag_va(tag) + (uint64_t)addend) == host_page)
+                        __atomic_compare_exchange_n(&e->tag, &tag, tag & ~1ull, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+                }
+            }
         }
         if (cpu->m && cpu->m->stats_interval) cpu->m->stats.protect_kind[1]++;
         return;

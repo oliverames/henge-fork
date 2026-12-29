@@ -1036,6 +1036,8 @@ static void vblank(HvPvgLite *p) {
 
 void hv_pvg_lite_poll(HvPvgLite *p) {
     if (!p) return;
+    HvCpu *me = hv_self;
+    int parked = hv_cpu_park_if_active(me);
     pthread_mutex_lock(&p->pvg_mu);
     vblank(p);
     display_follow(p);
@@ -1048,11 +1050,14 @@ void hv_pvg_lite_poll(HvPvgLite *p) {
         if (__atomic_load_n(&p->status, __ATOMIC_ACQUIRE)) hv_gicv3_pend(p->gic, p->gfx_irq);
     }
     pthread_mutex_unlock(&p->pvg_mu);
+    if (parked) hv_cpu_unpark(me);
 }
 
 static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {
     HvPvgLite *p = opaque;
     uint64_t v = 0;
+    HvCpu *me = (off == 0x100c) ? hv_self : NULL;
+    int parked = me ? hv_cpu_park_if_active(me) : 0;
     pthread_mutex_lock(&p->pvg_mu);
     switch (off) {
     case 0x100c:
@@ -1078,6 +1083,7 @@ static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {
         break;
     }
     pthread_mutex_unlock(&p->pvg_mu);
+    if (parked) hv_cpu_unpark(me);
     (void)size;
     return v;
 }
@@ -1085,6 +1091,8 @@ static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {
 static void gfx_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvPvgLite *p = opaque;
     (void)size;
+    HvCpu *me = (off == 0x1008 || off == 0x1020) ? hv_self : NULL;
+    int parked = me ? hv_cpu_park_if_active(me) : 0;
     pthread_mutex_lock(&p->pvg_mu);
     if (off >= 0x1000 && off < 0x2000) p->regs[(off - 0x1000) / 4] = (uint32_t)v;
     /* Doorbells are answered here, on the CPU that rang: no waiting for CPU 0 to come by. */
@@ -1105,6 +1113,7 @@ static void gfx_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     }
     HvPvgMetal *metal = (off == 0x1220) ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL;
     pthread_mutex_unlock(&p->pvg_mu);
+    if (parked) hv_cpu_unpark(me);
     if (metal) hv_pvg_metal_cursor_moved(metal); /* the display's doorbell: the pointer moved */
 }
 
@@ -1121,10 +1130,13 @@ static uint64_t iosfc_read(void *opaque, uint64_t off, unsigned size) {
 static void iosfc_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvPvgLite *p = opaque;
     (void)size;
+    HvCpu *me = (off == 0x1018) ? hv_self : NULL;
+    int parked = me ? hv_cpu_park_if_active(me) : 0;
     pthread_mutex_lock(&p->pvg_mu);
     if (off >= 0x1000 && off < 0x1040) p->io_regs[(off - 0x1000) / 8] = v;
     if (off == 0x1018) do_mapper(p);
     pthread_mutex_unlock(&p->pvg_mu);
+    if (parked) hv_cpu_unpark(me);
 }
 
 HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_t iosfc_pa, int gfx_irq, int iosfc_irq) {
