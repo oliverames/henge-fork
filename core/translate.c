@@ -2156,10 +2156,11 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
        through the ADR XZR marker that follows the access. */
     int win_bits = hv_window_enabled();
     uint8_t sp_tmp[4];
-    int win = win_bits && !role && !e->in_cold && !e->flat && g_el == 0 &&
-              (op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_PAIR || op.kind == HV_MEM_LDRA) &&
+    int win_kind = op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_PAIR || op.kind == HV_MEM_LDRA ||
+                   op.kind == HV_MEM_LITERAL || (op.kind == HV_MEM_ORDERED && addr != A);
+    int win = win_bits && !role && !e->in_cold && !e->flat && g_el == 0 && win_kind &&
               !(op.kind == HV_MEM_PAIR && op.load && !op.vec && (op.rt == op.rn || op.rt2 == op.rn)) &&
-              !vec_kind && !rmw && !op.align && !e->slow_mem && !need_spill(s, 3, sp_tmp);
+              !vec_kind && !rmw && (!op.align || op.kind == HV_MEM_ORDERED) && !e->slow_mem && !need_spill(s, 3, sp_tmp);
     /* A pair's host address goes in its own register: Lfull needs the guest one again. When that is A, T
        (free after the addend) holds it instead, unless T stands in for Rt. */
     int host = A;
@@ -2167,10 +2168,11 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         if (!op.vec && is_stolen(op.rt)) win = 0;
         else host = T;
     }
+    int reg_offset = op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_LITERAL || op.kind == HV_MEM_LDRA;
     uint32_t win_cbnz = 0, win_access = 0, win_adr = 0;
     int rm_uses_T = op.mode == HV_ADDR_REG && is_stolen(op.rm);
     int win_reused = win && had_win && T == 7 && !rm_uses_T;
-    int win_keep = win && T == 7 && host != 7 && !rm_uses_T && !(pair && !op.vec && is_stolen(op.rt)) &&
+    int win_keep = win && T == 7 && host != 7 && !rm_uses_T && !(!reg_offset && !op.vec && is_stolen(op.rt)) &&
                    !((op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST) && base_stolen && !sp_base);
     if (win) {
         put_win_check(e, U, addr, win_bits);
@@ -2264,7 +2266,6 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     slow = e->nool - 1;
     }
     /* Single loads and stores take [addr, addend] directly (T holds addend); the rest want the host address in host. */
-    int reg_offset = op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_LITERAL || op.kind == HV_MEM_LDRA;
     if (!reg_offset && !role) put(e, ADD_LSL(host, addr, T, 0));
     if (role) {
         int64_t scale = 1ll << op.size;
@@ -2410,20 +2411,31 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         if (op.store) {
             tbz_at = e->n;
             put(e, TBZ_X(U, 0));
+        } else if (op.align && op.bytes > 1) {
+            put(e, ORR_X_IMM1(U, U));
         }
         put(e, SUB_X(U, addr, U));
-        if (op.bytes > HV_TLB_ADJ + 1) put_add_imm(e, U, U, op.bytes - 1 - HV_TLB_ADJ);
-        put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
+        if (op.align && op.bytes > 1) {
+            uint32_t k = __builtin_ctz(op.bytes);
+            put(e, 0xd1000000u | HV_TLB_ADJ << 10 | U << 5 | U); /* sub U, U, #ADJ */
+            put(e, 0x92400000u | 50u << 16 | (49u + k) << 10 | U << 5 | U);
+        } else {
+            if (op.bytes > HV_TLB_ADJ + 1) put_add_imm(e, U, U, op.bytes - 1 - HV_TLB_ADJ);
+            put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
+        }
         put(e, CBNZ_X(U));
         int can_refill = op.bytes <= 64;
-        uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
+        uint32_t align_bit = (op.align && op.bytes > 1) ? (1u << 10) : 0;
+        uint32_t rflags = can_refill ? (1u << 9) | align_bit | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
         uint32_t recheck_max = op.store ? HV_TLB_ADJ : HV_TLB_ADJ + 1;
+        int win_compact = compact(e) && T == 7 && U == 15 && addr != 7 && addr != 15;
         put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
                          .at2 = tbz_at, .has_at2 = (uint8_t)(op.store != 0),
-                         .recheck = hv_knob[HV_K_RECHECK] && op.bytes <= recheck_max, .addr = (uint8_t)addr,
+                         .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= recheck_max, .addr = (uint8_t)addr,
                          .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
-                         .retry = retry, .retry_hot = 1, .reload_win = (uint8_t)win_reused, .rflags = rflags,
-                         .flags = (can_refill ? 1u << 9 : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3});
+                         .retry = win_compact ? cold_full : retry, .retry_hot = (uint8_t)!win_compact,
+                         .reload_win = (uint8_t)(!win_compact && win_reused), .rflags = rflags,
+                         .flags = (can_refill ? (1u << 9) | align_bit : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3});
         slow = e->nool - 1;
         if (win_keep) {
             /* Emit the cold-path TLB-hit access inline and restore x7 = win_base so hot code keeps x7 pinned. */

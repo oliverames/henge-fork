@@ -707,6 +707,13 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
     if (woff >= w->size + WGUARD) return 0;
 
     uint64_t va = w->va_lo + (woff & ~(WPAGE - 1));
+    /* Alignment faults (e.g. misaligned LDAR/STLR) cannot be fixed by mapping the page: fall back to cold TLB/emulate. */
+    if ((info->si_signo == SIGBUS && info->si_code == BUS_ADRALN) ||
+        (uc->uc_mcontext->__es.__esr & 0x3fu) == 0x21u) {
+        if (m->stats_interval) m->stats.win_misses++;
+        uc->uc_mcontext->__ss.__pc = tlb_path;
+        return 1;
+    }
     int write = (uc->uc_mcontext->__es.__esr >> 6) & 1; /* WnR */
     int done = 0;
     uint32_t mapped_pages = 0;

@@ -558,6 +558,7 @@ _hv_slow_thunk:
     str x0, [x28, #CPU_JOIN]
     ldp x0, x1, [x28]
     tbz w7, #17, 4f
+    str x6, [x28, #0x118]         // spill[0]: free in slow_stub; keep addr live for cold_full retry
     BEFORE_C
     mov x1, x6
     ubfx w2, w7, #8, #11
@@ -571,6 +572,7 @@ Lslow_refill_call:
     b Lslow_refill_fail
 Lslow_refill_ok:
     AFTER_C
+    ldr x6, [x28, #0x118]
     ldr w7, [x28, #CPU_INFO + 12] // filled: the access again, from the start of its translation
     ldr x15, [x28, #CPU_JOIN]
     lsr w7, w7, #25
