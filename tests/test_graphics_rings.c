@@ -48,6 +48,10 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *l, uint32_t ch, uint32_t *cmd
     submits++, submitted_op = cmd[0] & 0xffff;
     free(cmd);
 }
+void hv_pvg_metal_submit_batch(HvPvgMetal *m, HvPvgLite *l, HvPvgBatchCmd *cmds, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) hv_pvg_metal_submit(m, l, cmds[i].ch, cmds[i].cmd, cmds[i].len);
+    free(cmds);
+}
 uint64_t hv_pvg_metal_queued(HvPvgMetal *m) { (void)m; return queued; }
 void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping) { (void)m; unmaps++, unmapped = mapping; }
 void hv_pvg_metal_after_gpu(HvPvgMetal *m, HvPvgLite *l, uint64_t index) { (void)m; hv_pvg_lite_mapper_done(l, index); }
