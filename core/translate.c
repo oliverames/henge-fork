@@ -3046,13 +3046,20 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
         HvInsnKind kind = hv_classify(insn);
         if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) break;
         if (kind == HV_INSN_BRANCH) {
-            /* Under HV_SUPERBLOCKS=1, conditional branches continue the block: close active groups
-               before the branch so fallback copies never span a branch, then keep planning after it. */
+            /* Under HV_SUPERBLOCKS=1, forward conditional branches continue the block: keep active
+               groups live across forward guards (null/bounds/type checks) so accesses after the
+               branch reuse the single TLB check and pinned host base. Close groups at backward
+               branches (hoist_check clobbers x15 and may emit a cold hoisted exit). */
             int cond = (insn & 0x7c000000) != 0x14000000 &&
                        ((insn & 0xff000000) != 0x54000000 || (insn & 0xf) < 14);
             if (!superblocks() || !cond || ((pc + 4) & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != e->page || i + 1 >= 48)
                 break;
-            for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
+            int64_t boff = (insn & 0xff000000u) == 0x54000000u ? (sext((insn >> 5) & 0x7ffff, 19) << 2)
+                         : (insn & 0x7e000000u) == 0x36000000u ? (sext((insn >> 5) & 0x3fff, 14) << 2)
+                                                               : (sext((insn >> 5) & 0x7ffff, 19) << 2);
+            if (boff <= 0) {
+                for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
+            }
             continue;
         }
         if (kind == HV_INSN_COPY) {
@@ -3205,6 +3212,8 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                             if (r == 15 || r == 18 || r == 28) need = 1;
                         }
                 }
+            } else if (kind == HV_INSN_BRANCH) {
+                if ((insn & 0xff000000u) != 0x54000000u && is_stolen(insn & 31)) need = 1;
             } else if (kind != HV_INSN_PREFETCH && kind != HV_INSN_BARRIER) {
                 need = 1;
             }
