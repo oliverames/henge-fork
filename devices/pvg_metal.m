@@ -2765,7 +2765,7 @@ static BOOL place_ok(id<MTLTexture> t, NSUInteger level, NSUInteger slice, NSUIn
     }
     if (d.renderTargetWidth > w) d.renderTargetWidth = w;
     if (d.renderTargetHeight > h) d.renderTargetHeight = h;
-    if (gpu->family < 5) layers = 0; /* Metal ends the process on any: the pass draws into the first alone */
+    if (![device supportsFamily:MTLGPUFamilyApple5]) layers = 0; /* Metal ends the process on any: the pass draws into the first alone */
     if (d.renderTargetArrayLength > layers) d.renderTargetArrayLength = layers;
     if (d.defaultRasterSampleCount && ![device supportsTextureSampleCount:d.defaultRasterSampleCount]) return NO;
     NSUInteger tw = d.tileWidth, th = d.tileHeight;
