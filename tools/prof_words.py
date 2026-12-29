@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Sort HV_PROF_IOS=2 samples (Documents/hvprof-words.txt, "p COUNT 0 WORD" lines) into what the
-translator emitted them for: the software TLB check, guest context in the HvCpu (x28), the access
+translator emitted them for: the software TLB check, guest context in the HvCpu (x14), the access
 itself, branches, and guest instructions copied as they were. Usage: prof_words.py hvprof-words.txt"""
 import sys
 from collections import Counter
@@ -13,17 +13,17 @@ def kind(w):
     # lsr U, U, #14 (ubfm immr 14, imms 63): the tag check
     if w & 0xffc00000 == 0xd3400000 and (w >> 16) & 63 == 14 and (w >> 10) & 63 == 63:
         return "tlb: tag check"
-    # sub/add T, x28, T, lsl #4/#5/#7: the slot's address
-    if w & 0xbf200000 == 0x8b000000 and rn == 28 and (w >> 22) & 3 == 0 and (w >> 10) & 63 in (4, 5, 7):
+    # sub/add T, x14, T, lsl #4/#5/#7: the slot's address
+    if w & 0xbf200000 == 0x8b000000 and rn == 14 and (w >> 22) & 3 == 0 and (w >> 10) & 63 in (4, 5, 7):
         return "tlb: slot address"
     # ldp x, y, [T, #-16..-88]: negative-offset TLB tag+addend pair load
-    if w & 0xffc00000 == 0xa9400000 and rn != 28:
+    if w & 0xffc00000 == 0xa9400000 and rn != 14:
         imm7 = (w >> 15) & 0x7f
         off = (imm7 - 128 if imm7 >= 64 else imm7) * 8
         if -96 <= off <= -16:
             return "tlb: tag/addend load"
     # ldr x, [T, #tlb field]: legacy positive-offset TLB tag or addend load
-    if w & 0xffc00000 == 0xf9400000 and rn != 28:
+    if w & 0xffc00000 == 0xf9400000 and rn != 14:
         off = ((w >> 10) & 0xfff) * 8
         if 0x580 <= off < 0x680:
             return "tlb: tag/addend load"
@@ -33,11 +33,11 @@ def kind(w):
     # load/store (register offset, lsl #0, option 011): the access through [addr, addend]
     if w & 0x3b200c00 == 0x38200800 and (w >> 13) & 7 == 3 and not (w >> 12) & 1:
         return "access [addr, addend]"
-    # anything on x28: guest registers and state kept in the HvCpu, spills, tables
-    if w & 0x3b000000 == 0x39000000 and rn == 28:  # ldr/str (unsigned imm)
-        return "x28: context load/store"
-    if w & 0x3a000000 == 0x28000000 and rn == 28:  # ldp/stp
-        return "x28: context pair"
+    # anything on x14: guest registers and state kept in the HvCpu, spills, tables
+    if w & 0x3b000000 == 0x39000000 and rn == 14:  # ldr/str (unsigned imm)
+        return "x14: context load/store"
+    if w & 0x3a000000 == 0x28000000 and rn == 14:  # ldp/stp
+        return "x14: context pair"
     if w & 0x7f000000 in (0x34000000, 0x35000000, 0xb4000000, 0xb5000000):
         return "cbz/cbnz"
     if w & 0xfc000000 in (0x14000000, 0x94000000) or w & 0xff000010 == 0x54000000:

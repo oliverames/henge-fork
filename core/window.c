@@ -2751,7 +2751,7 @@ static int slab_signal(HvMachine *m, HvCpu *cpu, HvWindow *w, HvWin2Slab *s, uin
     uint64_t woff = addr - (uint64_t)(uintptr_t)s->base;
     uint64_t lo = __atomic_load_n(&s->lo, __ATOMIC_ACQUIRE);
     if (lo == ~0ull) {
-        if (m->stats_interval) m->stats.win_misses++;
+        if (m->stats_interval) { m->stats.win_misses++; m->stats.win_miss_why[4]++; }
         uc->uc_mcontext->__ss.__pc = tlb_path;
         return 1;
     }
@@ -2923,6 +2923,7 @@ static int slab_signal(HvMachine *m, HvCpu *cpu, HvWindow *w, HvWin2Slab *s, uin
             m->stats.win2_pages += mapped_pages;
         } else {
             m->stats.win_misses++;
+            m->stats.win_miss_why[5]++;
         }
     }
     if (!done) uc->uc_mcontext->__ss.__pc = tlb_path;
@@ -2977,7 +2978,7 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
        fall back to cold TLB/emulate even if the host pointer came from a SW-TLB group shortcut. Do not check
        BUS_ADRALN: Darwin delivers PROT_NONE SIGBUS with si_code=1. */
     if ((uc->uc_mcontext->__es.__esr & 0x3fu) == 0x21u) {
-        if (m->stats_interval) m->stats.win_misses++;
+        if (m->stats_interval) { m->stats.win_misses++; m->stats.win_miss_why[1]++; }
         uc->uc_mcontext->__ss.__pc = tlb_path;
         return 1;
     }
@@ -2998,7 +2999,7 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
     HvWindow *w = cpu->pc_state ? __atomic_load_n(&cpu->pc_state->win, __ATOMIC_ACQUIRE) : NULL;
     if (!w) {
         if (cpu->win_base != HV_WINDOW_DUMMY_BASE) return 0;
-        if (m->stats_interval) m->stats.win_misses++;
+        if (m->stats_interval) { m->stats.win_misses++; m->stats.win_miss_why[0]++; }
         uc->uc_mcontext->__ss.__pc = tlb_path;
         return 1;
     }
@@ -3183,6 +3184,7 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
             m->stats.win_pages += mapped_pages;
         } else {
             m->stats.win_misses++;
+            m->stats.win_miss_why[(write ? w_ok : r_ok) ? 3 : 2]++;
         }
     }
     if (!done) uc->uc_mcontext->__ss.__pc = tlb_path;

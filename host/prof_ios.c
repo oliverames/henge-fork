@@ -28,7 +28,7 @@ static thread_act_t threads[MAX_THREADS];
 static _Atomic int nthreads;
 static struct { uintptr_t off; uint32_t n; } slots[SLOTS];
 static uint64_t total, idle, jit, other_image, unknown;
-static uint64_t jit_el[2]; /* translated-code samples by the guest EL running (x28 is the HvCpu there) */
+static uint64_t jit_el[2]; /* translated-code samples by the guest EL running (x14 is the HvCpu there) */
 static uintptr_t image_base;
 static int words_on;
 
@@ -146,10 +146,10 @@ static void *sampler(void *unused) {
             uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(st);
             if (pc >= lo && pc < hi) {
                 jit++;
-                /* Translated code keeps the HvCpu in x28; count it only if it is one of the machine's. */
-                uintptr_t x28 = (uintptr_t)st.__x[28];
+                /* Translated code keeps the HvCpu in x14; count it only if it is one of the machine's. */
+                uintptr_t x14 = (uintptr_t)st.__x[14];
                 for (int c = 0; c < m->ncpus && c < HV_MAX_CPUS; c++)
-                    if ((uintptr_t)m->cpus[c] + HV_CPU_BASE == x28) { jit_el[m->cpus[c]->el ? 1 : 0]++; break; }
+                    if ((uintptr_t)m->cpus[c] + HV_CPU_BASE == x14) { jit_el[m->cpus[c]->el ? 1 : 0]++; break; }
                 if (words_on) count_word(*(const volatile uint32_t *)(pc + (uintptr_t)m->jit.rw_diff)); /* the writable alias: always readable */
             } else count_host(pc);
         }

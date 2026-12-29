@@ -1284,9 +1284,11 @@ static void print_stats(HvCpu *cpu, int force) {
             double el0_ref = RATE(refill_map[0][0]) + RATE(refill_map[0][1]) + RATE(refill_map[0][2]);
             double maps_d = (double)(s->win_maps - last.win_maps);
             double sw_d = (double)(s->win_switches - last.win_switches);
-            fprintf(stderr, "  el0 window faults/s: mapped %.0f (%.1f pg/fault), fallback %.0f (maps/el0-refills %.2f); pool %.0f/s (%.0f%% hit, %.0f evicts/s)",
+            fprintf(stderr, "  el0 window faults/s: mapped %.0f (%.1f pg/fault), fallback %.0f [dum %.0f alg %.0f w1n %.0f w1p %.0f w2u %.0f w2f %.0f] (maps/el0-refills %.2f); pool %.0f/s (%.0f%% hit, %.0f evicts/s)",
                     RATE(win_maps), maps_d > 0 ? (double)(s->win_pages - last.win_pages) / maps_d : 0.0,
-                    RATE(win_misses), el0_ref > 0 ? RATE(win_maps) / el0_ref : 0.0,
+                    RATE(win_misses), RATE(win_miss_why[0]), RATE(win_miss_why[1]), RATE(win_miss_why[2]),
+                    RATE(win_miss_why[3]), RATE(win_miss_why[4]), RATE(win_miss_why[5]),
+                    el0_ref > 0 ? RATE(win_maps) / el0_ref : 0.0,
                     RATE(win_switches), sw_d > 0 ? 100.0 * (double)(s->win_pool_hits - last.win_pool_hits) / sw_d : 0.0,
                     RATE(win_evicts));
             if (hv_window_win2_shift() || s->win2_maps != last.win2_maps || s->win2_latches != last.win2_latches) {

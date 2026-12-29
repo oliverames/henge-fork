@@ -98,7 +98,7 @@ typedef struct HvStats {
     uint64_t stash_saves, stash_hits, stash_entries; /* user TLB entries kept across process switches */
     uint64_t code_protects;   /* pages that became code (every CPU's TLB scanned for writable entries) */
     uint64_t tlb_miss_kind[4]; /* TLB misses: EL0 empty, EL0 other page there, EL1 empty, EL1 other page there */
-    uint64_t win_maps, win_misses; /* HV_EL0_WINDOW faults: pages mapped, accesses sent to their TLB path */
+    uint64_t win_maps, win_misses, win_miss_why[6]; /* HV_EL0_WINDOW faults: mapped, fallback, by cause (0=dummy,1=algn,2=w1_notlb/ro,3=w1_code/prot,4=w2_unlatched,5=w2_fail) */
     uint64_t win_pages, win_switches, win_pool_hits, win_pool_misses, win_evicts; /* HV_EL0_WINDOW pool & batch stats */
     uint64_t win2_maps, win2_pages, win2_latches; /* HV_WIN2 secondary sliding heap window stats */
     uint64_t swin_maps, swin_pages, swin_misses;  /* HV_EL0_WINDOW=2 global RO shared-dyld [6,14GB) window stats */

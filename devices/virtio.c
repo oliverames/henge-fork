@@ -163,7 +163,7 @@ void hv_virtio_init(HvVirtio *v, HvMachine *m, int device_id, uint32_t class_cod
     memset(v, 0, sizeof *v);
     v->m = m;
     v->nq = (uint16_t)nq;
-    v->features = features | HV_VIRTIO_F_VERSION_1 | (getenv("HV_VIRTIO_NO_INDIRECT") ? 0 : HV_VIRTIO_RING_F_INDIRECT_DESC);
+    v->features = features | HV_VIRTIO_F_VERSION_1 | (getenv("HV_VIRTIO_INDIRECT") ? HV_VIRTIO_RING_F_INDIRECT_DESC : 0);
     hv_pci_init(&v->pci, 0x1af4, (uint16_t)(0x1040 + device_id), class_code << 8 | 1, 0x1af4, (uint16_t)device_id);
     v->pci.opaque = v;
     v->pci.bar_read = bar_read;
