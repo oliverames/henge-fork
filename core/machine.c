@@ -463,6 +463,7 @@ void hv_machine_free(HvMachine *m) {
         free(m->ram[i].code_sub);
         free(m->ram[i].code_blocks);
         free(m->ram[i].write_seq);
+        free(m->ram[i].wr_slot);
         free(m->ram[i].ijc_va);
         free(m->ram[i].xhead);
     }
@@ -532,10 +533,11 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
     r->code_sub = calloc(pages, sizeof *r->code_sub);
     r->code_blocks = calloc(pages, sizeof *r->code_blocks);
     r->write_seq = calloc(pages, sizeof *r->write_seq);
+    r->wr_slot = calloc(pages, sizeof *r->wr_slot);
     r->npages = pages;
     r->ijc_va = calloc(pages, sizeof *r->ijc_va);
     r->xhead = calloc(pages, sizeof *r->xhead);
-    return r->code_pages && r->page_gen && r->code_sub && r->code_blocks && r->write_seq && r->ijc_va && r->xhead ? 0 : -1;
+    return r->code_pages && r->page_gen && r->code_sub && r->code_blocks && r->write_seq && r->wr_slot && r->ijc_va && r->xhead ? 0 : -1;
 }
 
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,

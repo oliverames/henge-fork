@@ -344,6 +344,17 @@ static inline void write_bloom_set(HvPerCpu *p, uint64_t pg) {
     if (!(cur & mask)) __atomic_store_n(&p->write_bloom[b >> 6], cur | mask, __ATOMIC_RELAXED);
 }
 
+/* Record which TLB slot (0..HV_TLB_SIZE-1) mapped RAM page pg writable (0 = never, slot+1 = single, ~0u = multi). */
+static inline void wr_slot_note(HvRam *r, uint64_t pg, uint32_t slot) {
+    if (!r || !r->wr_slot) return;
+    uint32_t want = slot + 1u;
+    uint32_t cur = __atomic_load_n(&r->wr_slot[pg], __ATOMIC_RELAXED);
+    while (cur != want && cur != ~0u) {
+        uint32_t next = cur == 0 ? want : ~0u;
+        if (__atomic_compare_exchange_n(&r->wr_slot[pg], &cur, next, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) break;
+    }
+}
+
 #define SHARED_LO 0x180000000ull
 #define SHARED_CHUNKS 256 /* 8 GB */
 
@@ -786,9 +797,14 @@ void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
 }
 
 /* RAM page pg just became code: drop write permission (clear bit 0 of tag) from cpu's entries for it.
-   The per-CPU 4 KB write bloom filter skips CPUs that have not mapped pg writable since their last full flush. */
+   Uses per-page exact wr_slot (0 = never writable, slot+1 = O(1) 3-entry check) before falling back to a full TLB scan. */
 void hv_tlb_protect_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
     const uint8_t *host_page = ram->host + (pg << HV_TLB_PAGE_BITS);
+    uint32_t ws = ram->wr_slot ? __atomic_load_n(&ram->wr_slot[pg], __ATOMIC_ACQUIRE) : ~0u;
+    if (ws == 0) {
+        if (cpu->m && cpu->m->stats_interval) cpu->m->stats.protect_kind[0]++;
+        return;
+    }
     HvPerCpu *p = cpu->pc_state;
     if (p) {
         uint32_t b = write_bloom_bit(pg);
@@ -796,6 +812,26 @@ void hv_tlb_protect_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
             if (cpu->m && cpu->m->stats_interval) cpu->m->stats.protect_kind[0]++;
             return;
         }
+    }
+    if (ws != ~0u) {
+        uint32_t slot = ws - 1u;
+        for (int t = 0; t < 3; t++) {
+            HvTlbEntry *se = &cpu->sp_tlb[t];
+            uint64_t stag = __atomic_load_n(&se->tag, __ATOMIC_ACQUIRE);
+            if (stag) {
+                int64_t saddend = __atomic_load_n(&se->addend, __ATOMIC_RELAXED);
+                if ((const uint8_t *)(uintptr_t)(hv_tlb_tag_va(stag) + (uint64_t)saddend) == host_page)
+                    __atomic_compare_exchange_n(&se->tag, &stag, 0, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+            }
+            HvTlbEntry *e = hv_tlb_ent(cpu, slot, t);
+            uint64_t tag = __atomic_load_n(&e->tag, __ATOMIC_ACQUIRE);
+            if (!hv_tlb_is_rw(tag)) continue;
+            int64_t addend = __atomic_load_n(&e->addend, __ATOMIC_RELAXED);
+            if ((const uint8_t *)(uintptr_t)(hv_tlb_tag_va(tag) + (uint64_t)addend) == host_page)
+                __atomic_compare_exchange_n(&e->tag, &tag, tag & ~1ull, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        }
+        if (cpu->m && cpu->m->stats_interval) cpu->m->stats.protect_kind[1]++;
+        return;
     }
     if (cpu->m && cpu->m->stats_interval) cpu->m->stats.protect_kind[2]++;
     hv_tlb_protect_code(cpu, host_page);
@@ -1172,7 +1208,7 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
     if (cpu->m->watch_va && (cpu->m->watch_va & ~PAGE_MASK & 0x00ffffffffffffffull) == (page_va & 0x00ffffffffffffffull))
         rw = 0;
     if (cpu->m->watch_pa && (cpu->m->watch_pa & ~PAGE_MASK) == page_pa) rw = 0;
-    if (rw) write_bloom_set(cpu->pc_state, pg);
+    if (rw) write_bloom_set(cpu->pc_state, pg), wr_slot_note(ram, pg, slot);
     else if (cpu->sp_tlb[table].tag && hv_tlb_tag_va(cpu->sp_tlb[table].tag) == page_va)
         __atomic_store_n(&cpu->sp_tlb[table].tag, 0, __ATOMIC_RELAXED);
     int64_t addend = (int64_t)((uint64_t)(uintptr_t)(ram->host + (page_pa - ram->pa)) - page_va);
@@ -1625,7 +1661,7 @@ static void prefill_l3_neighbors(HvCpu *cpu, uint64_t va, int el, const HvL3Ctx 
         } else {
             cpu->kernel_fills[cpu->nkernel_fills++] = (uint16_t)hv_tlb_code(slot_k, table);
         }
-        if (rw_k) write_bloom_set(cpu->pc_state, pg_k);
+        if (rw_k) write_bloom_set(cpu->pc_state, pg_k), wr_slot_note(rk, pg_k, slot_k);
         int64_t addend = (int64_t)((uint64_t)(uintptr_t)(rk->host + (pa_k - rk->pa)) - va_k);
         uint64_t tag = rw_k ? va_k - HV_TLB_ADJ : va_k - (HV_TLB_ADJ + 1);
         __atomic_store_n(&ek->addend, addend, __ATOMIC_RELAXED);
@@ -2320,6 +2356,58 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             if (!(k->icc_ctlr & 2u)) k->active[intid] = 0;
             fast_gic_update_local_self(g, cpu, c);
             hv_gic_cpu_unlock(k);
+            if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
+            return cpu->helper_ret;
+        }
+        /* ICC_SGI1R_EL1 / ICC_ASGI1R_EL1 / ICC_SGI0R_EL1: zero-NEON fast path for single awake target with no pending SPI. */
+        if (reg == (3u << 14 | 0u << 11 | 12u << 7 | 11u << 3 | 5u) ||
+            reg == (3u << 14 | 0u << 11 | 12u << 7 | 11u << 3 | 6u) ||
+            reg == (3u << 14 | 0u << 11 | 12u << 7 | 11u << 3 | 7u)) {
+            HvGic *g = m->gic;
+            if (!g) return 0;
+            int intid = (int)((xt >> 24) & 0xfu);
+            int irm = (int)((xt >> 40) & 1u);
+            uint64_t aff = ((xt >> 16) & 0xffu) | (((xt >> 32) & 0xffu) << 8) | (((xt >> 48) & 0xffu) << 16);
+            uint32_t rs = (uint32_t)((xt >> 44) & 0xfu);
+            int nc = m->ncpus < HV_MAX_CPUS ? m->ncpus : HV_MAX_CPUS;
+            int c = (int)cpu->index;
+            uint32_t hit_mask = 0;
+            for (int t = 0; t < nc; t++) {
+                uint64_t mp = m->cpus[t] ? (m->cpus[t]->mpidr & 0xffffffull) : (uint64_t)t;
+                int hit = irm ? t != c : (aff == (mp >> 8) && rs == ((mp & 0xffu) >> 4) && ((xt >> (mp & 0xfu)) & 1u));
+                if (hit) hit_mask |= 1u << t;
+            }
+            if (!hit_mask) {
+                if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
+                return cpu->helper_ret;
+            }
+            if ((hit_mask & (hit_mask - 1u)) != 0) return 0; /* multi-target: let full helper run */
+            int t = __builtin_ctz(hit_mask);
+            HvCpu *target = m->cpus[t];
+            if (!target || !target->pc_state || target->off) return 0;
+            HvPerCpu *tp = target->pc_state;
+            HvGicCpu *tk = &g->cpu[t];
+            hv_gic_cpu_lock(tk);
+            if (atomic_load_explicit(&tk->spi_pending_cnt, memory_order_acquire) != 0) {
+                hv_gic_cpu_unlock(tk);
+                return 0;
+            }
+            tk->latch[intid] = 1;
+            int hi = fast_gic_hppi_local(g, t);
+            int grp = hi != 1023 ? tk->group[hi] : -1;
+            int irq = grp == 1, fiq = grp == 0;
+            __atomic_store_n(&tp->irq_line, irq, __ATOMIC_RELAXED);
+            __atomic_store_n(&tp->fiq_line, fiq, __ATOMIC_RELAXED);
+            if (irq || fiq) {
+                __atomic_store_n(&target->exit_req, 1, __ATOMIC_RELEASE);
+                __atomic_store_n(&tp->wake_pending, 1, __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&tp->sleeping, __ATOMIC_SEQ_CST)) {
+                    hv_gic_cpu_unlock(tk);
+                    return 0; /* target entered WFI: full helper signals wake_cv (re-latching SGI is idempotent) */
+                }
+                if (m->stats_interval) m->stats.kick_src[1]++;
+            }
+            hv_gic_cpu_unlock(tk);
             if (m->stats_interval) m->stats.helper[HV_OP_MSR]++;
             return cpu->helper_ret;
         }
@@ -3257,7 +3345,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
                 } else {
                     uint64_t pg = (uint64_t)(host - ram->host) >> HV_TLB_PAGE_BITS;
                     if (__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) ent.tag &= ~1ull;
-                    else write_bloom_set(p, pg);
+                    else write_bloom_set(p, pg), wr_slot_note(ram, pg, hv_tlb_tmajor ? (uint32_t)(scode & (HV_TLB_SIZE - 1u)) : (uint32_t)(scode >> 2));
                 }
             }
             HvTlbEntry *e = hv_tlb_at(cpu, scode);
