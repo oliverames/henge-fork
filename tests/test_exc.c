@@ -536,6 +536,38 @@ int main(void) {
         check("inline_ifelse", "only trailing fall-through slot allocated", m.nslots - slots0, 1);
         check("inline_ifelse", "zero runtime chains", m.stats.chained - ch0, 0);
 
+        /* Wave 42a: dataflow meet preserves HV_GROUPS + pinned host base across forward conditional diamonds. */
+        static const uint32_t grp_diamond[] = {
+            0xf9400043u, /* loop: ldr x3, [x2, #0]  (group 0 role 1) */
+            0x36000041u, /* tbz w1, #0, merge (+8) */
+            0x91000463u, /* add x3, x3, #1          (preserves x2 and x15!) */
+            0xf9000443u, /* merge: str x3, [x2, #8] (group 0 role 2 via pinned x15!) */
+            0xf9400444u, /* ldr x4, [x2, #8]        (group 0 role 2) */
+            0x8b040000u, /* add x0, x0, x4 */
+            0xd1000421u, /* sub x1, x1, #1 */
+            0xb5ffff21u, /* cbnz x1, loop (-28) */
+            0xd503201fu, /* nop (stop) */
+        };
+        memcpy(code, grp_diamond, sizeof grp_diamond);
+        hv_invalidate_code(&m, ADDR(code));
+        int prev_grp = hv_knob[HV_K_GROUPS];
+        hv_knob[HV_K_GROUPS] = 1;
+        hv_flush_blocks(&m);
+        hv_cpu_reset(&c, &m);
+        uint64_t *slot_mem = (uint64_t *)(stack + 4096);
+        slot_mem[0] = 10;
+        slot_mem[1] = 0;
+        c.x[0] = 0;
+        c.x[1] = 6;
+        c.x[2] = ADDR(slot_mem);
+        c.pc = ADDR(code);
+        m.stop_pc = ADDR(code) + 32;
+        hv_run(&c);
+        /* Iter x1=6(even):10, 5(odd):11, 4(even):10, 3(odd):11, 2(even):10, 1(odd):11 => sum = 63 */
+        check("group_diamond_meet", "sum across conditional diamond == 63", c.x[0], 63);
+        check("group_diamond_meet", "final stored slot_mem[1] == 11", slot_mem[1], 11);
+        hv_knob[HV_K_GROUPS] = prev_grp;
+
         hv_knob[HV_K_SUPERBLOCKS] = prev_sb;
         hv_knob[HV_K_HOIST] = prev_hoist;
     }

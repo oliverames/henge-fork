@@ -145,6 +145,8 @@ typedef struct {
     uint32_t nfwd;
     uint32_t sb_safe_end;                   /* exclusive upper bound of guest indices reachable for forward inlining */
     uint64_t inline_b_mask;                 /* bit i = plain forward B at i continues an if/else superblock diamond */
+    int8_t merge_pin1[64], merge_pin2[64];  /* incoming pinned group meet state at forward merge targets */
+    uint8_t merge_pin_seen[64], merge_pin_kill[64];
     uint32_t cur_i;
     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
     int pin_grp;                        /* group index when host x15 holds base_at_first + lo + addend, else -1 */
@@ -1371,6 +1373,18 @@ static int try_inline_fwd_branch(Emit *e, uint32_t bare, uint64_t target, uint64
     e->fwd[e->nfwd].at = e->n;
     e->fwd[e->nfwd].ti = ti;
     e->nfwd++;
+    if (ti < 64) {
+        if ((bare & 0xfc000000u) == B_OP) {
+            e->merge_pin_kill[ti] = 1;
+        } else if (!e->merge_pin_seen[ti]) {
+            e->merge_pin1[ti] = (int8_t)e->pin_grp;
+            e->merge_pin2[ti] = (int8_t)e->pin_grp2;
+            e->merge_pin_seen[ti] = 1;
+        } else {
+            if (e->merge_pin1[ti] != e->pin_grp) e->merge_pin1[ti] = -1;
+            if (e->merge_pin2[ti] != e->pin_grp2) e->merge_pin2[ti] = -1;
+        }
+    }
     put(e, bare);
     return 1;
 }
@@ -3490,23 +3504,44 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
     int cur[32];
     int64_t delta[32];
     for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
+    int8_t m_cur[64][32];
+    int32_t m_delta[64][32];
+    uint8_t m_has[64], m_kill[64];
+    memset(m_has, 0, sizeof m_has);
+    memset(m_kill, 0, sizeof m_kill);
+    int fallthrough_dead = 0;
 #define KILL(r) (cur[(r) & 31] = -1)
     for (uint32_t i = 0; i < max && i < HV_MAX_BLOCK_INSNS; i++) {
         if (e->is_merge[i]) {
+            if (i >= 64 || m_kill[i] || !m_has[i]) {
+                for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
+            } else if (fallthrough_dead) {
+                for (int r = 0; r < 32; r++) cur[r] = m_cur[i][r], delta[r] = m_delta[i][r];
+            } else {
+                for (int r = 0; r < 32; r++)
+                    if (cur[r] != m_cur[i][r] || delta[r] != m_delta[i][r]) cur[r] = -1, delta[r] = 0;
+            }
+        } else if (fallthrough_dead) {
             for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
         }
+        fallthrough_dead = 0;
         uint32_t insn = code[i];
         uint64_t pc = va + 4ull * i;
         if (i > 0 && (pc == e->m->stop_pc || pc == e->m->stop_pc2)) break;
         HvInsnKind kind = (HvInsnKind)e->kind[i];
         if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) break;
         if (kind == HV_INSN_BRANCH) {
-            /* Under HV_SUPERBLOCKS=1, forward conditional branches continue the block: keep active
-               groups live across forward guards (null/bounds/type checks) so accesses after the
-               branch reuse the single TLB check and pinned host base. Close groups at backward
-               branches and inlined if/else unconditional forward B instructions. */
+            /* Under HV_SUPERBLOCKS=1, forward conditional branches continue the block: propagate
+               active groups along both fallthrough and forward merge targets (meet at is_merge[ti])
+               so accesses after if/guard diamonds reuse the single TLB check and pinned host base. */
             if (i < 64 && ((e->inline_b_mask >> i) & 1ull)) {
+                int64_t boff = sext(insn & 0x3ffffff, 26) << 2;
+                if (boff > 4) {
+                    uint32_t ti = i + (uint32_t)(boff >> 2);
+                    if (ti < 64) m_kill[ti] = 1;
+                }
                 for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
+                fallthrough_dead = 1;
                 continue;
             }
             int cond = (insn & 0x7c000000) != 0x14000000 &&
@@ -3518,6 +3553,17 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                                                                : (sext((insn >> 5) & 0x7ffff, 19) << 2);
             if (boff <= 0) {
                 for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
+            } else if (boff > 4) {
+                uint32_t ti = i + (uint32_t)(boff >> 2);
+                if (ti < 64 && ti < e->sb_safe_end && e->is_merge[ti]) {
+                    if (!m_has[ti]) {
+                        for (int r = 0; r < 32; r++) m_cur[ti][r] = (int8_t)cur[r], m_delta[ti][r] = (int32_t)delta[r];
+                        m_has[ti] = 1;
+                    } else {
+                        for (int r = 0; r < 32; r++)
+                            if (m_cur[ti][r] != cur[r] || m_delta[ti][r] != delta[r]) m_cur[ti][r] = -1;
+                    }
+                }
             }
             continue;
         }
@@ -3827,6 +3873,8 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->pin_grp2 = -1;
     rc_reset(e);
     memset(e->val_kind, 0, sizeof e->val_kind);
+    memset(e->merge_pin_seen, 0, sizeof e->merge_pin_seen);
+    memset(e->merge_pin_kill, 0, sizeof e->merge_pin_kill);
 
     /* No prologue: hv_enter, chained exits and the indirect-branch cache all
        enter with guest x0 and x1 live. */
@@ -3834,6 +3882,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     plan_groups(e, code, max, b->va);
     uint32_t i = 0;
     int ended = 0;
+    int prev_inline_b = 0;
     while (i < max && !ended) {
         uint64_t pc = b->va + 4ull * i;
         if (i > 0 && (pc == m->stop_pc || pc == m->stop_pc2)) break; /* so the dispatcher sees stop_pc at a block start */
@@ -3842,11 +3891,22 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         if (e->is_merge[i]) {
             rc_flush_all(e);
             rc_reset(e);
-            e->pin_grp = -1;
-            e->pin_grp2 = -1;
+            if (i < 64 && !e->merge_pin_kill[i] && e->merge_pin_seen[i]) {
+                if (prev_inline_b) {
+                    e->pin_grp = e->merge_pin1[i];
+                    e->pin_grp2 = e->merge_pin2[i];
+                } else {
+                    if (e->pin_grp != e->merge_pin1[i]) e->pin_grp = -1;
+                    if (e->pin_grp2 != e->merge_pin2[i]) e->pin_grp2 = -1;
+                }
+            } else {
+                e->pin_grp = -1;
+                e->pin_grp2 = -1;
+            }
             e->pin_win = 0;
             memset(e->val_kind, 0, sizeof e->val_kind);
         }
+        prev_inline_b = (i < 64 && ((e->inline_b_mask >> i) & 1ull)) ? 1 : 0;
         int in_grp = !e->nogroup && e->in_grp[i];
         e->insn_off[i] = e->n;
         e->insn_clean[i] = (uint8_t)(!e->in_cold && !in_grp && !e->pin_win && e->pin_grp < 0 && e->pin_grp2 < 0 &&
