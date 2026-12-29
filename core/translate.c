@@ -137,6 +137,7 @@ typedef struct {
     struct { uint32_t at, ti; } fwd[MAX_OOL]; /* inlined forward conditional branches patched once insn_off[ti] is known */
     uint32_t nfwd;
     uint32_t sb_safe_end;                   /* exclusive upper bound of guest indices reachable for forward inlining */
+    uint64_t inline_b_mask;                 /* bit i = plain forward B at i continues an if/else superblock diamond */
     uint32_t cur_i;
     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
     int pin_grp;                        /* group index when host x15 holds base_at_first + lo + addend, else -1 */
@@ -1337,10 +1338,19 @@ static int try_inline_fwd_branch(Emit *e, uint32_t bare, uint64_t target, uint64
 static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     rc_flush(e, 7u, 0);
     if ((insn & 0x7c000000) == 0x14000000) { /* B, BL */
+        uint64_t target = pc + (sext(insn & 0x3ffffff, 26) << 2);
+        if (!(insn >> 31) && e->cur_i < 64 && ((e->inline_b_mask >> e->cur_i) & 1ull) &&
+            try_inline_fwd_branch(e, B_OP, target, pc)) {
+            rc_reset(e);
+            e->pin_grp = -1;
+            e->pin_grp2 = -1;
+            e->pin_win = 0;
+            memset(e->val_kind, 0, sizeof e->val_kind);
+            return 0;
+        }
         rc_reset(e);
         e->pin_grp = -1;
         e->pin_grp2 = -1;
-        uint64_t target = pc + (sext(insn & 0x3ffffff, 26) << 2);
         if (insn >> 31) {
             if (use_ras(e)) put_call(e, pc + 4, 0);
             else put_const_to(e, 30, pc + 4);
@@ -3329,9 +3339,11 @@ static void pre_scan_merges(Emit *e, const uint32_t *code, uint32_t max, uint64_
     uint32_t clear_n = max < HV_MAX_BLOCK_INSNS ? max : HV_MAX_BLOCK_INSNS;
     e->nfwd = 0;
     e->sb_safe_end = 0;
+    e->inline_b_mask = 0;
     memset(e->is_merge, 0, clear_n);
     if (!superblocks() || e->no_ijc || !e->m->chain || e->m->trace) return;
     uint32_t safe = 0;
+    uint64_t cond_fwd = 0;
     for (; safe < clear_n; safe++) {
         uint64_t pc = va + 4ull * safe;
         if (safe > 0 && (pc == e->m->stop_pc || pc == e->m->stop_pc2)) break;
@@ -3348,7 +3360,25 @@ static void pre_scan_merges(Emit *e, const uint32_t *code, uint32_t max, uint64_
         if (k == HV_INSN_BRANCH) {
             int cond = (insn & 0x7c000000) != 0x14000000 &&
                        ((insn & 0xff000000) != 0x54000000 || (insn & 0xf) < 14);
-            if (cond && ((pc + 4) & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page && safe + 1 < 48) continue;
+            if (cond && ((pc + 4) & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page && safe + 1 < 48) {
+                int64_t boff = (insn & 0xff000000u) == 0x54000000u ? (sext((insn >> 5) & 0x7ffff, 19) << 2)
+                             : (insn & 0x7e000000u) == 0x36000000u ? (sext((insn >> 5) & 0x3fff, 14) << 2)
+                                                                   : (sext((insn >> 5) & 0x7ffff, 19) << 2);
+                if (boff > 4) {
+                    uint32_t ti = safe + (uint32_t)(boff >> 2);
+                    if (ti < 48) cond_fwd |= 1ull << ti;
+                }
+                continue;
+            }
+            /* Short unconditional forward B jumping over an else-body that an earlier conditional branch targets. */
+            if ((insn & 0xfc000000u) == 0x14000000u && ((pc + 4) & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page &&
+                safe + 1 < 48 && ((cond_fwd >> (safe + 1)) & 1ull)) {
+                int64_t boff = sext(insn & 0x3ffffff, 26) << 2;
+                if (boff > 4 && boff <= 64 && safe + (uint32_t)(boff >> 2) < 48) {
+                    e->inline_b_mask |= 1ull << safe;
+                    continue;
+                }
+            }
             break;
         }
         break;
@@ -3362,9 +3392,15 @@ static void pre_scan_merges(Emit *e, const uint32_t *code, uint32_t max, uint64_
     for (uint32_t i = 0; i < safe; i++) {
         uint32_t insn = code[i];
         if ((HvInsnKind)e->kind[i] != HV_INSN_BRANCH) continue;
-        int64_t boff = (insn & 0xff000000u) == 0x54000000u ? (sext((insn >> 5) & 0x7ffff, 19) << 2)
-                     : (insn & 0x7e000000u) == 0x36000000u ? (sext((insn >> 5) & 0x3fff, 14) << 2)
-                                                           : (sext((insn >> 5) & 0x7ffff, 19) << 2);
+        int64_t boff;
+        if ((insn & 0xfc000000u) == 0x14000000u) {
+            if (!((e->inline_b_mask >> i) & 1ull)) continue;
+            boff = sext(insn & 0x3ffffff, 26) << 2;
+        } else {
+            boff = (insn & 0xff000000u) == 0x54000000u ? (sext((insn >> 5) & 0x7ffff, 19) << 2)
+                 : (insn & 0x7e000000u) == 0x36000000u ? (sext((insn >> 5) & 0x3fff, 14) << 2)
+                                                       : (sext((insn >> 5) & 0x7ffff, 19) << 2);
+        }
         if (boff <= 4) continue;
         uint32_t ti = i + (uint32_t)(boff >> 2);
         if (ti < end) e->is_merge[ti] = 1;
@@ -3398,7 +3434,11 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
             /* Under HV_SUPERBLOCKS=1, forward conditional branches continue the block: keep active
                groups live across forward guards (null/bounds/type checks) so accesses after the
                branch reuse the single TLB check and pinned host base. Close groups at backward
-               branches (hoist_check clobbers x15 and may emit a cold hoisted exit). */
+               branches and inlined if/else unconditional forward B instructions. */
+            if (i < 64 && ((e->inline_b_mask >> i) & 1ull)) {
+                for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
+                continue;
+            }
             int cond = (insn & 0x7c000000) != 0x14000000 &&
                        ((insn & 0xff000000) != 0x54000000 || (insn & 0xf) < 14);
             if (!superblocks() || !cond || ((pc + 4) & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != e->page || i + 1 >= 48)
@@ -3646,10 +3686,12 @@ int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *guest, uint32_t 
     uint32_t code[HV_MAX_BLOCK_INSNS], limit = avail < HV_MAX_BLOCK_INSNS ? avail : HV_MAX_BLOCK_INSNS, max = 0;
     int sb = superblocks();
     uint64_t page = b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
+    uint64_t cond_fwd = 0;
     while (max < limit) {
         uint32_t insn = __atomic_load_n(&guest[max], __ATOMIC_RELAXED);
         HvInsnKind k = hv_classify(insn);
         E.kind[max] = (uint8_t)k;
+        uint32_t cur = max;
         code[max++] = insn;
         uint64_t next_pc = b->va + 4ull * max;
         if (next_pc == m->stop_pc || next_pc == m->stop_pc2) break;
@@ -3657,7 +3699,22 @@ int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *guest, uint32_t 
         if (k == HV_INSN_BRANCH) {
             int cond = (insn & 0x7c000000) != 0x14000000 &&
                        ((insn & 0xff000000) != 0x54000000 || (insn & 0xf) < 14);
-            if (!sb || !cond || (next_pc & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != page || max >= 48) break;
+            if (sb && cond && (next_pc & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == page && max < 48) {
+                int64_t boff = (insn & 0xff000000u) == 0x54000000u ? (sext((insn >> 5) & 0x7ffff, 19) << 2)
+                             : (insn & 0x7e000000u) == 0x36000000u ? (sext((insn >> 5) & 0x3fff, 14) << 2)
+                                                                   : (sext((insn >> 5) & 0x7ffff, 19) << 2);
+                if (boff > 4) {
+                    uint32_t ti = cur + (uint32_t)(boff >> 2);
+                    if (ti < 48) cond_fwd |= 1ull << ti;
+                }
+                continue;
+            }
+            if (sb && (insn & 0xfc000000u) == 0x14000000u && (next_pc & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == page &&
+                max < 48 && ((cond_fwd >> max) & 1ull)) {
+                int64_t boff = sext(insn & 0x3ffffff, 26) << 2;
+                if (boff > 4 && boff <= 64 && cur + (uint32_t)(boff >> 2) < 48) continue;
+            }
+            break;
         } else if (k == HV_INSN_BARRIER) {
             if (((insn >> 5) & 7) == 6) break; /* ISB */
         } else if (k == HV_INSN_EXCEPTION) {

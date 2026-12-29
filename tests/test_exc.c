@@ -506,6 +506,36 @@ int main(void) {
         check("inline_fwd_diamond", "single superblock translated (no merge duplicate)", m.stats.translations - tr0, 1);
         check("inline_fwd_diamond", "only trailing fall-through slot allocated", m.nslots - slots0, 1);
         check("inline_fwd_diamond", "zero runtime chains", m.stats.chained - ch0, 0);
+
+        /* Wave 37: full if/else diamond (conditional branch + unconditional forward B to merge) in one superblock. */
+        static const uint32_t ifelse_prog[] = {
+            0x36000061u, /* loop: tbz w1, #0, else_blk (+12) */
+            0x8b010000u, /* add x0, x0, x1 */
+            0x14000002u, /* b merge_blk (+8) */
+            0x8b010042u, /* else_blk: add x2, x2, x1 */
+            0xd1000421u, /* merge_blk: sub x1, x1, #1 */
+            0xb5ffff61u, /* cbnz x1, loop (-20) */
+            0xd503201fu, /* nop (stop) */
+        };
+        memcpy(code, ifelse_prog, sizeof ifelse_prog);
+        hv_invalidate_code(&m, ADDR(code));
+        hv_flush_blocks(&m);
+        hv_cpu_reset(&c, &m);
+        c.x[0] = 0;
+        c.x[1] = 10;
+        c.x[2] = 0;
+        c.pc = ADDR(code);
+        m.stop_pc = ADDR(code) + 24;
+        slots0 = m.nslots;
+        tr0 = m.stats.translations;
+        ch0 = m.stats.chained;
+        hv_run(&c);
+        check("inline_ifelse", "odd sum 9+7+5+3+1 == 25", c.x[0], 25);
+        check("inline_ifelse", "even sum 10+8+6+4+2 == 30", c.x[2], 30);
+        check("inline_ifelse", "single superblock translated for if/else+loop", m.stats.translations - tr0, 1);
+        check("inline_ifelse", "only trailing fall-through slot allocated", m.nslots - slots0, 1);
+        check("inline_ifelse", "zero runtime chains", m.stats.chained - ch0, 0);
+
         hv_knob[HV_K_SUPERBLOCKS] = prev_sb;
         hv_knob[HV_K_HOIST] = prev_hoist;
     }
