@@ -40,6 +40,8 @@
 #define EVICT_BATCH 1024u  /* partial clock eviction batch when full */
 #define BATCH_MAX 16u      /* faulting page + up to 15 contiguous L3 pages per vm_remap */
 #define L2_REGION_BYTES (1ull << 25) /* 32 MiB per 16 KB-granule L2 entry */
+#define WIN_SHARED_LO 0x180000000ull
+#define WIN_SHARED_CHUNKS 256u
 
 #define HV_WINDOW_POOL_MAX 8
 /* Non-canonical TTBR1-half host address (bit 55 set): guaranteed unmapped in host EL0 with 0 bytes of VA cost. */
@@ -55,9 +57,13 @@ typedef struct HvWindow {
     uint64_t ttbr0;     /* pinned address space (ASID[63:48] | base PA), 0 = unassigned */
     uint32_t refcount;  /* vCPUs currently attached (protected by pool->lock) */
     uint64_t last_used; /* pool->clock timestamp for LRU replacement (protected by pool->lock) */
-    int lock;           /* protects n, evict_cursor, live[], slot[], and host mappings */
+    int lock;           /* protects n, rw_n, evict_cursor, shared_*, live[], slot[], and host mappings */
     uint32_t n;
+    uint32_t rw_n;      /* number of writable entries in slot[]; lets hv_window_protect skip RO/empty windows in O(1) */
     uint32_t evict_cursor;
+    uint64_t shared_attrs;                   /* L0/L1 table attrs when shared_l2[] entries were mapped */
+    uint64_t shared_mask[4];                 /* 256-bit mask of 32 MiB chunks in [WIN_SHARED_LO, +8GB) mapped in w */
+    uint64_t shared_l2[WIN_SHARED_CHUNKS];   /* exact L2 descriptor recorded when chunk c was mapped into w */
     uint16_t live[MAXPAGES];
     struct {
         uint64_t va;
@@ -109,6 +115,7 @@ static int find(HvWindow *w, uint64_t va) {
 
 /* Remove slot i, moving later entries of its run back (no tombstones). */
 static void erase(HvWindow *w, uint32_t i) {
+    if (w->slot[i].rw && w->rw_n) w->rw_n--;
     uint16_t p = w->slot[i].pos;
     uint16_t last = w->live[--w->n];
     if (p < w->n) {
@@ -150,7 +157,10 @@ static void drop_all_locked(HvWindow *w) {
         }
     }
     w->n = 0;
+    w->rw_n = 0;
     w->evict_cursor = 0;
+    w->shared_attrs = 0;
+    for (int k = 0; k < 4; k++) w->shared_mask[k] = 0;
 }
 
 /* Partial clock eviction: sweep count entries from evict_cursor, coalescing adjacent ascending VA runs
@@ -209,6 +219,12 @@ static void drop_except_locked(HvWindow *w, uint64_t lo, const uint64_t *keep, u
     else if (below_n > 1) unmap_range(w, below_min, below_max - below_min);
     if (above_n == 1) unmap_page(w, above_min);
     else if (above_n > 1) unmap_range(w, above_min, above_max - above_min);
+    if (lo == WIN_SHARED_LO && nchunks == WIN_SHARED_CHUNKS) {
+        for (int s = 0; s < 4; s++) w->shared_mask[s] &= keep[s];
+    } else {
+        w->shared_attrs = 0;
+        for (int s = 0; s < 4; s++) w->shared_mask[s] = 0;
+    }
 }
 
 static void drop_range_locked(HvWindow *w, uint64_t va, uint64_t len) {
@@ -469,7 +485,16 @@ void hv_window_switch(HvCpu *cpu, uint64_t old_ttbr0, uint64_t new_ttbr0, int ne
         return;
     }
     win_lock(victim);
-    if (keep_mask && keep_src_ttbr0 && victim->ttbr0 == keep_src_ttbr0)
+    uint64_t vkeep[4];
+    int vkept = 0;
+    if (victim->n && keep_lo == WIN_SHARED_LO && nchunks == WIN_SHARED_CHUNKS &&
+        (victim->shared_mask[0] | victim->shared_mask[1] | victim->shared_mask[2] | victim->shared_mask[3])) {
+        vkept = hv_mmu_match_shared_l2(cpu, new_ttbr0, WIN_SHARED_LO, victim->shared_attrs,
+                                       victim->shared_mask, victim->shared_l2, vkeep);
+    }
+    if (vkept)
+        drop_except_locked(victim, WIN_SHARED_LO, vkeep, WIN_SHARED_CHUNKS);
+    else if (keep_mask && keep_src_ttbr0 && victim->ttbr0 == keep_src_ttbr0)
         drop_except_locked(victim, keep_lo, keep_mask, nchunks);
     else
         drop_all_locked(victim);
@@ -522,6 +547,18 @@ void hv_window_drop_except(HvCpu *cpu, uint64_t lo, const uint64_t *keep, uint32
     win_unlock(w);
 }
 
+static int range_hits_shared_mask(const HvWindow *w, uint64_t va_masked, uint64_t end) {
+    uint64_t slo = WIN_SHARED_LO, shi = WIN_SHARED_LO + ((uint64_t)WIN_SHARED_CHUNKS << 25);
+    if (va_masked >= shi || end <= slo) return 0;
+    uint64_t lo = va_masked > slo ? va_masked : slo;
+    uint64_t hi = end < shi ? end : shi;
+    uint32_t c0 = (uint32_t)((lo - slo) >> 25);
+    uint32_t c1 = (uint32_t)((hi - 1 - slo) >> 25);
+    for (uint32_t c = c0; c <= c1; c++)
+        if ((w->shared_mask[c >> 6] >> (c & 63)) & 1u) return 1;
+    return 0;
+}
+
 void hv_window_drop_range_asid(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
     HvWindowPool *pool = (cpu && cpu->m) ? cpu->m->win_pool : NULL;
     if (!pool || !len) return;
@@ -535,7 +572,8 @@ void hv_window_drop_range_asid(HvCpu *cpu, uint64_t va, uint64_t len, int asid) 
         HvWindow *w = pool->win[i];
         win_lock(w);
         uint64_t wt = __atomic_load_n(&w->ttbr0, __ATOMIC_RELAXED);
-        if (w->n && (asid < 0 || !wt || (int)(wt >> 48) == asid)) drop_range_locked(w, va_masked, len);
+        if (w->n && (asid < 0 || !wt || (int)(wt >> 48) == asid || range_hits_shared_mask(w, va_masked, end)))
+            drop_range_locked(w, va_masked, len);
         win_unlock(w);
     }
 }
@@ -554,7 +592,8 @@ void hv_window_drop_range_cpu(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
     if (end <= w->va_lo) return;
     win_lock(w);
     uint64_t wt = __atomic_load_n(&w->ttbr0, __ATOMIC_RELAXED);
-    if (w->n && (asid < 0 || !wt || (int)(wt >> 48) == asid)) drop_range_locked(w, va_masked, len);
+    if (w->n && (asid < 0 || !wt || (int)(wt >> 48) == asid || range_hits_shared_mask(w, va_masked, end)))
+        drop_range_locked(w, va_masked, len);
     win_unlock(w);
 }
 
@@ -564,11 +603,14 @@ void hv_window_protect(HvCpu *cpu, const uint8_t *host_page) {
     for (int p = 0; p < pool->nwin; p++) {
         HvWindow *w = pool->win[p];
         win_lock(w);
-        for (uint32_t k = 0; k < w->n; k++) {
-            uint32_t i = w->live[k];
-            if (w->slot[i].rw && w->slot[i].host == host_page) {
-                mprotect(w->base + (w->slot[i].va - w->va_lo), WPAGE, PROT_READ);
-                w->slot[i].rw = 0;
+        if (w->rw_n) {
+            for (uint32_t k = 0; k < w->n; k++) {
+                uint32_t i = w->live[k];
+                if (w->slot[i].rw && w->slot[i].host == host_page) {
+                    mprotect(w->base + (w->slot[i].va - w->va_lo), WPAGE, PROT_READ);
+                    w->slot[i].rw = 0;
+                    if (w->rw_n) w->rw_n--;
+                }
             }
         }
         win_unlock(w);
@@ -617,6 +659,7 @@ static int map_run_locked(HvMachine *m, HvWindow *w, uint64_t va, const uint8_t 
         w->slot[j].va = vk;
         w->slot[j].host = hk;
         w->slot[j].rw = (uint8_t)rw;
+        if (rw) w->rw_n++;
         w->slot[j].pos = (uint16_t)w->n;
         w->live[w->n++] = (uint16_t)j;
     }
@@ -682,6 +725,7 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                 if (rw && !w->slot[existing].rw) {
                     if (mprotect(w->base + (va - w->va_lo), WPAGE, PROT_READ | PROT_WRITE) == 0) {
                         w->slot[existing].rw = 1;
+                        w->rw_n++;
                         done = 1;
                         mapped_pages = 1;
                     }
@@ -714,6 +758,20 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                     run++;
                 }
                 if (map_run_locked(m, w, va, host0, run, rw) == 0) {
+                    if (va >= WIN_SHARED_LO && ((va - WIN_SHARED_LO) >> 25) < WIN_SHARED_CHUNKS) {
+                        uint32_t ch = (uint32_t)((va - WIN_SHARED_LO) >> 25);
+                        if (!((w->shared_mask[ch >> 6] >> (ch & 63)) & 1u)) {
+                            uint64_t la = 0, ld = 0;
+                            if (hv_mmu_read_user_l2_desc(cpu, cpu->ttbr0_el1, WIN_SHARED_LO, ch, &la, &ld)) {
+                                if (!(w->shared_mask[0] | w->shared_mask[1] | w->shared_mask[2] | w->shared_mask[3]))
+                                    w->shared_attrs = la;
+                                if (la == w->shared_attrs) {
+                                    w->shared_l2[ch] = ld;
+                                    w->shared_mask[ch >> 6] |= 1ull << (ch & 63);
+                                }
+                            }
+                        }
+                    }
                     done = 1;
                     mapped_pages = run;
                 }

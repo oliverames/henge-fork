@@ -2970,6 +2970,43 @@ static int entry_kept(const HvTlbEntry *e, int table, const uint64_t keep[SHARED
     return c < SHARED_CHUNKS && (keep[c / 64] >> (c % 64) & 1);
 }
 
+int hv_mmu_read_user_l2_desc(HvCpu *cpu, uint64_t ttbr0, uint64_t va_lo, uint32_t chunk, uint64_t *attrs, uint64_t *desc) {
+    if (!cpu || !cpu->m || chunk >= SHARED_CHUNKS) return 0;
+    uint64_t a = 0, t = user_l2_table(cpu, ttbr0, &a);
+    if (!t) return 0;
+    uint64_t d = 0;
+    if (read_desc(cpu->m, t + ((va_lo >> 25) + chunk) * 8ull, &d) != 0 || (d & 3u) != 3u) return 0;
+    *attrs = a;
+    *desc = d;
+    return 1;
+}
+
+int hv_mmu_match_shared_l2(HvCpu *cpu, uint64_t ttbr0, uint64_t va_lo, uint64_t expected_attrs,
+                           const uint64_t expected_mask[4], const uint64_t expected_l2[256], uint64_t keep[4]) {
+    for (int w = 0; w < 4; w++) keep[w] = 0;
+    if (!cpu || !cpu->m) return 0;
+    uint64_t a = 0, t = user_l2_table(cpu, ttbr0, &a);
+    if (!t || a != expected_attrs) return 0;
+    uint64_t base_off = (va_lo >> 25) * 8ull, span = (uint64_t)SHARED_CHUNKS * 8ull;
+    HvRam *r = ram_of(cpu->m, t + base_off);
+    if (!r || (t + base_off - r->pa) + span > r->size) return 0;
+    const uint64_t *p = (const uint64_t *)(const void *)(r->host + (t + base_off - r->pa));
+    uint64_t any = 0;
+    for (uint32_t w = 0; w < 4; w++) {
+        uint64_t u = expected_mask[w], bits = 0;
+        while (u) {
+            uint32_t b = (uint32_t)__builtin_ctzll(u);
+            u &= u - 1;
+            uint32_t c = w * 64u + b;
+            uint64_t d = __atomic_load_n(&p[c], __ATOMIC_RELAXED);
+            if (d == expected_l2[c] && (d & 3u) == 3u) bits |= 1ull << b;
+        }
+        keep[w] = bits;
+        any |= bits;
+    }
+    return any != 0;
+}
+
 /* HV_SHARED_IJC: discover dyld shared-region L2 table entries shared between two distinct address spaces,
    and verify on every process switch that the incoming TTBR0 matches every cached chunk's L2 descriptor
    (O(active_cached_chunks), zero-NEON safe). */
@@ -3108,7 +3145,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     int keeping = 0;
     int verify_now = 0;
     uint64_t keep_src_ttbr0 = 0;
-    const uint64_t *used_filter = hv_window_enabled() ? NULL : cpu->shared_chunks_used;
+    const uint64_t *used_filter = cpu->shared_chunks_used;
     /* XNU switches TTBR0 through its empty kernel dummy table (to_l2/tn_l2 == 0) on every context switch:
        ProcA -> dummy -> ProcB. Hold ProcA's shared-region entries across the dummy transition (remembering
        shared_ttbr0 = ProcA), then compare shared_ttbr0 against ProcB when leaving dummy. */

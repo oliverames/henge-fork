@@ -120,4 +120,10 @@ uint64_t hv_itlb_lookup_or_fill(HvCpu *cpu, uint64_t va, int el);
    and NULL is returned. */
 const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *avail);
 
+/* Read user L2 descriptor for chunk c of [va_lo, va_lo + 256*32MB) under ttbr0 (16 KB granule). Returns 1 if valid table desc. */
+int hv_mmu_read_user_l2_desc(HvCpu *cpu, uint64_t ttbr0, uint64_t va_lo, uint32_t chunk, uint64_t *attrs, uint64_t *desc);
+/* Compare ttbr0's L2 descriptors against expected_l2[] for bits set in expected_mask[]; writes matching bits to keep[4]. */
+int hv_mmu_match_shared_l2(HvCpu *cpu, uint64_t ttbr0, uint64_t va_lo, uint64_t expected_attrs,
+                           const uint64_t expected_mask[4], const uint64_t expected_l2[256], uint64_t keep[4]);
+
 #endif
