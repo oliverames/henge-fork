@@ -425,7 +425,7 @@ static int rmw_target(HvCpu *cpu, uint64_t va, uint32_t bytes, int el, uint64_t 
             for (uint64_t c = lo; c <= hi; c++) smask |= 1ull << (c & 63u);
             __atomic_add_fetch(&ram->write_seq[pg], 1, __ATOMIC_SEQ_CST);
             if (__atomic_load_n(&ram->code_sub[pg], __ATOMIC_SEQ_CST) & smask)
-                hv_invalidate_code(cpu->m, pa);
+                hv_invalidate_code_range(cpu->m, pa, bytes);
         }
     }
     *mmio_pa = pa;

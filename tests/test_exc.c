@@ -346,12 +346,13 @@ int main(void) {
 
         HvRam *ram = hv_ram_lookup(&m, ADDR(code));
         uint64_t pg = (ADDR(code) - ram->pa) >> HV_TLB_PAGE_BITS;
-        uint32_t gen0 = ram->page_gen[pg];
+        uint32_t s0 = (uint32_t)((ADDR(code) & ((1u << HV_TLB_PAGE_BITS) - 1u)) >> 11);
+        uint32_t gen0 = ram->sub_gen[(pg << 3) | s0];
         uint64_t smc0 = m.stats.flush_smc;
-        /* Byte-identical write must not invalidate the page. */
+        /* Byte-identical write must not invalidate the slice or page. */
         uint32_t same_insn = smc_prog[0];
         hv_phys_write(&m, ADDR(code), &same_insn, 4);
-        check("smc_prune", "noop write keeps page_gen", ram->page_gen[pg], gen0);
+        check("smc_prune", "noop write keeps sub_gen", ram->sub_gen[(pg << 3) | s0], gen0);
         check("smc_prune", "noop write keeps flush_smc", m.stats.flush_smc, smc0);
 
         /* 10 real SMC mutations must update executed value and prune stale entries in m->hash[h]. */
@@ -362,12 +363,40 @@ int main(void) {
             hv_run(&c);
             check("smc_prune", "mutated x0 matches", c.x[0], v);
         }
-        check("smc_prune", "page_gen bumped 10 times", ram->page_gen[pg] - gen0, 10);
+        check("smc_prune", "sub_gen bumped 10 times", ram->sub_gen[(pg << 3) | s0] - gen0, 10);
         uint32_t h = hv_block_hash(ADDR(code), ADDR(code), HV_BLOCK_EL1 | HV_BLOCK_SPX | HV_BLOCK_FPOFF);
         int stale_in_bucket = 0;
         for (HvBlock *b = m.hash[h]; b; b = b->next)
-            if (b->va == ADDR(code) && b->pa == ADDR(code) && b->gen != ram->page_gen[pg]) stale_in_bucket++;
+            if (b->va == ADDR(code) && b->pa == ADDR(code) && !hv_block_is_live(b)) stale_in_bucket++;
         check("smc_prune", "zero stale blocks left in hash bucket", stale_in_bucket, 0);
+
+        /* Wave 71B: 2 KB sub-page SMC on slice s0 must NOT invalidate a hot block in slice s1 on the SAME 16 KB page. */
+        uint32_t s1 = (s0 + 1u) & 7u;
+        uint64_t pg_base = ram->pa + (pg << HV_TLB_PAGE_BITS);
+        uint64_t s1_pa = pg_base + ((uint64_t)s1 << 11);
+        uint32_t s1_prog[] = {
+            0xd2800540u, /* movz x0, #42 */
+            0xd503201fu, /* nop (stop) */
+        };
+        hv_phys_write(&m, s1_pa, s1_prog, sizeof s1_prog);
+        c.pc = s1_pa;
+        m.stop_pc = s1_pa + 4;
+        hv_run(&c);
+        check("sub_smc", "slice 1 initial x0 == 42", c.x[0], 42);
+        uint32_t s1_gen0 = ram->sub_gen[(pg << 3) | s1];
+        uint64_t tr0 = m.stats.translations;
+        uint32_t patch_s0 = 0xd2800fe0u; /* movz x0, #127 into slice s0 */
+        hv_phys_write(&m, ADDR(code), &patch_s0, 4);
+        check("sub_smc", "slice 0 write keeps slice 1 sub_gen", ram->sub_gen[(pg << 3) | s1], s1_gen0);
+        c.pc = s1_pa;
+        c.x[0] = 0;
+        hv_run(&c);
+        check("sub_smc", "slice 1 still returns 42 without retranslation", c.x[0], 42);
+        check("sub_smc", "slice 1 caused 0 new translations", m.stats.translations, tr0);
+        c.pc = ADDR(code);
+        m.stop_pc = ADDR(code) + 4;
+        hv_run(&c);
+        check("sub_smc", "slice 0 picked up patched 127", c.x[0], 127);
     }
 
     /* Wave 29: direct in-block backward branch (self-loop) runs with zero chain slots and exact sum. */

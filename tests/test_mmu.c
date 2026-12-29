@@ -997,8 +997,7 @@ int main(void) {
             }
             /* Remote VA drop for non-current ASID 10 must clear asid_ret_cid[10] so returning to ASID 10 allocates a fresh salt. */
             uint64_t uva = 0x100000ull;
-            uint32_t ub = (uint32_t)(uva >> HV_TLB_PAGE_BITS) & 32767u;
-            m.uexec_bloom[ub >> 6] |= 1ull << (ub & 63u);
+            hv_uexec_mark(&m, uva);
             int rdv = hv_tlbi_drop_remote_va_leaf(&cpu, uva, 10, 1);
             if (rdv != 1 || cpu.ret_salt[0].v != rs_b1) {
                 printf("  FAIL remote VA drop for ASID 10 failed or touched ASID 11: rdv=%d rs=%llx\n", rdv, (unsigned long long)cpu.ret_salt[0].v);
@@ -1053,18 +1052,20 @@ int main(void) {
                 printf("  FAIL shared-region user range flush kept stale shared_ttbr0\n");
                 failures++;
             }
-            /* Remote 64-page data-only range (clear in uexec_bloom) must preserve ret_salt[0]. */
+            /* Remote 64-page data-only range (clear in uexec_bloom) must preserve ret_salt[0].
+               Also verify a code page at 6 GB (same low 29 bits) does NOT alias a data range at 448 GB. */
+            memset(m.uexec_32m_bloom, 0, sizeof m.uexec_32m_bloom);
             memset(m.uexec_bloom, 0, sizeof m.uexec_bloom);
+            hv_uexec_mark(&m, 0x180000000ull); /* 6 GB dyld code page */
             uint64_t rs_keep = cpu.ret_salt[0].v;
-            int rdr0 = hv_tlbi_drop_remote_range_leaf(&cpu, 0x120000000ull, 64, 10, 1);
+            int rdr0 = hv_tlbi_drop_remote_range_leaf(&cpu, 0x7000000000ull, 64, 10, 1);
             checks += 2;
             if (rdr0 != 1 || cpu.ret_salt[0].v != rs_keep) {
                 printf("  FAIL data-only remote range drop invalidated ret_salt[0]: rdr0=%d\n", rdr0);
                 failures++;
             }
             /* Setting uexec_bloom for a page inside the 64-page range must invalidate ret_salt[0]. */
-            uint32_t ub_in = (uint32_t)((0x120040000ull >> HV_TLB_PAGE_BITS) & 32767u);
-            m.uexec_bloom[ub_in >> 6] |= 1ull << (ub_in & 63u);
+            hv_uexec_mark(&m, 0x120040000ull);
             int rdr1 = hv_tlbi_drop_remote_range_leaf(&cpu, 0x120000000ull, 64, 10, 1);
             checks += 2;
             if (rdr1 != 1 || cpu.ret_salt[0].v == rs_keep) {
@@ -1592,6 +1593,8 @@ int main(void) {
                             map(r1, 14, 48, pva, 3, kdata_pa | PAGE | AF | AP(0), 0);
                         }
                         wcpu.ttbr1_el1 = r1;
+                        uint64_t saved_tcr = wcpu.tcr_el1;
+                        wcpu.tcr_el1 = (wcpu.tcr_el1 & ~(63ull << 16)) | (16ull << 16); /* T1SZ = 16 (48-bit TTBR1) */
                         wcpu.vbar_el1 = kvec_va;
                         wcpu.el = 1;
                         wcpu.spsel = 1;
@@ -1689,6 +1692,7 @@ int main(void) {
                         }
                         /* Wave 70D: hv_kwindow_reset_latch must clear kwin so a TTBR1 switch re-latches cleanly. */
                         hv_kwindow_reset_latch(&wcpu);
+                        wcpu.tcr_el1 = saved_tcr;
                         checks++;
                         if (wcpu.kwin_tag != ~0ull || wcpu.kwin_base != 0) {
                             printf("  FAIL Wave 70D hv_kwindow_reset_latch did not clear kwin_tag/base\n");

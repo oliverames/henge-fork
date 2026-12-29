@@ -50,6 +50,7 @@ void hv_flush_blocks(HvMachine *m) {
             memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
         }
     memset(m->hash, 0, sizeof m->hash);
+    memset(m->uexec_32m_bloom, 0, sizeof m->uexec_32m_bloom);
     memset(m->uexec_bloom, 0, sizeof m->uexec_bloom);
     m->nblocks = 0;
     hv_reset_block_chunks(m);
@@ -66,6 +67,7 @@ void hv_flush_blocks(HvMachine *m) {
     for (int i = 0; i < m->nram; i++) {
         memset(m->ram[i].xhead, 0, m->ram[i].npages * sizeof *m->ram[i].xhead); /* slots restart from 0 */
         memset(m->ram[i].code_pages, 0, m->ram[i].npages);
+        memset(m->ram[i].straddle_sub, 0, m->ram[i].npages);
         memset(m->ram[i].code_sub, 0, m->ram[i].npages * sizeof *m->ram[i].code_sub);
         memset(m->ram[i].code_blocks, 0, m->ram[i].npages * sizeof *m->ram[i].code_blocks);
     }
@@ -148,9 +150,10 @@ void hv_evict_blocks(HvMachine *m) {
         HvBlock *arr = &m->blocks[(size_t)c * m->block_chunk];
         for (uint32_t i = 0; i < len; i++) {
             HvBlock *b = &arr[i];
-            if (b->ram && b->gen == b->ram->page_gen[b->pg] && b->ram->code_blocks[b->pg] > 0) {
+            if (b->ram && hv_block_is_live(b) && b->ram->code_blocks[b->pg] > 0) {
                 if (--b->ram->code_blocks[b->pg] == 0) {
                     b->ram->code_pages[b->pg] = 0;
+                    b->ram->straddle_sub[b->pg] = 0;
                     b->ram->code_sub[b->pg] = 0;
                 }
             }
@@ -160,7 +163,7 @@ void hv_evict_blocks(HvMachine *m) {
                 HvBlock **pp = &m->hash[h];
                 while (*pp) {
                     HvBlock *cur = *pp;
-                    if (GONE(cur->code) || (cur->ram && cur->ram->page_gen[cur->pg] != cur->gen)) *pp = cur->next;
+                    if (GONE(cur->code) || !hv_block_is_live(cur)) *pp = cur->next;
                     else pp = &cur->next;
                 }
             }
@@ -389,7 +392,7 @@ static HvBlock *alloc_block_in_seg(HvMachine *m, uint32_t seg) {
     return &m->blocks[(size_t)c * m->block_chunk + m->chunk_len[c]++];
 }
 
-static HvBlock *find_and_prune(HvMachine *m, uint32_t h, uint64_t va, uint64_t pa, uint32_t flags, uint32_t gen) {
+static HvBlock *find_and_prune(HvMachine *m, uint32_t h, uint64_t va, uint64_t pa, uint32_t flags) {
     /* Runs under tr_mu. Bypassing stale blocks without mutating their ->next pointer is safe for
        concurrent lock-free readers because HvBlock chunks are never reclaimed until STW eviction. */
     HvBlock *found = NULL;
@@ -397,16 +400,33 @@ static HvBlock *find_and_prune(HvMachine *m, uint32_t h, uint64_t va, uint64_t p
     HvBlock *cur = *pp;
     while (cur) {
         HvBlock *next = cur->next;
-        if (cur->ram && __atomic_load_n(&cur->ram->page_gen[cur->pg], __ATOMIC_ACQUIRE) != cur->gen) {
+        if (!hv_block_is_live(cur)) {
             __atomic_store_n(pp, next, __ATOMIC_RELEASE);
             cur = next;
             continue;
         }
-        if (!found && cur->va == va && cur->pa == pa && cur->flags == flags && cur->gen == gen) found = cur;
+        if (!found && cur->va == va && cur->pa == pa && cur->flags == flags) found = cur;
         pp = &cur->next;
         cur = next;
     }
     return found;
+}
+
+static inline uint8_t block_sub_info(uint64_t pa, uint32_t ninsns, uint64_t extra_submask, uint8_t *straddle_mask) {
+    uint32_t pmask = (1u << HV_TLB_PAGE_BITS) - 1u;
+    uint32_t s0 = (uint32_t)((pa & pmask) >> 11);
+    uint32_t s1 = (uint32_t)(((pa + (uint64_t)(ninsns ? ninsns : 1u) * 4u - 1u) & pmask) >> 11);
+    uint64_t out_extra = extra_submask & ~(0xffull << (s0 * 8u));
+    if (s0 == s1 && !out_extra) {
+        *straddle_mask = 0;
+        return (uint8_t)s0;
+    }
+    uint8_t sm = 0;
+    for (uint32_t s = s0; s <= s1; s++) sm |= (uint8_t)(1u << s);
+    for (uint32_t s = 0; s < 8u; s++)
+        if (extra_submask & (0xffull << (s * 8u))) sm |= (uint8_t)(1u << s);
+    *straddle_mask = sm;
+    return 8u;
 }
 
 static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, const uint32_t *code, uint32_t avail) {
@@ -415,12 +435,11 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     uint32_t j = (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
     __typeof__(cpu->pc_state->jc[0]) *jc = cpu->pc_state->jc;
     HvBlock *c = jc[j].va == va ? jc[j].b : NULL;
-    if (c && c->pa == pa && c->flags == flags && c->ram->page_gen[c->pg] == c->gen) return c;
+    if (c && c->pa == pa && c->flags == flags && hv_block_is_live(c)) return c;
     uint32_t h = hash_of(va, pa, flags);
     HvRam *ram = hv_ram_lookup(m, pa);
     uint64_t pg = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
-    uint32_t gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
-    HvBlock *b = find(m, h, va, pa, flags, gen);
+    HvBlock *b = hv_block_find_live(m, h, va, pa, flags);
     if (b) {
         if (m->jit.seg_words && cpu->pc_state) cpu->pc_state->seg_hits[hv_jit_seg_of(m, b->code)]++;
         jc[j].va = va, jc[j].b = b;
@@ -453,9 +472,14 @@ retry_translate:
         hv_window_protect(cpu, ram->host + (pg << HV_TLB_PAGE_BITS));
     }
     uint32_t wseq = __atomic_load_n(&ram->write_seq[pg], __ATOMIC_ACQUIRE);
-    gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
+    uint32_t pgen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
+    uint32_t sgen[8];
+    for (uint32_t si = 0; si < 8u; si++) sgen[si] = __atomic_load_n(&ram->sub_gen[(pg << 3) | si], __ATOMIC_ACQUIRE);
+    uint32_t s0 = (uint32_t)((pa & ((1u << HV_TLB_PAGE_BITS) - 1u)) >> 11);
+    uint32_t tgen = sgen[s0] ^ (pgen * 2654435761u);
     /* Translate without the lock, into this thread's buffer... */
-    HvBlock nb = {.va = va, .pa = pa, .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_ACQUIRE)};
+    HvBlock nb = {.va = va, .pa = pa, .flags = flags, .maker = (uint8_t)(cpu->index + 1), .sub_idx = (uint8_t)s0,
+                  .gen = sgen[s0], .ram = ram, .pg = pg, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_ACQUIRE)};
     uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
     uint8_t phase0 = cpu->pc_state ? cpu->pc_state->phase : 0;
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_TRANSLATE, __ATOMIC_RELAXED);
@@ -464,7 +488,7 @@ retry_translate:
        clone and place the whole reachable subgraph (up to HV_TPL_BATCH_MAX blocks) with
        pre-chained internal edges, one hv_jit_finish2, and one tr_mu publish. */
     HvTplBatch batch;
-    if (hv_tpl_plan_batch(m, va, pa, flags, gen, &batch) && batch.n >= 2) {
+    if (hv_tpl_plan_batch(m, va, pa, flags, tgen, &batch) && batch.n >= 2) {
         size_t used0_b = m->jit.used;
         if (hv_translate_batch_reserve(m, &batch) != 0) {
             if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, phase0, __ATOMIC_RELAXED);
@@ -473,15 +497,21 @@ retry_translate:
             goto evict;
         }
         HvBlock bblocks[HV_TPL_BATCH_MAX];
+        uint8_t bstraddle[HV_TPL_BATCH_MAX];
         uint8_t valid[HV_TPL_BATCH_MAX];
         uint64_t valid_va[HV_TPL_BATCH_MAX];
         uint32_t *valid_code[HV_TPL_BATCH_MAX];
         uint32_t nvalid = 0, total_insns = 0;
         memset(valid, 0, sizeof valid);
+        memset(bstraddle, 0, sizeof bstraddle);
         /* Place reverse BFS order so forward same-page edges pre-chain directly before hv_jit_write. */
         for (int k = (int)batch.n - 1; k >= 0; k--) {
-            HvBlock bk = {.va = batch.va[k], .pa = batch.pa[k], .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .jit_gen = nb.jit_gen};
+            uint32_t ks0 = (uint32_t)((batch.pa[k] & ((1u << HV_TLB_PAGE_BITS) - 1u)) >> 11);
+            HvBlock bk = {.va = batch.va[k], .pa = batch.pa[k], .flags = flags, .maker = (uint8_t)(cpu->index + 1),
+                          .sub_idx = (uint8_t)ks0, .gen = sgen[ks0], .ram = ram, .pg = pg, .jit_gen = nb.jit_gen};
             if (!hv_tpl_try_clone_fit(m, &bk, batch.nhot[k], batch.ncold[k])) continue;
+            bk.sub_idx = block_sub_info(bk.pa, bk.ninsns, batch.extra_submask[k], &bstraddle[k]);
+            bk.gen = bk.sub_idx < 8u ? sgen[bk.sub_idx] : pgen;
             hv_translate_batch_place_one(m, &bk, batch.dst[k], batch.cold[k], valid_va, valid_code, nvalid);
             bblocks[k] = bk;
             valid[k] = 1;
@@ -494,7 +524,7 @@ retry_translate:
             hv_translate_batch_finish(m, &batch);
             if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, phase0, __ATOMIC_RELAXED);
             tr_lock(m);
-            b = find_and_prune(m, h, va, pa, flags, gen);
+            b = find_and_prune(m, h, va, pa, flags);
             if (b) {
                 hv_translate_batch_discard_slots(m);
                 pthread_mutex_unlock(&m->tr_mu);
@@ -506,6 +536,10 @@ retry_translate:
                 goto flush;
             }
             uint64_t smask = 0;
+            uint8_t all_straddle = 0;
+            int gens_ok = (__atomic_load_n(&ram->write_seq[pg], __ATOMIC_SEQ_CST) == wseq &&
+                           __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) == pgen &&
+                           __atomic_load_n(&ram->code_pages[pg], __ATOMIC_SEQ_CST));
             for (uint32_t k = 0; k < batch.n; k++) {
                 if (!valid[k]) continue;
                 uint32_t lo = (uint32_t)((bblocks[k].pa & ((1u << HV_TLB_PAGE_BITS) - 1)) >> 8);
@@ -513,16 +547,20 @@ retry_translate:
                 uint64_t bm = ~0ull << lo;
                 if (hi < 63) bm &= (1ull << (hi + 1)) - 1;
                 smask |= bm | batch.extra_submask[k];
+                all_straddle |= bstraddle[k];
+                if (bblocks[k].sub_idx < 8u && __atomic_load_n(&ram->sub_gen[(pg << 3) | bblocks[k].sub_idx], __ATOMIC_SEQ_CST) != bblocks[k].gen)
+                    gens_ok = 0;
             }
             if ((__atomic_load_n(&ram->code_sub[pg], __ATOMIC_ACQUIRE) & smask) != smask)
                 __atomic_fetch_or(&ram->code_sub[pg], smask, __ATOMIC_SEQ_CST);
-            if (__atomic_load_n(&ram->write_seq[pg], __ATOMIC_SEQ_CST) != wseq ||
-                __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) != gen ||
+            if (!gens_ok || __atomic_load_n(&ram->write_seq[pg], __ATOMIC_SEQ_CST) != wseq ||
+                __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) != pgen ||
                 !__atomic_load_n(&ram->code_pages[pg], __ATOMIC_SEQ_CST)) {
                 hv_translate_batch_discard_slots(m);
                 pthread_mutex_unlock(&m->tr_mu);
                 goto retry_translate;
             }
+            if (all_straddle) ram->straddle_sub[pg] |= all_straddle;
             uint32_t seg = batch.seg;
             uint32_t tc = m->seg_chunk_tail[seg];
             if ((tc == ~0u || m->chunk_len[tc] + nvalid > m->block_chunk) && m->free_chunk_head == ~0u) {
@@ -539,7 +577,7 @@ retry_translate:
             for (uint32_t k = 0; k < batch.n; k++) {
                 if (!valid[k]) continue;
                 uint32_t hk = k == 0 ? h : hash_of(bblocks[k].va, bblocks[k].pa, flags);
-                if (k > 0 && find_and_prune(m, hk, bblocks[k].va, bblocks[k].pa, flags, gen)) continue;
+                if (k > 0 && find_and_prune(m, hk, bblocks[k].va, bblocks[k].pa, flags)) continue;
                 HvBlock *pb = alloc_block_in_seg(m, seg);
                 *pb = bblocks[k];
                 pb->next = m->hash[hk];
@@ -549,10 +587,7 @@ retry_translate:
                 published++;
                 if (k == 0) b0 = pb;
             }
-            if (!(flags & HV_BLOCK_EL1)) {
-                uint32_t ub = (uint32_t)(va >> HV_TLB_PAGE_BITS) & 32767u;
-                __atomic_fetch_or(&m->uexec_bloom[ub >> 6], 1ull << (ub & 63u), __ATOMIC_RELAXED);
-            }
+            if (!(flags & HV_BLOCK_EL1)) hv_uexec_mark(m, va);
             m->stats.translations += published;
             if (m->stats_interval) {
                 m->stats.tpl_hits += published;
@@ -575,11 +610,15 @@ retry_translate:
         failed = hv_translate_emit(m, &nb, code, avail) != 0;
         if (!failed &&
             __atomic_load_n(&ram->write_seq[pg], __ATOMIC_SEQ_CST) == wseq &&
-            __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) == gen)
+            __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) == pgen &&
+            __atomic_load_n(&ram->sub_gen[(pg << 3) | s0], __ATOMIC_SEQ_CST) == sgen[s0])
             hv_tpl_record(m, &nb);
     }
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, phase0, __ATOMIC_RELAXED);
     if (failed) goto flush_unlocked;
+    uint8_t nb_straddle = 0;
+    nb.sub_idx = block_sub_info(pa, nb.ninsns, hv_translate_extra_submask(), &nb_straddle);
+    nb.gen = nb.sub_idx < 8u ? sgen[nb.sub_idx] : pgen;
     if (m->stats_interval) {
         if (cloned) m->stats.tpl_hits++;
         m->stats.translate_ticks += mach_absolute_time() - t0;
@@ -598,7 +637,7 @@ retry_translate:
     block_dump(&nb, code);
     /* ...then take the lock only to publish it. */
     tr_lock(m);
-    b = find_and_prune(m, h, va, pa, flags, gen); /* another CPU may have just made it; also unlink stale SMC blocks in bucket h */
+    b = find_and_prune(m, h, va, pa, flags); /* another CPU may have just made it; also unlink stale SMC blocks in bucket h */
     if (b) {
         hv_translate_discard_slots(m);
         pthread_mutex_unlock(&m->tr_mu);
@@ -617,13 +656,16 @@ retry_translate:
         smask |= hv_translate_extra_submask();
         if ((__atomic_load_n(&ram->code_sub[pg], __ATOMIC_ACQUIRE) & smask) != smask)
             __atomic_fetch_or(&ram->code_sub[pg], smask, __ATOMIC_SEQ_CST);
+        uint32_t cur_gen = nb.sub_idx < 8u ? __atomic_load_n(&ram->sub_gen[(pg << 3) | nb.sub_idx], __ATOMIC_SEQ_CST)
+                                           : __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&ram->write_seq[pg], __ATOMIC_SEQ_CST) != wseq ||
-            __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) != gen ||
+            cur_gen != nb.gen ||
             !__atomic_load_n(&ram->code_pages[pg], __ATOMIC_SEQ_CST)) {
             hv_translate_discard_slots(m);
             pthread_mutex_unlock(&m->tr_mu);
             goto retry_translate;
         }
+        if (nb_straddle) ram->straddle_sub[pg] |= nb_straddle;
     }
     uint32_t seg = hv_translate_placed_seg();
     uint32_t tc = m->seg_chunk_tail[seg];
@@ -651,10 +693,7 @@ retry_translate:
         seen_pa[ha >> 6] |= 1ull << (ha & 63);
         seen_vapa[hp >> 6] |= 1ull << (hp & 63);
     }
-    if (!(flags & HV_BLOCK_EL1)) {
-        uint32_t ub = (uint32_t)(va >> HV_TLB_PAGE_BITS) & 32767u;
-        __atomic_fetch_or(&m->uexec_bloom[ub >> 6], 1ull << (ub & 63u), __ATOMIC_RELAXED);
-    }
+    if (!(flags & HV_BLOCK_EL1)) hv_uexec_mark(m, va);
     m->nblocks++;
     ram->code_blocks[pg]++;
     b->next = m->hash[h];
@@ -1135,7 +1174,7 @@ static void print_stats(HvCpu *cpu, int force) {
                 uint64_t len = 0;
                 for (HvBlock *b = m->hash[h]; b; b = b->next) {
                     len++;
-                    if (b->ram->page_gen[b->pg] != b->gen) stale++;
+                    if (!hv_block_is_live(b)) stale++;
                 }
                 if (len) used++;
                 sumsq += len * len;
@@ -1147,7 +1186,7 @@ static void print_stats(HvCpu *cpu, int force) {
             int k = 0;
             for (HvBlock *b = m->hash[worst]; b && k < 6; b = b->next, k++)
                 fprintf(stderr, "    worst: va %llx pa %llx flags %x gen %u/%u\n", (unsigned long long)b->va,
-                        (unsigned long long)b->pa, b->flags, b->gen, b->ram->page_gen[b->pg]);
+                        (unsigned long long)b->pa, b->flags, b->gen, hv_ram_block_gen(b->ram, b->pg, b->sub_idx));
         }
         {
             double tw = RATE(words_inline) + RATE(words_ool) + RATE(words_pool) + 1e-9;
@@ -1328,16 +1367,17 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         if (host - (b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != xa) return;
     }
     tr_lock(m);
-    if (__atomic_load_n(&b->ram->page_gen[b->pg], __ATOMIC_ACQUIRE) != b->gen || m->slot_tseg[idx] || m->slots[idx] || (xa && m->slot_xpa[idx])) {
+    if (!hv_block_is_live(b) || m->slot_tseg[idx] || m->slots[idx] || m->slot_xpa[idx]) {
         pthread_mutex_unlock(&m->tr_mu);
         return;
     }
     uint32_t sseg = hv_jit_seg_of(m, site ? site : hv_slot_dec(m, m->slot_stub[idx]));
     uint32_t tseg = hv_jit_seg_of(m, b->code);
     if (tseg != sseg) hv_slot_tlist_insert(m, tseg, idx);
-    if (xa) {
-        m->slot_xpa[idx] = page_pa | 1;
-        hv_slot_xlist_insert(m, b->ram, b->pg, idx); /* on the target page's list (hv_invalidate_code) */
+    int cross_slice = !xa && !m->slot_cond[idx]; /* same-page cross-slice chain needs xhead tracking */
+    if (xa || cross_slice) {
+        m->slot_xpa[idx] = b->pa | 1;
+        hv_slot_xlist_insert(m, b->ram, b->pg, idx); /* on the target page's list (hv_invalidate_code_range) */
     }
     __atomic_store_n(slot, (uint64_t)(uintptr_t)b->code, __ATOMIC_RELEASE);
     /* And the stub's B, when the target is in its range: a direct branch, no load. */

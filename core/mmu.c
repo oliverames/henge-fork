@@ -1022,8 +1022,7 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
         if (kernel) {
             some = ti->tag == hv_exec_key(page | 1ull, ti->addend);
         } else {
-            uint32_t ub = (uint32_t)(page >> HV_TLB_PAGE_BITS) & 32767u;
-            some = !m || ((__atomic_load_n(&m->uexec_bloom[ub >> 6], __ATOMIC_RELAXED) >> (ub & 63u)) & 1u) != 0;
+            some = hv_uexec_may_have_page(m, page);
         }
         if (some) {
             if (kernel) {
@@ -1694,22 +1693,22 @@ static int tlbi_drop_remote_range_leaf_impl(HvCpu *target, uint64_t va, uint64_t
         uint64_t first = va_m >> HV_TLB_PAGE_BITS, last = (va_m + len - 1) >> HV_TLB_PAGE_BITS;
         uint64_t c0 = va_m >> 25, c1 = (va_m + len - 1) >> 25;
         int wide = c1 - c0 >= 255;
-        /* Check uexec_bloom word-by-word so data-only ranges skip invalidating RAS/PIC (ret_salt). */
-        int has_uexec = !m || npages >= 32768;
+        /* Check coarse 32 MB uexec_32m_bloom first, then 256K-bit uexec_bloom, so data-only ranges skip ret_salt. */
+        int has_uexec = !m || npages >= 262144;
         if (!has_uexec) {
-            uint64_t pg = first;
-            while (pg <= last) {
-                uint32_t ub = (uint32_t)(pg & 32767u);
-                uint32_t bit = ub & 63u;
-                uint64_t rem = last - pg + 1;
-                uint32_t take = 64u - bit;
-                if (rem < take) take = (uint32_t)rem;
-                uint64_t mask = take == 64u ? ~0ull : (((1ull << take) - 1ull) << bit);
-                if (__atomic_load_n(&m->uexec_bloom[ub >> 6], __ATOMIC_RELAXED) & mask) {
-                    has_uexec = 1;
-                    break;
+            for (uint64_t c = c0; c <= c1 && !has_uexec; c++) {
+                uint32_t cb = hv_uexec_chunk_bit(c << 25);
+                if (!((__atomic_load_n(&m->uexec_32m_bloom[cb >> 6], __ATOMIC_RELAXED) >> (cb & 63u)) & 1u))
+                    continue;
+                uint64_t a = (c << 11) > first ? (c << 11) : first;
+                uint64_t b = (((c + 1) << 11) - 1) < last ? (((c + 1) << 11) - 1) : last;
+                for (uint64_t pg = a; pg <= b; pg++) {
+                    uint32_t pb = hv_uexec_page_bit(pg << HV_TLB_PAGE_BITS);
+                    if ((__atomic_load_n(&m->uexec_bloom[pb >> 6], __ATOMIC_RELAXED) >> (pb & 63u)) & 1u) {
+                        has_uexec = 1;
+                        break;
+                    }
                 }
-                pg += take;
             }
         }
         if (has_uexec) {
@@ -2378,11 +2377,13 @@ static int ijc_note_page(const HvBlock *b) {
     uint64_t pg = (b->pa - r->pa) >> HV_TLB_PAGE_BITS, v = (b->va & ~(uint64_t)PAGE_MASK) | 2;
     uint64_t *slot = &r->ijc_va[pg];
     uint64_t old = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-    /* Already noted (v or ~0): acquire-load page_gen without a store-load SEQ_CST fence. */
-    if (old == v || old == ~0ull) return __atomic_load_n(&r->page_gen[pg], __ATOMIC_ACQUIRE) == b->gen;
+    /* Already noted (v or ~0): acquire-load block's slice/page gen without a store-load SEQ_CST fence. */
+    if (old == v || old == ~0ull) return hv_block_is_live(b);
     while (old != v && old != ~0ull)
         if (__atomic_compare_exchange_n(slot, &old, old ? ~0ull : v, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) break;
-    return __atomic_load_n(&r->page_gen[pg], __ATOMIC_SEQ_CST) == b->gen;
+    uint32_t cur = b->sub_idx < 8u ? __atomic_load_n(&r->sub_gen[(pg << 3) | b->sub_idx], __ATOMIC_SEQ_CST)
+                                   : __atomic_load_n(&r->page_gen[pg], __ATOMIC_SEQ_CST);
+    return cur == b->gen;
 }
 
 void hv_ijc_drop_code_page(HvCpu *cpu, uint64_t v) {
@@ -3229,12 +3230,11 @@ static HvBlock *ijc_resolve_block(HvCpu *cpu, uint64_t va, uint32_t flags) {
     HvRam *ram = ram_of_host(m, host);
     if (!ram) return NULL;
     uint64_t pa = ram->pa + (uint64_t)(host - ram->host);
-    uint32_t gen = __atomic_load_n(&ram->page_gen[(pa - ram->pa) >> HV_TLB_PAGE_BITS], __ATOMIC_ACQUIRE);
     /* This CPU's small cache in front of the block hash first (as the dispatcher's lookup). */
     uint32_t j = (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
     HvBlock *b = pcs->jc[j].va == va ? pcs->jc[j].b : NULL;
-    if (!(b && b->pa == pa && b->flags == flags && b->gen == gen)) {
-        b = hv_block_find(m, hv_block_hash(va, pa, flags), va, pa, flags, gen);
+    if (!(b && b->pa == pa && b->flags == flags && hv_block_is_live(b))) {
+        b = hv_block_find_live(m, hv_block_hash(va, pa, flags), va, pa, flags);
         if (!b) FAIL(3);
 #undef FAIL
         if (m->jit.seg_words) pcs->seg_hits[hv_jit_seg_of(m, b->code)]++;

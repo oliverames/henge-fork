@@ -495,6 +495,8 @@ void hv_machine_free(HvMachine *m) {
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages);
         free(m->ram[i].page_gen);
+        free(m->ram[i].sub_gen);
+        free(m->ram[i].straddle_sub);
         free(m->ram[i].code_sub);
         free(m->ram[i].code_blocks);
         free(m->ram[i].write_seq);
@@ -565,6 +567,8 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
     r->code_pages = calloc((size_t)1 << r->pages_log2, 1);
     if (!m->main_ram || size > m->main_ram->size) m->main_ram = r;
     r->page_gen = calloc(pages, sizeof *r->page_gen);
+    r->sub_gen = calloc(pages * 8u, sizeof *r->sub_gen);
+    r->straddle_sub = calloc(pages, sizeof *r->straddle_sub);
     r->code_sub = calloc(pages, sizeof *r->code_sub);
     r->code_blocks = calloc(pages, sizeof *r->code_blocks);
     r->write_seq = calloc(pages, sizeof *r->write_seq);
@@ -572,7 +576,7 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
     r->npages = pages;
     r->ijc_va = calloc(pages, sizeof *r->ijc_va);
     r->xhead = calloc(pages, sizeof *r->xhead);
-    return r->code_pages && r->page_gen && r->code_sub && r->code_blocks && r->write_seq && r->wr_slot && r->ijc_va && r->xhead ? 0 : -1;
+    return r->code_pages && r->page_gen && r->sub_gen && r->straddle_sub && r->code_sub && r->code_blocks && r->write_seq && r->wr_slot && r->ijc_va && r->xhead ? 0 : -1;
 }
 
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
@@ -637,7 +641,7 @@ static inline uint64_t code_sub_mask(uint64_t off, uint64_t len) {
     return mask;
 }
 
-void hv_invalidate_code(HvMachine *m, uint64_t pa) {
+static void invalidate_code_impl(HvMachine *m, uint64_t pa, int slice) {
     HvRam *r = hv_ram_lookup(m, pa);
     if (!r) return;
     uint64_t pg = (pa - r->pa) >> HV_TLB_PAGE_BITS;
@@ -650,11 +654,23 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
         pthread_mutex_unlock(&m->tr_mu);
         return;
     }
-    __atomic_store_n(&r->code_pages[pg], 0, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&r->code_sub[pg], 0, __ATOMIC_SEQ_CST);
-    r->code_blocks[pg] = 0;
-    __atomic_add_fetch(&r->write_seq[pg], 1, __ATOMIC_SEQ_CST);
-    __atomic_add_fetch(&r->page_gen[pg], 1, __ATOMIC_SEQ_CST);
+    int partial = (slice >= 0 && slice < 8 && !(r->straddle_sub[pg] & (1u << slice)));
+    if (partial) {
+        uint64_t keep_mask = ~(0xffull << (slice * 8));
+        uint64_t rem = __atomic_fetch_and(&r->code_sub[pg], keep_mask, __ATOMIC_SEQ_CST) & keep_mask;
+        if (!rem) __atomic_store_n(&r->code_pages[pg], 0, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&r->write_seq[pg], 1, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&r->sub_gen[(pg << 3) | (uint64_t)slice], 1, __ATOMIC_SEQ_CST);
+    } else {
+        __atomic_store_n(&r->code_pages[pg], 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&r->code_sub[pg], 0, __ATOMIC_SEQ_CST);
+        r->straddle_sub[pg] = 0;
+        r->code_blocks[pg] = 0;
+        __atomic_add_fetch(&r->write_seq[pg], 1, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&r->page_gen[pg], 1, __ATOMIC_SEQ_CST);
+        for (uint64_t s = 0; s < 8; s++)
+            __atomic_add_fetch(&r->sub_gen[(pg << 3) | s], 1, __ATOMIC_SEQ_CST);
+    }
     m->stats.flush_smc++;
     if (hv_smc_counts && pg < hv_smc_pages) {
         hv_smc_counts[pg]++;
@@ -663,18 +679,19 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
         if (hv_self) hv_smc_cpu++;
         else hv_smc_dma++;
     }
-    /* Exits from other pages chained into the stale blocks go back to their stub
-       (whose next chain finds the new translation). Batch icache invalidation
-       outside the per-exit loop instead of one DSB+ISB per exit. */
+    /* Exits chained into the stale blocks go back to their stub (whose next chain finds the
+       new translation). On a single-slice SMC, leave chains targeting the other 7 slices intact. */
     uint32_t *sites_stack[64];
     uint32_t **sites = sites_stack;
     size_t nsites = 0, sites_cap = 64;
     for (uint32_t k = r->xhead[pg]; k;) {
         uint32_t idx = k - 1;
-        k = m->slot_xnext[idx];
-        m->slot_xnext[idx] = 0;
-        m->slot_xprev[idx] = 0;
-        m->slot_xpa[idx] = 0;
+        uint32_t next_k = m->slot_xnext[idx];
+        if (partial && (int)((m->slot_xpa[idx] >> 11) & 7u) != slice) {
+            k = next_k;
+            continue;
+        }
+        hv_slot_xlist_unlink(m, idx);
         if (m->slot_tseg[idx]) hv_slot_tlist_unlink(m, idx);
         __atomic_store_n(&m->slots[idx], 0, __ATOMIC_RELEASE);
         uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
@@ -694,9 +711,9 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
             }
             sites[nsites++] = site;
         }
-        m->nxchained--;
+        k = next_k;
     }
-    r->xhead[pg] = 0;
+    if (!partial) r->xhead[pg] = 0;
     if (nsites) hv_jit_finish_words(&m->jit, sites, nsites);
     if (sites != sites_stack) free(sites);
     pthread_mutex_unlock(&m->tr_mu);
@@ -736,6 +753,20 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
         if (hv_self) hv_cpu_kick(hv_self);
         else hv_machine_kick_all(m);
     }
+}
+
+void hv_invalidate_code(HvMachine *m, uint64_t pa) {
+    invalidate_code_impl(m, pa, -1);
+}
+
+void hv_invalidate_code_range(HvMachine *m, uint64_t pa, uint64_t len) {
+    if (!len) {
+        invalidate_code_impl(m, pa, -1);
+        return;
+    }
+    uint32_t s0 = (uint32_t)((pa & ((1u << HV_TLB_PAGE_BITS) - 1u)) >> 11);
+    uint32_t s1 = (uint32_t)(((pa + len - 1u) & ((1u << HV_TLB_PAGE_BITS) - 1u)) >> 11);
+    invalidate_code_impl(m, pa, s0 == s1 ? (int)s0 : -1);
 }
 
 void hv_dma_written(HvMachine *m, uint64_t pa, uint64_t len) {
@@ -827,7 +858,7 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
             uint64_t smask = code_sub_mask(seg_lo, seg_len);
             __atomic_add_fetch(&r->write_seq[pg], 1, __ATOMIC_SEQ_CST);
             if (__atomic_load_n(&r->code_sub[pg], __ATOMIC_SEQ_CST) & smask)
-                hv_invalidate_code(m, r->pa + pg_lo); /* overlaps a 256-byte chunk holding translated code */
+                hv_invalidate_code_range(m, r->pa + seg_lo, seg_len); /* overlaps a 256-byte chunk holding translated code */
         }
         return 0;
     }

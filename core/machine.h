@@ -15,7 +15,9 @@ typedef struct HvRam {
     int readonly;
     uint8_t *code_pages; /* one byte per 16 KB page: a translated block came from here (2^pages_log2 of them) */
     uint32_t pages_log2;
-    uint32_t *page_gen;  /* per page: bumped to invalidate the blocks translated from it */
+    uint32_t *page_gen;  /* per page: bumped to invalidate straddling or full-page blocks */
+    uint32_t *sub_gen;   /* per 2 KB slice (8 per 16 KB page): bumped for single-slice SMC without invalidating the other 7 slices */
+    uint8_t *straddle_sub; /* per 16 KB page: 8-bit mask of slices overlapped by a multi-slice block (sub_idx == 8) */
     uint64_t *code_sub;  /* per 16 KB page: 64-bit bitmap of 256-byte chunks holding translated blocks */
     uint32_t *code_blocks; /* per 16 KB page: live translated blocks in cache; dropping to 0 unprotects recycled pages */
     uint32_t *write_seq; /* per 16 KB page: bumped by writes to code pages to synchronize with code_sub */
@@ -42,8 +44,9 @@ typedef struct HvMmio {
 typedef struct HvBlock {
     uint64_t va, pa;
     uint16_t flags;      /* HV_BLOCK_* state the translation depends on */
-    uint16_t maker;      /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
-    uint32_t gen;        /* page_gen of its page when translated */
+    uint8_t maker;       /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
+    uint8_t sub_idx;     /* 2 KB slice index (0..7) for sub_gen, or 8 for multi-slice (checks page_gen) */
+    uint32_t gen;        /* sub_gen[(pg<<3)|sub_idx] if sub_idx<8, else page_gen[pg] when translated */
     uint32_t ninsns;
     uint32_t jit_gen;    /* full flushes when it was made */
     struct HvRam *ram;   /* where its page lives, for a quick staleness check */
@@ -147,7 +150,8 @@ typedef struct HvStats {
 } HvStats;
 
 #define HV_MAX_CPUS 8
-_Static_assert(HV_MAX_CPUS <= UINT16_MAX, "HvBlock.maker width");
+_Static_assert(HV_MAX_CPUS <= UINT8_MAX, "HvBlock.maker width");
+_Static_assert(sizeof(HvBlock) == 64, "HvBlock must stay 64 bytes (1 cache line)");
 #define HV_WRITE_BLOOM_BITS 32768u /* 4 KB per-CPU L1d-hot bloom filter of RAM pages mapped writable */
 #define HV_WRITE_BLOOM_WORDS (HV_WRITE_BLOOM_BITS / 64u)
 
@@ -386,20 +390,67 @@ typedef struct HvMachine {
        count (days of uptime) macOS 12 took the user as idle for that long and put itself to sleep while
        still starting up: its window server never drew. */
     uint64_t cntvoff;
-    uint64_t uexec_bloom[512]; /* 32K-bit bloom of user code pages translated since last full flush */
+    /* Two-level bloom filter of user code pages translated since last full flush:
+       32 MB coarse bloom (4096 bits, ~1.7% occupancy on macOS) skips 98%+ of data-page TLBIs
+       before touching the 256K-bit page bloom (32 KB, mixed VA hash), avoiding ret_salt thrashing. */
+    uint64_t uexec_32m_bloom[64];
+    uint64_t uexec_bloom[4096];
 } HvMachine;
+
+static inline uint32_t hv_uexec_chunk_bit(uint64_t va) {
+    return (uint32_t)(((va >> 25) * 0x9e3779b97f4a7c15ull) >> 52) & 4095u;
+}
+
+static inline uint32_t hv_uexec_page_bit(uint64_t va) {
+    return (uint32_t)(((va >> HV_TLB_PAGE_BITS) ^ (va >> 29)) & 262143u);
+}
+
+static inline void hv_uexec_mark(HvMachine *m, uint64_t va) {
+    uint32_t cb = hv_uexec_chunk_bit(va);
+    uint32_t pb = hv_uexec_page_bit(va);
+    __atomic_fetch_or(&m->uexec_32m_bloom[cb >> 6], 1ull << (cb & 63u), __ATOMIC_RELAXED);
+    __atomic_fetch_or(&m->uexec_bloom[pb >> 6], 1ull << (pb & 63u), __ATOMIC_RELAXED);
+}
+
+static inline int hv_uexec_may_have_page(const HvMachine *m, uint64_t page) {
+    if (!m) return 1;
+    uint32_t cb = hv_uexec_chunk_bit(page);
+    if (!((__atomic_load_n(&m->uexec_32m_bloom[cb >> 6], __ATOMIC_RELAXED) >> (cb & 63u)) & 1u)) return 0;
+    uint32_t pb = hv_uexec_page_bit(page);
+    return ((__atomic_load_n(&m->uexec_bloom[pb >> 6], __ATOMIC_RELAXED) >> (pb & 63u)) & 1u) != 0;
+}
 
 static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
     uint64_t h = (va >> 2) ^ (pa >> 2) * 0x9e3779b97f4a7c15ull ^ flags;
     return (uint32_t)(h ^ (h >> 29)) & (HV_BLOCK_HASH - 1);
 }
 
+static inline uint32_t hv_ram_block_gen(const HvRam *r, uint64_t pg, uint8_t sub_idx) {
+    return sub_idx < 8u ? __atomic_load_n(&r->sub_gen[(pg << 3) | sub_idx], __ATOMIC_ACQUIRE)
+                        : __atomic_load_n(&r->page_gen[pg], __ATOMIC_ACQUIRE);
+}
+
+static inline uint32_t hv_ram_tpl_gen(const HvRam *r, uint64_t pg, uint64_t pa) {
+    uint32_t s = (uint32_t)((pa & ((1u << HV_TLB_PAGE_BITS) - 1u)) >> 11);
+    return __atomic_load_n(&r->sub_gen[(pg << 3) | s], __ATOMIC_ACQUIRE) ^
+           (__atomic_load_n(&r->page_gen[pg], __ATOMIC_ACQUIRE) * 2654435761u);
+}
+
+static inline int hv_block_is_live(const HvBlock *b) {
+    return !b->ram || hv_ram_block_gen(b->ram, b->pg, b->sub_idx) == b->gen;
+}
+
 /* Lock-free: blocks are added (release store) and stale entries may be bypassed (release store, without
    mutating the bypassed block's next pointer); HvBlock storage is only reclaimed during STW eviction/flush. */
-static inline HvBlock *hv_block_find(HvMachine *m, uint32_t h, uint64_t va, uint64_t pa, uint32_t flags, uint32_t gen) {
+static inline HvBlock *hv_block_find_live(HvMachine *m, uint32_t h, uint64_t va, uint64_t pa, uint32_t flags) {
     for (HvBlock *b = __atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE); b; b = __atomic_load_n(&b->next, __ATOMIC_ACQUIRE))
-        if (b->va == va && b->pa == pa && b->flags == flags && b->gen == gen) return b;
+        if (b->va == va && b->pa == pa && b->flags == flags && hv_block_is_live(b)) return b;
     return NULL;
+}
+
+static inline HvBlock *hv_block_find(HvMachine *m, uint32_t h, uint64_t va, uint64_t pa, uint32_t flags, uint32_t gen) {
+    (void)gen;
+    return hv_block_find_live(m, h, va, pa, flags);
 }
 
 int hv_machine_init(HvMachine *m, size_t jit_bytes);
@@ -489,6 +540,8 @@ static inline void hv_slot_trash_push(HvMachine *m, uint32_t idx) {
 
 /* Drop the translations made from the RAM page holding pa (it was written, or the guest invalidated it). */
 void hv_invalidate_code(HvMachine *m, uint64_t pa);
+/* Drop only the 2 KB slice(s) overlapping [pa, pa + len) when no straddling block covers them. */
+void hv_invalidate_code_range(HvMachine *m, uint64_t pa, uint64_t len);
 void hv_ret_clear(HvCpu *cpu);
 int hv_ic_ivau_drops(void);
 /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
