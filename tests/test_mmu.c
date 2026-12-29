@@ -1,12 +1,15 @@
 // Stage 1 walker: granules, block sizes, TTBR0/TTBR1, TBI, permissions and
 // fault codes, checked directly against hv_mmu_walk.
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "dispatch.h"
 #include "machine.h"
 #include "mmu.h"
 #include "sysreg.h"
+#include "window.h"
 
 #define PT_PA 0x80000000ull
 #define PT_SIZE (1u << 21)
@@ -61,6 +64,13 @@ static void expect(const char *what, HvCpu *cpu, uint64_t va, HvAccess acc, int 
                (unsigned long long)w.pa, w.fsc, (unsigned long long)want_pa, want_fsc);
         failures++;
     }
+}
+
+static HvMachine *win2_sig_m;
+static void win2_sig_handler(int sig, siginfo_t *info, void *ctx) {
+    if (hv_window_signal(win2_sig_m, info, ctx)) return;
+    signal(sig, SIG_DFL);
+    raise(sig);
 }
 
 int main(void) {
@@ -1176,6 +1186,232 @@ int main(void) {
 
         m.stats_interval = 0;
         hv_knob[HV_K_WALKCACHE] = saved_wc;
+    }
+
+    /* Wave 64: dynamic sliding secondary EL0 heap window (HV_WIN2) — latching on >=64 GB UXN=1
+       pages, ungrouped + grouped JIT execution, UXN=0 exclusion, TLBI range drop, and TTBR0 switch. */
+    {
+        int saved_win = hv_knob[HV_K_EL0WINDOW], saved_w2 = hv_knob[HV_K_WIN2];
+        int saved_grp = hv_knob[HV_K_GROUPS], saved_cmp = hv_knob[HV_K_COMPACT];
+        static HvMachine wm;
+        static HvCpu wcpu;
+        if (hv_machine_init(&wm, 4 << 20) != 0) {
+            printf("  FAIL win2: hv_machine_init failed\n");
+            failures++;
+        } else {
+            hv_knob[HV_K_EL0WINDOW] = 8;
+            hv_knob[HV_K_WIN2] = 32;
+            hv_knob[HV_K_GROUPS] = 1;
+            hv_knob[HV_K_COMPACT] = 1;
+            if (hv_window_reserve(&wm, 1) != 0 || hv_window_win2_shift() != 32) {
+                printf("  FAIL win2: hv_window_reserve did not enable win2\n");
+                failures++;
+            } else {
+                uint8_t *wmem = aligned_alloc(16384, PT_SIZE);
+                uint8_t *saved_pt = pt;
+                uint64_t saved_pt_next = pt_next;
+                pt = wmem;
+                pt_next = 0;
+                memset(wmem, 0, PT_SIZE);
+                hv_machine_add_ram(&wm, PT_PA, PT_SIZE, wmem, 0);
+                hv_cpu_reset(&wcpu, &wm);
+
+                /* Reserve code + data pages inside PT_PA after page tables (offset 1 MB). */
+                uint64_t code_pa = PT_PA + (1u << 20);
+                uint64_t data_pa = PT_PA + (1u << 20) + 0x4000;
+                uint64_t exec_pa = PT_PA + (1u << 20) + 0x40000;
+                uint64_t r0 = alloc_table();
+                uint64_t r0_other = alloc_table();
+                uint64_t code_va = 0x100000000ull; /* 4 GB: primary window */
+                uint64_t hi_base = 0x7000000000ull; /* 448 GB: XNU xzone/libpas region */
+                uint64_t exec_va = hi_base + 0x40000ull;
+                map(r0, 14, 48, code_va, 3, code_pa | PAGE | AF | AP(1), 0);
+                for (uint32_t i = 0; i < 10; i++)
+                    map(r0, 14, 48, hi_base + (uint64_t)i * 0x4000ull, 3, (data_pa + (uint64_t)i * 0x4000ull) | PAGE | AF | AP(1) | UXN, 0);
+                /* Executable (UXN=0) RW page inside the same 4 GB win2 bucket: must NEVER map into win2. */
+                map(r0, 14, 48, exec_va, 3, exec_pa | PAGE | AF | AP(1), 0);
+
+                /* EL0 test sequence: ungrouped STR/LDR on [x0], grouped STR/STR/LDR/LDR on [x1]. */
+                uint32_t prog[] = {
+                    0xf9000002u, /* str x2, [x0] */
+                    0xf9400003u, /* ldr x3, [x0] */
+                    0xf9000022u, /* str x2, [x1, #0] */
+                    0xf9000424u, /* str x4, [x1, #8] */
+                    0xf9400025u, /* ldr x5, [x1, #0] */
+                    0xf9400426u, /* ldr x6, [x1, #8] */
+                    0xd503201fu, /* nop (stop_pc) */
+                };
+                memcpy(wmem + (code_pa - PT_PA), prog, sizeof prog);
+
+                uint64_t tt_a = (7ull << 48) | r0;
+                uint64_t tt_b = (8ull << 48) | r0_other;
+                wcpu.sctlr_el1 |= 1;
+                wcpu.mair_el1 = 0x00ff;
+                wcpu.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32;
+                wcpu.ttbr0_el1 = tt_a;
+                hv_window_switch(&wcpu, 0, tt_a, 1, 0, 0, NULL, 0);
+                wm.stats_interval = 1;
+
+                /* Trigger 8 UXN=1 refills in hi_base's 4 GB bucket -> win2 latches. */
+                for (uint32_t i = 0; i < 8; i++)
+                    hv_tlb_refill(&wcpu, hi_base + (uint64_t)i * 0x4000ull, (1u << 9) | (0u << 1) | (7u << 3) | 1u);
+                checks += 3;
+                if (wcpu.win2_tag != (hi_base >> 32) || wcpu.win2_base == 0) {
+                    printf("  FAIL win2 did not latch after 8 hi refills: tag=%llx base=%llx\n",
+                           (unsigned long long)wcpu.win2_tag, (unsigned long long)wcpu.win2_base);
+                    failures++;
+                }
+                if (wm.stats.win2_latches != 1) {
+                    printf("  FAIL win2_latches=%llu want 1\n", (unsigned long long)wm.stats.win2_latches);
+                    failures++;
+                }
+
+                struct sigaction sa = {.sa_sigaction = win2_sig_handler, .sa_flags = SA_SIGINFO};
+                struct sigaction old_bus, old_segv;
+                win2_sig_m = &wm;
+                sigaction(SIGBUS, &sa, &old_bus);
+                sigaction(SIGSEGV, &sa, &old_segv);
+
+                /* Run EL0 JIT code on UXN=1 pages (ungrouped x0 + grouped x1) -> must fault into win2. */
+                wm.stop_pc = code_va + 6 * 4;
+                wcpu.el = 0;
+                wcpu.pc = code_va;
+                wcpu.x[0] = hi_base;
+                wcpu.x[1] = hi_base + 0x4000ull;
+                wcpu.x[2] = 0x1122334455667788ull;
+                wcpu.x[4] = 0xaabbccddeeff0011ull;
+                hv_run(&wcpu);
+                uint64_t w2m_after_data = wm.stats.win2_maps;
+                checks += 3;
+                if (wcpu.x[3] != wcpu.x[2] || wcpu.x[5] != wcpu.x[2] || wcpu.x[6] != wcpu.x[4]) {
+                    printf("  FAIL win2 JIT read/write mismatch: x3=%llx x5=%llx x6=%llx\n",
+                           (unsigned long long)wcpu.x[3], (unsigned long long)wcpu.x[5], (unsigned long long)wcpu.x[6]);
+                    failures++;
+                }
+                if (w2m_after_data == 0) {
+                    printf("  FAIL win2 did not map UXN=1 data pages via signal handler\n");
+                    failures++;
+                }
+                /* Verify hv_window_try_drop_fast sees the mapped win2 page and drop_range_asid removes it. */
+                if (hv_window_try_drop_fast(&wcpu, hi_base, 16384, 7) != 0) {
+                    printf("  FAIL hv_window_try_drop_fast missed mapped win2 page\n");
+                    failures++;
+                }
+                hv_window_drop_range_asid(&wcpu, hi_base, 16384, 7);
+                checks++;
+                if (hv_window_try_drop_fast(&wcpu, hi_base, 16384, 7) != 1) {
+                    printf("  FAIL hv_window_drop_range_asid left win2 page mapped\n");
+                    failures++;
+                }
+
+                /* Executable (UXN=0) page in the same win2 bucket must NOT map into win2 (falls back to SW TLB). */
+                wcpu.pc = code_va;
+                wcpu.x[0] = exec_va;
+                wcpu.x[1] = exec_va + 0x10ull;
+                wcpu.x[2] = 0xdeadbeefcafebabeull;
+                wcpu.x[4] = 0x0123456789abcdefull;
+                wcpu.x[3] = wcpu.x[5] = wcpu.x[6] = 0;
+                hv_run(&wcpu);
+                checks += 2;
+                if (wcpu.x[3] != wcpu.x[2] || wcpu.x[5] != wcpu.x[2] || wcpu.x[6] != wcpu.x[4]) {
+                    printf("  FAIL win2 UXN=0 fallback read/write mismatch\n");
+                    failures++;
+                }
+                if (wm.stats.win2_maps != w2m_after_data) {
+                    printf("  FAIL win2 mapped an executable (UXN=0) page!\n");
+                    failures++;
+                }
+
+                /* Dummy TTBR0 clears cpu->win2_tag; switching back to tt_a restores it on pool hit. */
+                hv_window_switch_fast(&wcpu, 0, 0);
+                checks += 3;
+                if (wcpu.win2_tag != ~0ull || wcpu.win2_base != 0) {
+                    printf("  FAIL dummy TTBR0 left win2_tag=%llx live\n", (unsigned long long)wcpu.win2_tag);
+                    failures++;
+                }
+                hv_window_switch_fast(&wcpu, tt_a, 1);
+                if (wcpu.win2_tag != (hi_base >> 32) || wcpu.win2_base == 0) {
+                    printf("  FAIL pool hit did not restore win2_tag=%llx\n", (unsigned long long)wcpu.win2_tag);
+                    failures++;
+                }
+                /* Switching to unlatched process tt_b must clear cpu->win2_tag. */
+                hv_window_switch(&wcpu, tt_a, tt_b, 1, 0, 0, NULL, 0);
+                if (wcpu.win2_tag != ~0ull) {
+                    printf("  FAIL switch to fresh tt_b leaked win2_tag=%llx\n", (unsigned long long)wcpu.win2_tag);
+                    failures++;
+                }
+
+                /* Zero-NEON-save SIMD hv_fast_slow_mem: page-crossing STP/LDP Q and code-page non-code-chunk STR/LDR Q
+                   must complete without falling back to hv_mem_emulate (stat_slow_mem == 0) and preserve other Q regs. */
+                {
+                    hv_knob[HV_K_EL0WINDOW] = 0;
+                    hv_flush_blocks(&wm);
+                    uint64_t scode_pa = PT_PA + (1u << 20) + 0x80000ull;
+                    uint64_t sdata_pa = PT_PA + (1u << 20) + 0x84000ull; /* 2 contiguous pages */
+                    uint64_t scode_va = 0x200000000ull;
+                    uint64_t sdata_va = 0x200004000ull;
+                    map(r0, 14, 48, scode_va, 3, scode_pa | PAGE | AF | AP(1), 0);
+                    map(r0, 14, 48, sdata_va, 3, sdata_pa | PAGE | AF | AP(1) | UXN, 0);
+                    map(r0, 14, 48, sdata_va + 0x4000, 3, (sdata_pa + 0x4000) | PAGE | AF | AP(1) | UXN, 0);
+                    uint32_t sprog[] = {
+                        0xad000400u, /* stp q0, q1, [x0] (page-crossing 32B) */
+                        0xad400c02u, /* ldp q2, q3, [x0] (page-crossing 32B) */
+                        0x3d800020u, /* str q0, [x1] (non-code chunk of code-protected page) */
+                        0x3dc00024u, /* ldr q4, [x1] */
+                        0xd503201fu, /* nop (stop_pc) */
+                    };
+                    memcpy(wmem + (scode_pa - PT_PA), sprog, sizeof sprog);
+                    wcpu.ttbr0_el1 = tt_a;
+                    hv_tlb_flush(&wcpu);
+                    wcpu.cpacr_el1 = 3ull << 20; /* FPEN = 11: enable EL0/EL1 FP/SIMD */
+                    /* Protect sdata_pa page 0 as a code page with only chunk 0 holding code (chunk 4 is data). */
+                    HvRam *wram = hv_ram_lookup(&wm, sdata_pa);
+                    uint64_t spg0 = (sdata_pa - wram->pa) >> HV_TLB_PAGE_BITS;
+                    wram->code_pages[spg0] = 1;
+                    wram->code_sub[spg0] = 1ull;
+                    wm.stat_slow_mem = 0;
+                    wm.stop_pc = scode_va + 4 * 4;
+                    wcpu.el = 0;
+                    wcpu.pc = scode_va;
+                    wcpu.x[0] = sdata_va + 0x3ff0ull; /* crosses from page 0 into page 1 */
+                    wcpu.x[1] = sdata_va + 0x400ull;  /* chunk 4 (not in code_sub) on code-protected page 0 */
+                    wcpu.v[0] = ((__uint128_t)0x0123456789abcdefull << 64) | 0xfedcba9876543210ull;
+                    wcpu.v[1] = ((__uint128_t)0x1111222233334444ull << 64) | 0x5555666677778888ull;
+                    wcpu.v[2] = wcpu.v[3] = wcpu.v[4] = 0;
+                    wcpu.v[5] = ((__uint128_t)0xdeadbeefcafebabeull << 64) | 0x0badf00d12345678ull;
+                    hv_run(&wcpu);
+                    checks += 3;
+                    if (wcpu.v[2] != wcpu.v[0] || wcpu.v[3] != wcpu.v[1] || wcpu.v[4] != wcpu.v[0]) {
+                        printf("  FAIL SIMD hv_fast_slow_mem load/store data mismatch\n");
+                        failures++;
+                    }
+                    if (wcpu.v[5] != (((__uint128_t)0xdeadbeefcafebabeull << 64) | 0x0badf00d12345678ull)) {
+                        printf("  FAIL SIMD hv_fast_slow_mem clobbered unrelated q5\n");
+                        failures++;
+                    }
+                    if (wm.stat_slow_mem != 0) {
+                        printf("  FAIL SIMD hv_fast_slow_mem fell back to hv_mem_emulate (%llu times)\n",
+                               (unsigned long long)wm.stat_slow_mem);
+                        failures++;
+                    }
+                    wram->code_pages[spg0] = 0;
+                    wram->code_sub[spg0] = 0;
+                }
+
+                sigaction(SIGBUS, &old_bus, NULL);
+                sigaction(SIGSEGV, &old_segv, NULL);
+                win2_sig_m = NULL;
+                hv_window_pool_free(&wm);
+                free(wmem);
+                pt = saved_pt;
+                pt_next = saved_pt_next;
+            }
+            hv_machine_free(&wm);
+        }
+        hv_knob[HV_K_EL0WINDOW] = saved_win;
+        hv_knob[HV_K_WIN2] = saved_w2;
+        hv_knob[HV_K_GROUPS] = saved_grp;
+        hv_knob[HV_K_COMPACT] = saved_cmp;
     }
 
     printf("%d checks, %d failures\n", checks, failures);

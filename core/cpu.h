@@ -122,7 +122,8 @@ typedef struct HvCpu {
     uint64_t tcr_el1;        /* 0x4e8: here, in reach of one load, for translated MRS (xnu reads it ~17K times a second at login) */
     uint64_t par_el1;        /* 0x4f0: likewise, read after each AT */
     uint64_t cntvoff;        /* 0x4f8: the virtual counter is the host's less this (m->cntvoff), read inline */
-    uint64_t ret_salt_old_pad[2] __attribute__((aligned(128))); /* 0x500: retired to 0x700/0x780 to avoid false sharing */
+    uint64_t win2_tag __attribute__((aligned(128))); /* 0x500: HV_WIN2: latched secondary VA >> win2_shift, or ~0ull when off */
+    uint64_t win2_base;      /* 0x508: HV_WIN2: (uintptr_t)w->base2 - w->win2_lo, or 0 */
     uint64_t helper_came_from; /* 0x510: where hv_helper_entry was called from, to tell if it goes back there */
     uint64_t win_base;       /* 0x518: HV_EL0_WINDOW: host address of guest user VA 0 (window.c), or 0 */
     /* 0x520..0x578: 12 inline-accessible sysregs fitting in the alignment gap before tlb (0x580). */
@@ -282,6 +283,8 @@ typedef struct HvCpu {
 #define HV_CPU_TCR_EL1     0x4e8
 #define HV_CPU_PAR_EL1     0x4f0
 #define HV_CPU_CNTVOFF     0x4f8
+#define HV_CPU_WIN2_TAG    0x500
+#define HV_CPU_WIN2_BASE   0x508
 #define HV_CPU_WIN_BASE    0x518
 #define HV_CPU_TTBR0_EL1   0x520
 #define HV_CPU_TTBR1_EL1   0x528
@@ -345,6 +348,8 @@ _Static_assert(offsetof(HvCpu, ret_salt[0].v) - HV_CPU_BASE == HV_CPU_RET_SALT0,
 _Static_assert(offsetof(HvCpu, ret_salt[1].v) - HV_CPU_BASE == HV_CPU_RET_SALT1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tcr_el1) - HV_CPU_BASE == HV_CPU_TCR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, cntvoff) - HV_CPU_BASE == HV_CPU_CNTVOFF, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, win2_tag) - HV_CPU_BASE == HV_CPU_WIN2_TAG, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, win2_base) - HV_CPU_BASE == HV_CPU_WIN2_BASE, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, win_base) - HV_CPU_BASE == HV_CPU_WIN_BASE, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ttbr0_el1) - HV_CPU_BASE == HV_CPU_TTBR0_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ttbr1_el1) - HV_CPU_BASE == HV_CPU_TTBR1_EL1, "HvCpu layout");

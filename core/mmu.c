@@ -300,12 +300,13 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
     mmu_walk(cpu, va, acc, el, out, hv_knob[HV_K_WALKCACHE]);
 }
 
-const uint64_t *hv_mmu_el0_l3_table(HvCpu *cpu, uint64_t va, int *ap_table_out) {
+const uint64_t *hv_mmu_el0_l3_table(HvCpu *cpu, uint64_t va, int *ap_table_out, int *uxn_table_out) {
     HvWalk w;
     HvL3Ctx ctx = {0};
     mmu_walk_ctx(cpu, va, HV_ACC_READ, 0, &w, hv_knob[HV_K_WALKCACHE], &ctx);
     if (!ctx.l3_host) return NULL;
     if (ap_table_out) *ap_table_out = ctx.ap_table;
+    if (uxn_table_out) *uxn_table_out = ctx.uxn_table;
     return ctx.l3_host;
 }
 
@@ -1952,6 +1953,8 @@ HV_PRESERVE_MOST int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     }
     walk_end(cpu);
     if (w.fsc) return 1;
+    if (!el && !w.x && cpu->win2_tag == ~0ull && va >= (1ull << 36) && hv_window_win2_shift())
+        hv_window_note_hi_refill(cpu, va);
     HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
     uint64_t tag = e->tag;
     if (cpu->m->stats_interval) {
@@ -2058,21 +2061,26 @@ static inline void fast_copy_bytes(uint8_t *dst, const uint8_t *src, uint32_t n)
     for (uint32_t i = 0; i < n; i++) d[i] = src[i];
 }
 
+extern void hv_get_qreg(int reg, void *dst);
+extern void hv_set_qreg(int reg, const void *src);
+
 int hv_fast_slow_mem(HvCpu *cpu) {
     HvMachine *m = cpu->m;
     if (!m || m->watch_va || m->watch_pa || hv_knob[HV_K_PREDSTAT]) return 1;
     uint32_t insn = (uint32_t)cpu->helper_info[1];
     int rt = (int)(insn & 31u), rn = (int)((insn >> 5) & 31u), rt2 = (int)((insn >> 10) & 31u);
-    int is_pair = 0, is_store = 0, sign64 = 0, sign32 = 0, addr_mode = 0;
+    int is_pair = 0, is_store = 0, is_vec = 0, sign64 = 0, sign32 = 0, addr_mode = 0;
     uint32_t size = 0, esize = 0, bytes = 0;
     uint64_t base = (rn == 31) ? cpu->sp : cpu->x[rn];
     uint64_t va = base, wb = base;
 
     if ((insn & 0x38000000u) == 0x28000000u) {
-        if ((insn >> 26) & 1u) return 1; /* SIMD pair */
         uint32_t opc = insn >> 30, l = (insn >> 22) & 1u, mode = (insn >> 23) & 3u;
         if (opc == 3u) return 1;
-        if (opc == 1u) {
+        if ((insn >> 26) & 1u) {
+            is_vec = 1;
+            size = opc + 2u; /* 2=S (4B), 3=D (8B), 4=Q (16B) */
+        } else if (opc == 1u) {
             if (!l || mode == 0u) return 1;
             size = 2u;
             sign64 = 1;
@@ -2088,17 +2096,29 @@ int hv_fast_slow_mem(HvCpu *cpu) {
         va = addr_mode == 2 ? base : base + (uint64_t)imm;
         wb = addr_mode == 1 ? va : addr_mode == 2 ? base + (uint64_t)imm : base;
     } else if ((insn & 0x38000000u) == 0x38000000u) {
-        if ((insn >> 26) & 1u) return 1; /* SIMD single */
         uint32_t opc = (insn >> 22) & 3u;
-        size = insn >> 30;
-        if (opc == 0u) {
-            is_store = 1;
-        } else if (opc == 2u) {
-            if (size == 3u) return 1; /* PRFM */
-            sign64 = 1;
-        } else if (opc == 3u) {
-            if (size >= 2u) return 1;
-            sign32 = 1;
+        uint32_t raw_size = insn >> 30;
+        if ((insn >> 26) & 1u) {
+            is_vec = 1;
+            if (opc >= 2u) {
+                if (raw_size != 0u) return 1;
+                size = 4u;
+                is_store = (opc == 2u);
+            } else {
+                size = raw_size;
+                is_store = (opc == 0u);
+            }
+        } else {
+            size = raw_size;
+            if (opc == 0u) {
+                is_store = 1;
+            } else if (opc == 2u) {
+                if (size == 3u) return 1; /* PRFM */
+                sign64 = 1;
+            } else if (opc == 3u) {
+                if (size >= 2u) return 1;
+                sign32 = 1;
+            }
         }
         esize = 1u << size;
         bytes = esize;
@@ -2116,7 +2136,7 @@ int hv_fast_slow_mem(HvCpu *cpu) {
             va = base + (mval << shift);
         } else {
             uint32_t sub = (insn >> 10) & 3u;
-            if (sub == 2u) return 1; /* unprivileged LDTR/STTR */
+            if (sub == 2u) return 1; /* unprivileged LDTR/STTR (or unallocated SIMD) */
             int64_t imm = (int64_t)((int32_t)(((insn >> 12) & 0x1ffu) << 23) >> 23);
             addr_mode = sub == 1u ? 2 : sub == 3u ? 1 : 0;
             va = addr_mode == 2 ? base : base + (uint64_t)imm;
@@ -2128,6 +2148,7 @@ int hv_fast_slow_mem(HvCpu *cpu) {
 
     if (va + bytes < va) return 1; /* 64-bit address wrap */
     int el = (int)cpu->el;
+    if (is_vec && (((cpu->cpacr_el1 >> 20) & (el ? 1u : 3u)) != (el ? 1u : 3u))) return 1;
     int table = hv_tlb_table(cpu, el);
     uint32_t n0 = (uint32_t)(PAGE_MASK + 1u - (va & PAGE_MASK));
     if (n0 > bytes) n0 = bytes;
@@ -2139,13 +2160,23 @@ int hv_fast_slow_mem(HvCpu *cpu) {
     if (fast_resolve_page(cpu, va, n0, is_store, el, table, &p0, &r0, &pg0) != 0) return 1;
     if (n1 && fast_resolve_page(cpu, va + n0, n1, is_store, el, table, &p1, &r1, &pg1) != 0) return 1;
 
-    uint8_t buf[16];
+    uint8_t buf[32] __attribute__((aligned(16)));
     if (is_store) {
-        uint64_t a = rt == 31 ? 0 : cpu->x[rt];
-        uint64_t b = is_pair ? (rt2 == 31 ? 0 : cpu->x[rt2]) : 0;
-        for (uint32_t i = 0; i < esize; i++) buf[i] = (uint8_t)(a >> (8u * i));
-        if (is_pair)
-            for (uint32_t i = 0; i < esize; i++) buf[esize + i] = (uint8_t)(b >> (8u * i));
+        if (is_vec) {
+            uint8_t qtmp[16] __attribute__((aligned(16)));
+            hv_get_qreg(rt, qtmp);
+            fast_copy_bytes(buf, qtmp, esize);
+            if (is_pair) {
+                hv_get_qreg(rt2, qtmp);
+                fast_copy_bytes(buf + esize, qtmp, esize);
+            }
+        } else {
+            uint64_t a = rt == 31 ? 0 : cpu->x[rt];
+            uint64_t b = is_pair ? (rt2 == 31 ? 0 : cpu->x[rt2]) : 0;
+            for (uint32_t i = 0; i < esize; i++) buf[i] = (uint8_t)(a >> (8u * i));
+            if (is_pair)
+                for (uint32_t i = 0; i < esize; i++) buf[esize + i] = (uint8_t)(b >> (8u * i));
+        }
         int mode0 = 0, mode1 = 0;
         if (fast_check_code_sub(r0, pg0, p0, buf, n0, &mode0) != 0) return 1;
         if (n1 && fast_check_code_sub(r1, pg1, p1, buf + n0, n1, &mode1) != 0) return 1;
@@ -2166,6 +2197,23 @@ int hv_fast_slow_mem(HvCpu *cpu) {
 
     fast_copy_bytes(buf, p0, n0);
     if (n1) fast_copy_bytes(buf + n0, p1, n1);
+    if (is_vec) {
+        uint8_t qtmp[16] __attribute__((aligned(16)));
+        volatile uint8_t *qz = qtmp;
+        for (uint32_t i = 0; i < 16u; i++) qz[i] = 0;
+        fast_copy_bytes(qtmp, buf, esize);
+        hv_set_qreg(rt, qtmp);
+        if (is_pair) {
+            for (uint32_t i = 0; i < 16u; i++) qz[i] = 0;
+            fast_copy_bytes(qtmp, buf + esize, esize);
+            hv_set_qreg(rt2, qtmp);
+        }
+        if (addr_mode) {
+            if (rn == 31) cpu->sp = wb;
+            else cpu->x[rn] = wb;
+        }
+        return 0;
+    }
     uint64_t a = 0, b = 0;
     for (uint32_t i = 0; i < esize; i++) a |= (uint64_t)buf[i] << (8u * i);
     if (is_pair)

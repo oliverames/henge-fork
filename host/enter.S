@@ -65,6 +65,8 @@
     .globl _hv_refill_thunk
     .globl _hv_fp_enter
     .globl _hv_fp_leave
+    .globl _hv_get_qreg
+    .globl _hv_set_qreg
 
 // Not x6, x7, x15: guest x6, x7 and x15 live in the HvCpu, the host registers are scratch.
 .macro SAVE_X2_X29
@@ -863,3 +865,83 @@ _hv_fp_leave:
     mrs x1, fpsr
     str x1, [x0, #CPU_FPSR]
     ret
+
+// hv_get_qreg(int reg, void *dst): read one live host q[reg] into *dst without touching other SIMD regs.
+_hv_get_qreg:
+    and w0, w0, #31
+    adr x2, Lget_q_tbl
+    add x2, x2, x0, lsl #3
+    br x2
+Lget_q_tbl:
+    str q0, [x1]; ret
+    str q1, [x1]; ret
+    str q2, [x1]; ret
+    str q3, [x1]; ret
+    str q4, [x1]; ret
+    str q5, [x1]; ret
+    str q6, [x1]; ret
+    str q7, [x1]; ret
+    str q8, [x1]; ret
+    str q9, [x1]; ret
+    str q10, [x1]; ret
+    str q11, [x1]; ret
+    str q12, [x1]; ret
+    str q13, [x1]; ret
+    str q14, [x1]; ret
+    str q15, [x1]; ret
+    str q16, [x1]; ret
+    str q17, [x1]; ret
+    str q18, [x1]; ret
+    str q19, [x1]; ret
+    str q20, [x1]; ret
+    str q21, [x1]; ret
+    str q22, [x1]; ret
+    str q23, [x1]; ret
+    str q24, [x1]; ret
+    str q25, [x1]; ret
+    str q26, [x1]; ret
+    str q27, [x1]; ret
+    str q28, [x1]; ret
+    str q29, [x1]; ret
+    str q30, [x1]; ret
+    str q31, [x1]; ret
+
+// hv_set_qreg(int reg, const void *src): write one live host q[reg] from *src without touching other SIMD regs.
+_hv_set_qreg:
+    and w0, w0, #31
+    adr x2, Lset_q_tbl
+    add x2, x2, x0, lsl #3
+    br x2
+Lset_q_tbl:
+    ldr q0, [x1]; ret
+    ldr q1, [x1]; ret
+    ldr q2, [x1]; ret
+    ldr q3, [x1]; ret
+    ldr q4, [x1]; ret
+    ldr q5, [x1]; ret
+    ldr q6, [x1]; ret
+    ldr q7, [x1]; ret
+    ldr q8, [x1]; ret
+    ldr q9, [x1]; ret
+    ldr q10, [x1]; ret
+    ldr q11, [x1]; ret
+    ldr q12, [x1]; ret
+    ldr q13, [x1]; ret
+    ldr q14, [x1]; ret
+    ldr q15, [x1]; ret
+    ldr q16, [x1]; ret
+    ldr q17, [x1]; ret
+    ldr q18, [x1]; ret
+    ldr q19, [x1]; ret
+    ldr q20, [x1]; ret
+    ldr q21, [x1]; ret
+    ldr q22, [x1]; ret
+    ldr q23, [x1]; ret
+    ldr q24, [x1]; ret
+    ldr q25, [x1]; ret
+    ldr q26, [x1]; ret
+    ldr q27, [x1]; ret
+    ldr q28, [x1]; ret
+    ldr q29, [x1]; ret
+    ldr q30, [x1]; ret
+    ldr q31, [x1]; ret

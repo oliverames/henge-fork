@@ -55,11 +55,21 @@ typedef struct HvWindow {
     uint64_t va_lo;     /* lowest guest VA covered (0 or 4 GB) */
     uint64_t va_hi;     /* va_lo + size */
     uint64_t size;
+    /* Optional dynamic sliding secondary window (HV_WIN2=30..36): latches onto a process's hot
+       >=64 GB non-executable (UXN=1) heap bucket (e.g. XNU xzone/libpas in [448 GB, 512 GB)). */
+    uint8_t *base2;
+    uint64_t win2_lo;   /* aligned base guest VA of latched win2, or ~0ull when unlatched */
+    uint64_t win2_hi;   /* win2_lo + size2 when latched, else 0 */
+    uint64_t size2;     /* (1ull << win2_shift) - WGUARD, or 0 if base2 == NULL */
+    uint64_t win2_cand_tag;
+    uint32_t win2_cand_cnt;
+    uint32_t win2_shift;
     uint64_t ttbr0;     /* pinned address space (ASID[63:48] | base PA), 0 = unassigned */
     uint32_t refcount;  /* vCPUs currently attached (protected by pool->lock) */
     uint64_t last_used; /* pool->clock timestamp for LRU replacement (protected by pool->lock) */
-    int lock;           /* protects n, rw_n, evict_cursor, shared_*, live[], slot[], and host mappings */
+    int lock;           /* protects n, n2, rw_n, evict_cursor, shared_*, live[], slot[], and host mappings */
     uint32_t n;
+    uint32_t n2;        /* number of mapped pages currently residing in base2 */
     uint32_t rw_n;      /* number of writable entries in slot[]; lets hv_window_protect skip RO/empty windows in O(1) */
     uint32_t evict_cursor;
     uint64_t shared_attrs;                   /* L0/L1 table attrs when shared_l2[] entries were mapped */
@@ -77,6 +87,8 @@ typedef struct HvWindow {
 typedef struct HvWindowPool {
     int lock; /* protects win[i]->ttbr0 assignment, refcount, last_used, clock */
     int nwin;
+    int nwin2;
+    uint32_t win2_shift;
     uint64_t va_lo;
     uint64_t size;
     uint64_t clock;
@@ -85,6 +97,12 @@ typedef struct HvWindowPool {
 
 int hv_window_enabled(void) {
     return hv_knob[HV_K_EL0WINDOW];
+}
+
+int hv_window_win2_shift(void) {
+    if (!hv_knob[HV_K_EL0WINDOW]) return 0;
+    int s = hv_knob[HV_K_WIN2];
+    return (s >= 30 && s <= 36) ? s : 0;
 }
 
 static void spin_lock(int *l) {
@@ -102,6 +120,48 @@ static uint64_t win_base_for(const HvWindow *w) {
     return (uint64_t)(uintptr_t)w->base - w->va_lo;
 }
 
+static inline int va_in_win1(const HvWindow *w, uint64_t va) {
+    return va >= w->va_lo && va < w->va_hi;
+}
+
+static inline int va_in_win2(const HvWindow *w, uint64_t va) {
+    return w->base2 != NULL && w->win2_lo != ~0ull && va >= w->win2_lo && va < w->win2_hi;
+}
+
+static inline uint8_t *win_host_for(const HvWindow *w, uint64_t va) {
+    if (va_in_win1(w, va)) return w->base + (va - w->va_lo);
+    if (va_in_win2(w, va)) return w->base2 + (va - w->win2_lo);
+    return NULL;
+}
+
+static inline void sync_cpu_win2(HvCpu *cpu, const HvWindow *w) {
+    if (w && w->base2) {
+        uint64_t lo = __atomic_load_n(&w->win2_lo, __ATOMIC_ACQUIRE);
+        if (lo != ~0ull) {
+            cpu->win2_base = (uint64_t)(uintptr_t)w->base2 - lo;
+            cpu->win2_tag = lo >> w->win2_shift;
+            return;
+        }
+    }
+    cpu->win2_tag = ~0ull;
+    cpu->win2_base = 0;
+}
+
+/* Only called while w->refcount == 0 (holding pool->lock + win_lock(w)). */
+static inline void reset_win2_locked(HvWindow *w) {
+    __atomic_store_n(&w->win2_lo, ~0ull, __ATOMIC_RELEASE);
+    w->win2_hi = 0;
+    w->win2_cand_tag = 0;
+    w->win2_cand_cnt = 0;
+}
+
+static inline int range_overlaps_win2(const HvWindow *w, uint64_t va_masked, uint64_t len) {
+    if (!w->base2 || !w->n2 || w->win2_lo == ~0ull || !len) return 0;
+    if (va_masked >= w->win2_hi) return 0;
+    uint64_t end = len >= w->win2_hi - va_masked ? w->win2_hi : va_masked + len;
+    return end > w->win2_lo;
+}
+
 static uint32_t hash(uint64_t va) {
     return (uint32_t)(((va >> HV_TLB_PAGE_BITS) * 0x9e3779b97f4a7c15ull) >> 48) & (SLOTS - 1);
 }
@@ -116,6 +176,7 @@ static int find(HvWindow *w, uint64_t va) {
 
 /* Remove slot i, moving later entries of its run back (no tombstones). */
 static void erase(HvWindow *w, uint32_t i) {
+    if (va_in_win2(w, w->slot[i].va) && w->n2) w->n2--;
     if (w->slot[i].rw && w->rw_n) w->rw_n--;
     uint16_t p = w->slot[i].pos;
     uint16_t last = w->live[--w->n];
@@ -138,7 +199,8 @@ static void erase(HvWindow *w, uint32_t i) {
 }
 
 static void unmap_range(HvWindow *w, uint64_t va, uint64_t len) {
-    mmap(w->base + (va - w->va_lo), len, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    uint8_t *p = win_host_for(w, va);
+    if (p) mmap(p, len, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
 }
 
 static void unmap_page(HvWindow *w, uint64_t va) {
@@ -148,7 +210,8 @@ static void unmap_page(HvWindow *w, uint64_t va) {
 static void drop_all_locked(HvWindow *w) {
     if (!w->n) return;
     if (w->n > 64) {
-        mmap(w->base, w->size, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        if (w->n > w->n2) mmap(w->base, w->size, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        if (w->base2 && w->n2) mmap(w->base2, w->size2, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
         for (uint32_t k = 0; k < w->n; k++) w->slot[w->live[k]].va = 0;
     } else {
         for (uint32_t k = 0; k < w->n; k++) {
@@ -158,6 +221,7 @@ static void drop_all_locked(HvWindow *w) {
         }
     }
     w->n = 0;
+    w->n2 = 0;
     w->rw_n = 0;
     w->evict_cursor = 0;
     w->shared_attrs = 0;
@@ -173,19 +237,22 @@ static void evict_some_locked(HvWindow *w, uint32_t count) {
         return;
     }
     uint64_t run_lo = 0, run_hi = 0;
+    int run_w2 = 0;
     for (uint32_t evicted = 0; evicted < count && w->n > 0; evicted++) {
         if (w->evict_cursor >= w->n) w->evict_cursor = 0;
         uint32_t idx = w->live[w->evict_cursor];
         uint64_t va = w->slot[idx].va;
+        int is_w2 = va_in_win2(w, va);
         erase(w, idx);
         /* erase() moved live[w->n] into live[evict_cursor]; stepping past it sweeps oldest entries and merges runs. */
         w->evict_cursor++;
-        if (run_hi && va == run_hi) {
+        if (run_hi && va == run_hi && is_w2 == run_w2) {
             run_hi += WPAGE;
         } else {
             if (run_hi) unmap_range(w, run_lo, run_hi - run_lo);
             run_lo = va;
             run_hi = va + WPAGE;
+            run_w2 = is_w2;
         }
     }
     if (run_hi) unmap_range(w, run_lo, run_hi - run_lo);
@@ -194,13 +261,17 @@ static void evict_some_locked(HvWindow *w, uint32_t count) {
 static void drop_except_locked(HvWindow *w, uint64_t lo, const uint64_t *keep, uint32_t nchunks) {
     if (!w->n) return;
     uint64_t hi = lo + ((uint64_t)nchunks << 25);
-    uint32_t below_n = 0, above_n = 0;
-    uint64_t below_min = ~0ull, below_max = 0, above_min = ~0ull, above_max = 0;
+    uint32_t below_n = 0, above_n = 0, w2_n = 0;
+    uint64_t below_min = ~0ull, below_max = 0, above_min = ~0ull, above_max = 0, w2_min = ~0ull, w2_max = 0;
     for (uint32_t k = 0; k < w->n;) {
         uint32_t i = w->live[k];
         uint64_t va = w->slot[i].va, c = (va - lo) >> 25;
         if (!(va >= lo && c < nchunks && (keep[c / 64] >> (c % 64) & 1))) {
-            if (va < lo) {
+            if (va_in_win2(w, va)) {
+                if (va < w2_min) w2_min = va;
+                if (va + WPAGE > w2_max) w2_max = va + WPAGE;
+                w2_n++;
+            } else if (va < lo) {
                 if (va < below_min) below_min = va;
                 if (va + WPAGE > below_max) below_max = va + WPAGE;
                 below_n++;
@@ -220,6 +291,9 @@ static void drop_except_locked(HvWindow *w, uint64_t lo, const uint64_t *keep, u
     else if (below_n > 1) unmap_range(w, below_min, below_max - below_min);
     if (above_n == 1) unmap_page(w, above_min);
     else if (above_n > 1) unmap_range(w, above_min, above_max - above_min);
+    if (w2_n > 64) mmap(w->base2, w->size2, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    else if (w2_n == 1) unmap_page(w, w2_min);
+    else if (w2_n > 1) unmap_range(w, w2_min, w2_max - w2_min);
     if (lo == WIN_SHARED_LO && nchunks == WIN_SHARED_CHUNKS) {
         for (int s = 0; s < 4; s++) w->shared_mask[s] &= keep[s];
     } else {
@@ -228,15 +302,13 @@ static void drop_except_locked(HvWindow *w, uint64_t lo, const uint64_t *keep, u
     }
 }
 
-static void drop_range_locked(HvWindow *w, uint64_t va, uint64_t len) {
-    if (!w->n || !len) return;
-    va &= 0x00ffffffffffffffull; /* tagged: by the low 56 bits, as the TLB */
-    if (va >= w->va_hi) return;
-    uint64_t end = len >= w->va_hi - va ? w->va_hi : va + len;
-    if (end <= w->va_lo) return;
-    uint64_t first = (va > w->va_lo ? va : w->va_lo) & ~(WPAGE - 1);
+static void drop_subrange_locked(HvWindow *w, uint64_t va, uint64_t len, uint64_t r_lo, uint64_t r_hi) {
+    if (!w->n || !len || va >= r_hi) return;
+    uint64_t end = len >= r_hi - va ? r_hi : va + len;
+    if (end <= r_lo) return;
+    uint64_t first = (va > r_lo ? va : r_lo) & ~(WPAGE - 1);
     uint64_t end_pg = (end + WPAGE - 1) & ~(WPAGE - 1);
-    if (end_pg > w->va_hi) end_pg = w->va_hi;
+    if (end_pg > r_hi) end_pg = r_hi;
     uint32_t dropped = 0;
     uint64_t min_p = end_pg, max_p = first;
     if (((end_pg - first) >> HV_TLB_PAGE_BITS) > w->n) { /* fewer live entries than pages in range: walk live[] */
@@ -264,6 +336,13 @@ static void drop_range_locked(HvWindow *w, uint64_t va, uint64_t len) {
     }
     if (dropped == 1) unmap_page(w, min_p);
     else if (dropped > 1) unmap_range(w, min_p, max_p - min_p);
+}
+
+static void drop_range_locked(HvWindow *w, uint64_t va, uint64_t len) {
+    if (!w->n || !len) return;
+    va &= 0x00ffffffffffffffull; /* tagged: by the low 56 bits, as the TLB */
+    if (w->n > w->n2) drop_subrange_locked(w, va, len, w->va_lo, w->va_hi);
+    if (w->base2 && w->n2 && w->win2_lo != ~0ull) drop_subrange_locked(w, va, len, w->win2_lo, w->win2_hi);
 }
 
 static int window_layout(int mode, uint64_t *va_lo, uint64_t *size) {
@@ -340,6 +419,8 @@ retry_mode:;
         headroom = 2ull << 30;
         guard = mmap(NULL, headroom, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     }
+    int win2_shift = hv_window_win2_shift();
+    uint64_t win2_sz = win2_shift ? ((1ull << win2_shift) - WGUARD) : 0;
     for (int i = 0; i < want; i++) {
         HvWindow *w = calloc(1, sizeof *w);
         if (!w) break;
@@ -352,6 +433,16 @@ retry_mode:;
         w->va_lo = va_lo;
         w->va_hi = va_lo + size;
         w->size = size;
+        w->win2_lo = ~0ull;
+        if (win2_shift) {
+            void *p2 = mmap(NULL, win2_sz + WGUARD, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+            if (p2 != MAP_FAILED) {
+                w->base2 = p2;
+                w->size2 = win2_sz;
+                w->win2_shift = (uint32_t)win2_shift;
+                pool->nwin2++;
+            }
+        }
         pool->win[pool->nwin++] = w;
     }
     if (guard != MAP_FAILED) munmap(guard, headroom);
@@ -363,11 +454,13 @@ retry_mode:;
     if (need_stepdown) {
         int got = pool->nwin;
         for (int i = 0; i < pool->nwin; i++) {
+            if (pool->win[i]->base2) munmap(pool->win[i]->base2, pool->win[i]->size2 + WGUARD);
             munmap(pool->win[i]->base, pool->win[i]->size + WGUARD);
             free(pool->win[i]);
             pool->win[i] = NULL;
         }
         pool->nwin = 0;
+        pool->nwin2 = 0;
         if (mode == 16) {
             fprintf(stderr, "henge: only %d x 16 GB window%s fit for %d CPUs; stepping down to 8 GB [4 GB, 12 GB)\n",
                     got, got == 1 ? "" : "s", min_win);
@@ -385,10 +478,16 @@ retry_mode:;
         hv_knob[HV_K_EL0WINDOW] = 0;
         return -1;
     }
+    if (pool->nwin2 == 0 && win2_shift) hv_knob[HV_K_WIN2] = 0;
+    pool->win2_shift = pool->nwin2 ? (uint32_t)win2_shift : 0;
     m->win_pool = pool;
-    fprintf(stderr, "henge: user-memory window pool: %d x %llu GB [%llu GB, %llu GB) (%llu GB total VA)\n",
+    uint64_t tot_va = (uint64_t)pool->nwin * (size + WGUARD) + (uint64_t)pool->nwin2 * (win2_sz + WGUARD);
+    fprintf(stderr, "henge: user-memory window pool: %d x %llu GB [%llu GB, %llu GB)",
             pool->nwin, (unsigned long long)((size + WGUARD) >> 30), (unsigned long long)(va_lo >> 30),
-            (unsigned long long)((va_lo + size + WGUARD) >> 30), (unsigned long long)(((uint64_t)pool->nwin * (size + WGUARD)) >> 30));
+            (unsigned long long)((va_lo + size + WGUARD) >> 30));
+    if (pool->nwin2)
+        fprintf(stderr, " + %d x %llu GB win2", pool->nwin2, (unsigned long long)((win2_sz + WGUARD) >> 30));
+    fprintf(stderr, " (%llu GB total VA)\n", (unsigned long long)(tot_va >> 30));
     return 0;
 }
 
@@ -400,6 +499,7 @@ void hv_window_pool_free(HvMachine *m) {
     for (int i = 0; i < pool->nwin; i++) {
         HvWindow *w = pool->win[i];
         if (!w) continue;
+        if (w->base2) munmap(w->base2, w->size2 + WGUARD);
         munmap(w->base, w->size + WGUARD);
         free(w);
     }
@@ -435,15 +535,18 @@ int hv_window_attach(HvCpu *cpu) {
     if (pick) {
         win_lock(pick);
         drop_all_locked(pick);
+        reset_win2_locked(pick);
         __atomic_store_n(&pick->ttbr0, cpu->ttbr0_el1, __ATOMIC_RELEASE);
         pick->refcount = 1;
         pick->last_used = ++pool->clock;
         win_unlock(pick);
         __atomic_store_n(&cpu->pc_state->win, pick, __ATOMIC_RELEASE);
         cpu->win_base = win_base_for(pick);
+        sync_cpu_win2(cpu, pick);
     } else {
         /* More active CPUs than pool windows: run safely via software TLB until a switch claims one. */
         cpu->win_base = HV_WINDOW_DUMMY_BASE;
+        sync_cpu_win2(cpu, NULL);
     }
     pool_unlock(pool);
     return 0;
@@ -464,6 +567,40 @@ void hv_window_detach(HvCpu *cpu) {
         cpu->pc_state->win = NULL;
     }
     cpu->win_base = 0;
+    sync_cpu_win2(cpu, NULL);
+}
+
+HV_PRESERVE_MOST void hv_window_note_hi_refill(HvCpu *cpu, uint64_t va) {
+    HvWindow *w = (cpu && cpu->pc_state) ? __atomic_load_n(&cpu->pc_state->win, __ATOMIC_ACQUIRE) : NULL;
+    if (!w || !w->base2 || !w->win2_shift) return;
+    uint64_t bsz = 1ull << w->win2_shift;
+    uint64_t tag = va >> w->win2_shift;
+    uint64_t lo = tag << w->win2_shift;
+    if (lo < (1ull << 36)) return; /* stay in [64 GB, ...) heap space, never overlap primary/dyld */
+    if (lo < w->va_lo + w->size + WGUARD && lo + bsz > w->va_lo) return;
+    win_lock(w);
+    uint64_t cur_lo = w->win2_lo;
+    if (cur_lo != ~0ull) {
+        win_unlock(w);
+        cpu->win2_base = (uint64_t)(uintptr_t)w->base2 - cur_lo;
+        cpu->win2_tag = cur_lo >> w->win2_shift;
+        return;
+    }
+    if (w->win2_cand_tag == tag) {
+        if (++w->win2_cand_cnt >= 8u) {
+            w->win2_hi = lo + w->size2;
+            __atomic_store_n(&w->win2_lo, lo, __ATOMIC_RELEASE);
+            if (cpu->m && cpu->m->stats_interval) cpu->m->stats.win2_latches++;
+            win_unlock(w);
+            cpu->win2_base = (uint64_t)(uintptr_t)w->base2 - lo;
+            cpu->win2_tag = tag;
+            return;
+        }
+    } else {
+        w->win2_cand_tag = tag;
+        w->win2_cand_cnt = 1;
+    }
+    win_unlock(w);
 }
 
 /* Zero-syscall window switch for hv_fast_el_helper (no NEON save/restore):
@@ -483,12 +620,14 @@ int hv_window_switch_fast(HvCpu *cpu, uint64_t new_ttbr0, int new_is_real) {
             __atomic_store_n(&cpu->pc_state->win, NULL, __ATOMIC_RELEASE);
         }
         cpu->win_base = HV_WINDOW_DUMMY_BASE;
+        sync_cpu_win2(cpu, NULL);
         pool_unlock(pool);
         return 1;
     }
     if (cur && cur->ttbr0 == new_ttbr0) {
         cur->last_used = ++pool->clock;
         cpu->win_base = win_base_for(cur);
+        sync_cpu_win2(cpu, cur);
         if (m->stats_interval) m->stats.win_switches++, m->stats.win_pool_hits++;
         pool_unlock(pool);
         return 1;
@@ -505,6 +644,7 @@ int hv_window_switch_fast(HvCpu *cpu, uint64_t new_ttbr0, int new_is_real) {
                 w->last_used = ++pool->clock;
                 __atomic_store_n(&cpu->pc_state->win, w, __ATOMIC_RELEASE);
                 cpu->win_base = win_base_for(w);
+                sync_cpu_win2(cpu, w);
                 if (m->stats_interval) m->stats.win_switches++, m->stats.win_pool_hits++;
                 pool_unlock(pool);
                 return 1;
@@ -529,6 +669,7 @@ int hv_window_switch_fast(HvCpu *cpu, uint64_t new_ttbr0, int new_is_real) {
             __atomic_store_n(&cpu->pc_state->win, NULL, __ATOMIC_RELEASE);
         }
         cpu->win_base = HV_WINDOW_DUMMY_BASE;
+        sync_cpu_win2(cpu, NULL);
         if (m->stats_interval) m->stats.win_switches++, m->stats.win_pool_misses++;
         pool_unlock(pool);
         return 1;
@@ -549,12 +690,14 @@ int hv_window_switch_fast(HvCpu *cpu, uint64_t new_ttbr0, int new_is_real) {
         pool_unlock(pool);
         return 0;
     }
+    reset_win2_locked(victim);
     __atomic_store_n(&victim->ttbr0, new_ttbr0, __ATOMIC_RELEASE);
     victim->refcount = 1;
     victim->last_used = ++pool->clock;
     win_unlock(victim);
     __atomic_store_n(&cpu->pc_state->win, victim, __ATOMIC_RELEASE);
     cpu->win_base = win_base_for(victim);
+    sync_cpu_win2(cpu, victim);
     if (m->stats_interval) m->stats.win_switches++, m->stats.win_pool_misses++;
     pool_unlock(pool);
     return 1;
@@ -564,16 +707,22 @@ int hv_window_try_drop_fast(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
     HvWindowPool *pool = (cpu && cpu->m) ? cpu->m->win_pool : NULL;
     if (!pool || !len) return 1;
     uint64_t lo = va & 0x00ffffffffffffffull;
-    if (lo >= pool->va_lo + pool->size) return 1;
-    uint64_t end = len >= (pool->va_lo + pool->size) - lo ? (pool->va_lo + pool->size) : lo + len;
-    if (end <= pool->va_lo) return 1;
-    if (len > WPAGE) return 0; /* multi-page range inside window: let full helper handle mmap unmaps */
+    uint64_t w1_hi = pool->va_lo + pool->size;
+    int in_w1 = lo < w1_hi && (len >= w1_hi - lo ? w1_hi : lo + len) > pool->va_lo;
+    if (!in_w1 && !pool->win2_shift) return 1;
+    if (in_w1 && len > WPAGE) return 0; /* multi-page range inside primary window: let full helper handle mmap unmaps */
     if (asid >= 0 && ((cpu->tcr_el1 >> 22) & 1)) asid = -1;
     uint64_t pg = lo & ~(WPAGE - 1);
     for (int i = 0; i < pool->nwin; i++) {
         HvWindow *w = pool->win[i];
         win_lock(w);
-        int hit = (asid < 0 || !w->ttbr0 || (int)(w->ttbr0 >> 48) == asid) && w->n && find(w, pg) >= 0;
+        int w2_hit = !in_w1 && range_overlaps_win2(w, lo, len);
+        int asid_match = asid < 0 || !w->ttbr0 || (int)(w->ttbr0 >> 48) == asid;
+        int hit = 0;
+        if (w->n && asid_match) {
+            if (w2_hit && len > WPAGE) hit = 1;
+            else if ((in_w1 || w2_hit) && find(w, pg) >= 0) hit = 1;
+        }
         win_unlock(w);
         if (hit) return 0;
     }
@@ -596,12 +745,14 @@ void hv_window_switch(HvCpu *cpu, uint64_t old_ttbr0, uint64_t new_ttbr0, int ne
             __atomic_store_n(&cpu->pc_state->win, NULL, __ATOMIC_RELEASE);
         }
         cpu->win_base = HV_WINDOW_DUMMY_BASE;
+        sync_cpu_win2(cpu, NULL);
         pool_unlock(pool);
         return;
     }
     if (cur && cur->ttbr0 == new_ttbr0) {
         cur->last_used = ++pool->clock;
         cpu->win_base = win_base_for(cur);
+        sync_cpu_win2(cpu, cur);
         if (m->stats_interval) m->stats.win_switches++, m->stats.win_pool_hits++;
         pool_unlock(pool);
         return;
@@ -620,6 +771,7 @@ void hv_window_switch(HvCpu *cpu, uint64_t old_ttbr0, uint64_t new_ttbr0, int ne
                 w->last_used = ++pool->clock;
                 __atomic_store_n(&cpu->pc_state->win, w, __ATOMIC_RELEASE);
                 cpu->win_base = win_base_for(w);
+                sync_cpu_win2(cpu, w);
                 if (m->stats_interval) m->stats.win_switches++, m->stats.win_pool_hits++;
                 pool_unlock(pool);
                 return;
@@ -636,6 +788,7 @@ void hv_window_switch(HvCpu *cpu, uint64_t old_ttbr0, uint64_t new_ttbr0, int ne
     if (!victim) {
         /* All pool windows are pinned by other active vCPUs: fall back cleanly to software TLB. */
         cpu->win_base = HV_WINDOW_DUMMY_BASE;
+        sync_cpu_win2(cpu, NULL);
         if (m->stats_interval) m->stats.win_switches++, m->stats.win_pool_misses++;
         pool_unlock(pool);
         return;
@@ -654,12 +807,14 @@ void hv_window_switch(HvCpu *cpu, uint64_t old_ttbr0, uint64_t new_ttbr0, int ne
         drop_except_locked(victim, keep_lo, keep_mask, nchunks);
     else
         drop_all_locked(victim);
+    reset_win2_locked(victim);
     __atomic_store_n(&victim->ttbr0, new_ttbr0, __ATOMIC_RELEASE);
     victim->refcount = 1;
     victim->last_used = ++pool->clock;
     win_unlock(victim);
     __atomic_store_n(&cpu->pc_state->win, victim, __ATOMIC_RELEASE);
     cpu->win_base = win_base_for(victim);
+    sync_cpu_win2(cpu, victim);
     if (m->stats_interval) m->stats.win_switches++, m->stats.win_pool_misses++;
     pool_unlock(pool);
 }
@@ -672,7 +827,10 @@ void hv_window_drop_all(HvCpu *cpu) {
         HvWindow *w = pool->win[i];
         win_lock(w);
         drop_all_locked(w);
-        if (w->refcount == 0) __atomic_store_n(&w->ttbr0, 0, __ATOMIC_RELEASE);
+        if (w->refcount == 0) {
+            reset_win2_locked(w);
+            __atomic_store_n(&w->ttbr0, 0, __ATOMIC_RELEASE);
+        }
         win_unlock(w);
     }
     pool_unlock(pool);
@@ -688,7 +846,10 @@ void hv_window_drop_asid(HvCpu *cpu, int asid) {
         if (asid < 0 || !w->ttbr0 || (int)(w->ttbr0 >> 48) == asid) {
             win_lock(w);
             drop_all_locked(w);
-            if (w->refcount == 0) __atomic_store_n(&w->ttbr0, 0, __ATOMIC_RELEASE);
+            if (w->refcount == 0) {
+                reset_win2_locked(w);
+                __atomic_store_n(&w->ttbr0, 0, __ATOMIC_RELEASE);
+            }
             win_unlock(w);
         }
     }
@@ -721,14 +882,16 @@ void hv_window_drop_range_asid(HvCpu *cpu, uint64_t va, uint64_t len, int asid) 
     if (asid >= 0 && ((cpu->tcr_el1 >> 22) & 1)) asid = -1;
     uint64_t va_masked = va & 0x00ffffffffffffffull;
     uint64_t va_hi = pool->va_lo + pool->size;
-    if (va_masked >= va_hi) return;
-    uint64_t end = len >= va_hi - va_masked ? va_hi : va_masked + len;
-    if (end <= pool->va_lo) return;
+    int hits_w1 = va_masked < va_hi && (len >= va_hi - va_masked ? va_hi : va_masked + len) > pool->va_lo;
+    if (!hits_w1 && !pool->win2_shift) return;
+    uint64_t w1_end = hits_w1 ? (len >= va_hi - va_masked ? va_hi : va_masked + len) : 0;
     for (int i = 0; i < pool->nwin; i++) {
         HvWindow *w = pool->win[i];
         win_lock(w);
         uint64_t wt = __atomic_load_n(&w->ttbr0, __ATOMIC_RELAXED);
-        if (w->n && (asid < 0 || !wt || (int)(wt >> 48) == asid || range_hits_shared_mask(w, va_masked, end)))
+        int hits_w2 = range_overlaps_win2(w, va_masked, len);
+        if (w->n && (hits_w1 || hits_w2) &&
+            (asid < 0 || !wt || (int)(wt >> 48) == asid || (hits_w1 && range_hits_shared_mask(w, va_masked, w1_end))))
             drop_range_locked(w, va_masked, len);
         win_unlock(w);
     }
@@ -743,12 +906,13 @@ void hv_window_drop_range_cpu(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
     if (!w || !len) return;
     if (asid >= 0 && ((cpu->tcr_el1 >> 22) & 1)) asid = -1;
     uint64_t va_masked = va & 0x00ffffffffffffffull;
-    if (va_masked >= w->va_hi) return;
-    uint64_t end = len >= w->va_hi - va_masked ? w->va_hi : va_masked + len;
-    if (end <= w->va_lo) return;
+    int hits_w1 = va_masked < w->va_hi && (len >= w->va_hi - va_masked ? w->va_hi : va_masked + len) > w->va_lo;
+    uint64_t w1_end = hits_w1 ? (len >= w->va_hi - va_masked ? w->va_hi : va_masked + len) : 0;
     win_lock(w);
+    int hits_w2 = range_overlaps_win2(w, va_masked, len);
     uint64_t wt = __atomic_load_n(&w->ttbr0, __ATOMIC_RELAXED);
-    if (w->n && (asid < 0 || !wt || (int)(wt >> 48) == asid || range_hits_shared_mask(w, va_masked, end)))
+    if (w->n && (hits_w1 || hits_w2) &&
+        (asid < 0 || !wt || (int)(wt >> 48) == asid || (hits_w1 && range_hits_shared_mask(w, va_masked, w1_end))))
         drop_range_locked(w, va_masked, len);
     win_unlock(w);
 }
@@ -763,7 +927,8 @@ void hv_window_protect(HvCpu *cpu, const uint8_t *host_page) {
             for (uint32_t k = 0; k < w->n; k++) {
                 uint32_t i = w->live[k];
                 if (w->slot[i].rw && w->slot[i].host == host_page) {
-                    mprotect(w->base + (w->slot[i].va - w->va_lo), WPAGE, PROT_READ);
+                    uint8_t *hp = win_host_for(w, w->slot[i].va);
+                    if (hp) mprotect(hp, WPAGE, PROT_READ);
                     w->slot[i].rw = 0;
                     if (w->rw_n) w->rw_n--;
                 }
@@ -789,8 +954,11 @@ static int map_run_locked(HvMachine *m, HvWindow *w, uint64_t va, const uint8_t 
         evict_some_locked(w, EVICT_BATCH);
         if (m->stats_interval) m->stats.win_evicts++;
     }
+    uint8_t *dst_ptr = win_host_for(w, va);
+    if (!dst_ptr) return -1;
+    int is_w2 = va_in_win2(w, va);
     uint64_t bytes = (uint64_t)run * WPAGE;
-    vm_address_t dst = (vm_address_t)(uintptr_t)(w->base + (va - w->va_lo));
+    vm_address_t dst = (vm_address_t)(uintptr_t)dst_ptr;
     vm_prot_t cur, max;
     kern_return_t kr = vm_remap(mach_task_self(), &dst, (vm_size_t)bytes, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
                                 mach_task_self(), (vm_address_t)(uintptr_t)host0, FALSE, &cur, &max, VM_INHERIT_NONE);
@@ -803,7 +971,7 @@ static int map_run_locked(HvMachine *m, HvWindow *w, uint64_t va, const uint8_t 
         }
         return -1;
     }
-    if (!rw && mprotect(w->base + (va - w->va_lo), (size_t)bytes, PROT_READ)) {
+    if (!rw && mprotect(dst_ptr, (size_t)bytes, PROT_READ)) {
         unmap_range(w, va, bytes);
         return -1;
     }
@@ -816,6 +984,7 @@ static int map_run_locked(HvMachine *m, HvWindow *w, uint64_t va, const uint8_t 
         w->slot[j].host = hk;
         w->slot[j].rw = (uint8_t)rw;
         if (rw) w->rw_n++;
+        if (is_w2) w->n2++;
         w->slot[j].pos = (uint16_t)w->n;
         w->live[w->n++] = (uint16_t)j;
     }
@@ -851,9 +1020,27 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
 
     uint64_t addr = (uint64_t)(uintptr_t)info->si_addr;
     uint64_t woff = addr - (uint64_t)(uintptr_t)w->base;
-    if (woff >= w->size + WGUARD) return 0;
+    int is_win2 = 0;
+    uint64_t r_lo = w->va_lo, r_hi = w->va_hi, va = 0;
+    if (woff < w->size + WGUARD) {
+        va = w->va_lo + (woff & ~(WPAGE - 1));
+    } else if (w->base2) {
+        uint64_t woff2 = addr - (uint64_t)(uintptr_t)w->base2;
+        if (woff2 >= w->size2 + WGUARD) return 0;
+        uint64_t lo2 = __atomic_load_n(&w->win2_lo, __ATOMIC_ACQUIRE);
+        if (lo2 == ~0ull) {
+            if (m->stats_interval) m->stats.win_misses++;
+            uc->uc_mcontext->__ss.__pc = tlb_path;
+            return 1;
+        }
+        is_win2 = 1;
+        r_lo = lo2;
+        r_hi = lo2 + w->size2;
+        va = lo2 + (woff2 & ~(WPAGE - 1));
+    } else {
+        return 0;
+    }
 
-    uint64_t va = w->va_lo + (woff & ~(WPAGE - 1));
     /* Alignment faults (e.g. misaligned LDAR/STLR, ARM64 DFSC 0x21) cannot be fixed by mapping the page:
        fall back to cold TLB/emulate. Do not check BUS_ADRALN: Darwin delivers PROT_NONE SIGBUS with si_code=1. */
     if ((uc->uc_mcontext->__es.__esr & 0x3fu) == 0x21u) {
@@ -865,7 +1052,7 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
     int done = 0;
     uint32_t mapped_pages = 0;
     HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
-    int in_win = va != 0 && va >= w->va_lo && va < w->va_hi && !m->watch_va && !m->watch_pa;
+    int in_win = va != 0 && va >= r_lo && va < r_hi && !m->watch_va && !m->watch_pa;
     if (in_win) {
         uint64_t tag0 = e->tag;
         int r0 = hv_tlb_is_r(tag0) && hv_tlb_tag_va(tag0) == va;
@@ -886,7 +1073,8 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
             int existing = find(w, va);
             if (existing >= 0 && w->slot[existing].host == host0) {
                 if (rw && !w->slot[existing].rw) {
-                    if (mprotect(w->base + (va - w->va_lo), WPAGE, PROT_READ | PROT_WRITE) == 0) {
+                    uint8_t *hp = win_host_for(w, va);
+                    if (hp && mprotect(hp, WPAGE, PROT_READ | PROT_WRITE) == 0) {
                         w->slot[existing].rw = 1;
                         w->rw_n++;
                         done = 1;
@@ -897,16 +1085,30 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                     done = 1;
                 }
             } else {
-                if (existing >= 0) erase(w, (uint32_t)existing);
                 /* Direct L3 table lookup via WalkCache (1 lookup instead of 8-32 full hv_mmu_walk calls). */
-                int ap_table = 0;
-                const uint64_t *l3_host = hv_mmu_el0_l3_table(cpu, va, &ap_table);
+                int ap_table = 0, uxn_table = 0;
+                const uint64_t *l3_host = hv_mmu_el0_l3_table(cpu, va, &ap_table, &uxn_table);
                 uint32_t l3_idx0 = (uint32_t)((va >> HV_TLB_PAGE_BITS) & 2047u);
+                HvAccess acc = write ? HV_ACC_WRITE : HV_ACC_READ;
+                /* win2 strictly maps non-executable (UXN=1) data pages so JSC JIT pages never enter win2. */
+                int win2_uxn_ok = 1;
+                if (is_win2) {
+                    if (l3_host) {
+                        uint64_t d0 = __atomic_load_n(&l3_host[l3_idx0], __ATOMIC_RELAXED);
+                        if ((d0 & 0x403ull) != 0x403ull || !(((d0 >> 54) & 1u) | (uint64_t)uxn_table))
+                            win2_uxn_ok = 0;
+                    } else {
+                        HvWalk wk0;
+                        hv_mmu_walk(cpu, va, acc, 0, &wk0);
+                        if (wk0.fsc || wk0.x) win2_uxn_ok = 0;
+                    }
+                }
+                if (win2_uxn_ok) {
+                if (existing >= 0) erase(w, (uint32_t)existing);
                 const uint64_t oa_mask = 0x0000ffffffffffffull;
                 uint32_t run = 1;
                 uint64_t l2_end = (va & ~(L2_REGION_BYTES - 1)) + L2_REGION_BYTES;
-                uint64_t run_lim = l2_end < w->va_hi ? l2_end : w->va_hi;
-                HvAccess acc = write ? HV_ACC_WRITE : HV_ACC_READ;
+                uint64_t run_lim = l2_end < r_hi ? l2_end : r_hi;
                 for (uint32_t k = 1; k < BATCH_MAX; k++) {
                     uint64_t va_k = va + (uint64_t)k * WPAGE;
                     if (va_k >= run_lim) break;
@@ -916,6 +1118,7 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                     if (l3_host) {
                         uint64_t desc = __atomic_load_n(&l3_host[l3_idx0 + k], __ATOMIC_RELAXED);
                         if ((desc & 0x403ull) != 0x403ull) break; /* valid 16 KB L3 leaf with AF=1 */
+                        if (is_win2 && !(((desc >> 54) & 1u) | (uint64_t)uxn_table)) break;
                         int ap = (int)((desc >> 6) & 3u);
                         int el0_acc = (ap & 1) && !(ap_table & 1);
                         if (!el0_acc) break;
@@ -925,7 +1128,7 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                     } else {
                         HvWalk wk;
                         hv_mmu_walk(cpu, va_k, acc, 0, &wk);
-                        if (wk.fsc || wk.block_size < WPAGE || !wk.r) break;
+                        if (wk.fsc || wk.block_size < WPAGE || !wk.r || (is_win2 && wk.x)) break;
                         pa_k = wk.pa & ~(WPAGE - 1);
                         wk_w = wk.w;
                     }
@@ -946,9 +1149,9 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                     if (run < 6 && w->n + 16 < MAXPAGES) {
                         uint64_t cl_bytes = l3_host ? (256ull * 1024) : (128ull * 1024);
                         uint64_t cl_base = va & ~(cl_bytes - 1);
-                        uint64_t cl_lo = cl_base < w->va_lo ? w->va_lo : cl_base;
+                        uint64_t cl_lo = cl_base < r_lo ? r_lo : cl_base;
                         uint64_t cl_hi = cl_base + cl_bytes;
-                        if (cl_hi > w->va_hi) cl_hi = w->va_hi;
+                        if (cl_hi > r_hi) cl_hi = r_hi;
                         if (cl_hi > l2_end) cl_hi = l2_end;
                         uint64_t skip_end = va + (uint64_t)run * WPAGE;
                         uint64_t r_va = 0;
@@ -965,7 +1168,7 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                                 if (l3_host) {
                                     uint32_t idx_k = (uint32_t)((vk >> HV_TLB_PAGE_BITS) & 2047u);
                                     uint64_t desc = __atomic_load_n(&l3_host[idx_k], __ATOMIC_RELAXED);
-                                    if ((desc & 0x403ull) == 0x403ull) {
+                                    if ((desc & 0x403ull) == 0x403ull && (!is_win2 || (((desc >> 54) & 1u) | (uint64_t)uxn_table))) {
                                         int ap = (int)((desc >> 6) & 3u);
                                         if ((ap & 1) && !(ap_table & 1)) {
                                             pa_k = desc & oa_mask & ~(WPAGE - 1);
@@ -976,7 +1179,7 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                                 } else {
                                     HvWalk wk;
                                     hv_mmu_walk(cpu, vk, HV_ACC_READ, 0, &wk);
-                                    if (!wk.fsc && wk.block_size >= WPAGE && wk.r) {
+                                    if (!wk.fsc && wk.block_size >= WPAGE && wk.r && !(is_win2 && wk.x)) {
                                         pa_k = wk.pa & ~(WPAGE - 1);
                                         wk_w = wk.w;
                                         wk_ok = 1;
@@ -1008,7 +1211,7 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                         }
                         if (r_len && map_run_locked(m, w, r_va, r_host, r_len, r_rw) == 0) mapped_pages += r_len;
                     }
-                    if (va >= WIN_SHARED_LO && ((va - WIN_SHARED_LO) >> 25) < WIN_SHARED_CHUNKS) {
+                    if (!is_win2 && va >= WIN_SHARED_LO && ((va - WIN_SHARED_LO) >> 25) < WIN_SHARED_CHUNKS) {
                         uint32_t ch = (uint32_t)((va - WIN_SHARED_LO) >> 25);
                         if (!((w->shared_mask[ch >> 6] >> (ch & 63)) & 1u)) {
                             uint64_t la = 0, ld = 0;
@@ -1023,6 +1226,7 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                         }
                     }
                 }
+                }
             }
         }
     }
@@ -1031,6 +1235,10 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
         if (done) {
             m->stats.win_maps++;
             m->stats.win_pages += mapped_pages;
+            if (is_win2) {
+                m->stats.win2_maps++;
+                m->stats.win2_pages += mapped_pages;
+            }
         } else {
             m->stats.win_misses++;
         }

@@ -30,8 +30,8 @@ typedef struct HvWalk {
 
 /* el is the EL whose permissions apply (0 for LDTR/STTR at EL1). */
 void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out);
-/* Return the host 16 KB L3 table (2048 descriptors, 32 MiB) and hierarchical ap_table for EL0 VA `va`, or NULL. */
-const uint64_t *hv_mmu_el0_l3_table(HvCpu *cpu, uint64_t va, int *ap_table_out);
+/* Return the host 16 KB L3 table (2048 descriptors, 32 MiB) and hierarchical ap_table/uxn_table for EL0 VA `va`, or NULL. */
+const uint64_t *hv_mmu_el0_l3_table(HvCpu *cpu, uint64_t va, int *ap_table_out, int *uxn_table_out);
 
 void hv_tlb_flush(HvCpu *cpu);
 void hv_tlb_flush_va(HvCpu *cpu, uint64_t va);

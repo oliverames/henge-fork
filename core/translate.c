@@ -82,7 +82,7 @@ typedef struct {
 #define GROUP_INSNS 48       /* and instructions */
 typedef struct {
     int32_t lo, hi;       /* bytes touched, relative to the base at the first access */
-    uint8_t store, base, slot, live, need_slot, win;
+    uint8_t store, base, slot, live, need_slot, win, win_reloaded;
     uint16_t first, last, end;
     uint32_t copy_at;
 } Group;
@@ -213,6 +213,7 @@ static inline int get_memop(Emit *e, uint32_t i, uint32_t insn, HvMemOp *out) {
 #define SUB_LSL(d, n, m, sh) (0xcb000000u | (m) << 16 | (sh) << 10 | (n) << 5 | (d))
 #define SUB_X(d, n, m) (0xcb000000u | (m) << 16 | (n) << 5 | (d))
 #define ADD_EXT(d, n, m, opt, sh) (0x8b200000u | (m) << 16 | (opt) << 13 | (sh) << 10 | (n) << 5 | (d))
+#define EOR_LSR(d, n, m, sh) (0xca400000u | (uint32_t)(m) << 16 | (uint32_t)(sh) << 10 | (uint32_t)(n) << 5 | (uint32_t)(d))
 
 static void put(Emit *e, uint32_t w);
 
@@ -2046,6 +2047,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             use_pin2 = 1;
         } else {
             /* Reload win_base or gaddend and pin hb in x7 (keeping e->pin_grp live in x15) when possible, else x15. */
+            if (grp->win) grp->win_reloaded = 1;
             if (!grp->win && !e->pin_win && e->pin_grp >= 0 && !both_stolen) {
                 host = 7;
                 use_pin2 = 1;
@@ -2592,8 +2594,39 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     if (win) {
         uint32_t win_join_hot = e->n;
         cold_on(e);
+        int w2s = hv_window_win2_shift();
+        int use_win2 = w2s && win_cbnz != ~0u && win_keep && addr != 7 && addr != 15 && (reg_offset || host != addr);
+        uint32_t win2_miss = ~0u, win2_adr = ~0u;
+        if (use_win2) {
+            uint32_t cold_win2 = e->n;
+            plink(e, win_cbnz, 0, cold_win2, 1);
+            put(e, LDR_X(15, 28, HV_CPU_WIN2_TAG));
+            put(e, EOR_LSR(15, 15, addr, w2s));
+            win2_miss = e->n;
+            put(e, CBNZ_X(15));
+            put(e, LDR_X(7, 28, HV_CPU_WIN2_BASE));
+            if (!reg_offset) put(e, ADD_LSL(host, addr, 7, 0));
+            if (rt_stolen && !plain_load) put(e, LDR_X(rt, 28, slot_of(op.rt)));
+            if (rt2_stolen && rt2 != rt && !plain_load) put(e, LDR_X(rt2, 28, slot_of(op.rt2)));
+            put(e, out);
+            win2_adr = e->n;
+            put(e, 0x1000001fu); /* adr xzr, cold_full (Lsw_tlb) */
+            if (op.load) {
+                if (rt_stolen) put(e, STR_X(rt, 28, slot_of(op.rt)));
+                if (rt2_stolen) put(e, STR_X(rt2, 28, slot_of(op.rt2)));
+            }
+            if (op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST) put_add_imm(e, op.rn, op.rn, op.imm);
+            put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
+            put(e, B_OP);
+            plink(e, e->n - 1, 1, win_join_hot, 0);
+        }
         uint32_t cold_full = e->n;
-        if (win_cbnz != ~0u) plink(e, win_cbnz, 0, cold_full, 1);
+        if (use_win2) {
+            plink(e, win2_miss, 1, cold_full, 1);
+            plink(e, win2_adr, 1, cold_full, 1);
+        } else if (win_cbnz != ~0u) {
+            plink(e, win_cbnz, 0, cold_full, 1);
+        }
         plink(e, win_adr, 0, cold_full, 1);
         int32_t tlb = put_tlb_slot(e, T, U, addr, el_idx);
         put(e, LDP_X_S(U, T, T, tlb)); /* U = tag, T = addend */
@@ -3696,7 +3729,22 @@ static void emit_ool(Emit *e) {
         }
         if (o->kind == OOL_GROUP) {
             Group *g = &e->grp[o->pc];
-            if (g->win && !g->need_slot && compact(e) && !e->flat && !hv_knob[HV_K_TEST3] && !o->cold) {
+            if (g->win && !g->need_slot && !g->win_reloaded && compact(e) && !e->flat && !hv_knob[HV_K_TEST3] && !o->cold) {
+                int w2s = hv_window_win2_shift();
+                if (w2s && o->addr != 7 && o->addr != 15) {
+                    /* Dynamic secondary EL0 heap window (HV_WIN2): pin x15 = win2_base + ch and jump back
+                       into the hot grouped body (each access hits host RAM in 1 instruction). */
+                    put(e, LDR_X(15, 28, HV_CPU_WIN2_TAG));
+                    put(e, EOR_LSR(15, 15, o->addr, w2s));
+                    uint32_t w2_miss = e->n;
+                    put(e, CBNZ_X(15));
+                    put(e, LDR_X(7, 28, HV_CPU_WIN2_BASE));
+                    put(e, ADD_LSL(15, o->addr, 7, 0));
+                    put(e, LDR_X(7, 28, HV_CPU_WIN_BASE));
+                    put(e, B_OP);
+                    plink(e, e->n - 1, 1, o->join, 0);
+                    link_here(e, w2_miss, 1);
+                }
                 /* Out-of-window EL0 group (e.g. 64-512 GB heap): check the software TLB once for the whole
                    span and jump back into the hot pinned body instead of running N ungrouped cold lookups. */
                 int64_t len = g->hi - g->lo;
@@ -4167,6 +4215,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
         Group *g = &e->grp[k];
         g->live = g->last > g->first ? 1 : 0;
         g->need_slot = 0;
+        g->win_reloaded = 0;
     }
     uint16_t slot_free[GROUP_SLOTS] = {0};
     for (uint32_t k = 0; k < e->ngrp; k++) {

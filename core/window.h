@@ -13,7 +13,17 @@
 struct HvMachine;
 struct HvPerCpu;
 
+#ifndef HV_PRESERVE_MOST
+#if defined(__clang__) && defined(__aarch64__) && defined(__APPLE__)
+#define HV_PRESERVE_MOST __attribute__((preserve_most))
+#else
+#define HV_PRESERVE_MOST
+#endif
+#endif
+
 int hv_window_enabled(void);                  /* mode, or 0 */
+int hv_window_win2_shift(void);               /* secondary heap window log2 size (30..36), or 0 */
+HV_PRESERVE_MOST void hv_window_note_hi_refill(HvCpu *cpu, uint64_t va); /* latch win2 on hot >=64GB UXN=1 heap */
 /* Up front, before any code is translated: reserve the machine-wide pool, or disable the knob. */
 int hv_window_reserve(struct HvMachine *m, int ncpus);
 void hv_window_pool_free(struct HvMachine *m); /* release the entire pool on machine teardown */
