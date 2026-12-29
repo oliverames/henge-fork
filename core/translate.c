@@ -132,6 +132,10 @@ typedef struct {
     uint32_t after[HV_MAX_BLOCK_INSNS + 1]; /* where each instruction's translation ends; [ntrans] is after trailing rc_flush */
     uint32_t insn_off[HV_MAX_BLOCK_INSNS];  /* hot word offset at start of guest instruction i */
     uint8_t insn_clean[HV_MAX_BLOCK_INSNS]; /* 1 if instruction i starts with no live pin_grp/pin_win/rc/group assumption */
+    uint8_t is_merge[HV_MAX_BLOCK_INSNS];   /* 1 if an earlier inlined forward branch targets guest instruction i */
+    struct { uint32_t at, ti; } fwd[MAX_OOL]; /* inlined forward conditional branches patched once insn_off[ti] is known */
+    uint32_t nfwd;
+    uint32_t sb_safe_end;                   /* exclusive upper bound of guest indices reachable for forward inlining */
     uint32_t cur_i;
     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
     int pin_grp;                        /* group index when host x15 holds base_at_first + lo + addend, else -1 */
@@ -1311,6 +1315,23 @@ static int try_inline_back_branch(Emit *e, uint32_t bare, uint64_t target, uint6
     return 1;
 }
 
+static int try_inline_fwd_branch(Emit *e, uint32_t bare, uint64_t target, uint64_t pc) {
+    /* A forward conditional branch whose target is already inside this superblock (a diamond if/guard
+       or early return) becomes a single direct hot branch with zero chain slot, zero cold stub, and
+       zero duplicate block translation at the merge point. */
+    if (!superblocks() || e->in_cold || e->no_ijc || !e->m->chain || e->m->trace || e->nfwd >= MAX_OOL) return 0;
+    if (target <= pc + 4 || ((target - e->block_va) & 3)) return 0;
+    uint64_t diff = (target - e->block_va) >> 2;
+    if (diff >= e->sb_safe_end) return 0;
+    uint32_t ti = (uint32_t)diff;
+    if (!e->is_merge[ti]) return 0;
+    e->fwd[e->nfwd].at = e->n;
+    e->fwd[e->nfwd].ti = ti;
+    e->nfwd++;
+    put(e, bare);
+    return 1;
+}
+
 /* Ends the block (returns 1), or 0 for a conditional branch the block goes on past. */
 static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     rc_flush(e, 7u, 0);
@@ -1342,7 +1363,8 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
             e->pin_grp = -1; /* put_hoisted_check only touches x15; keep pin_grp2 (x7) live */
             put_hoisted_check(e, 0x54000000u | cond, target, pc);
         }
-        if (!try_inline_back_branch(e, 0x54000000u | cond, target, pc, hoist)) {
+        if (!try_inline_back_branch(e, 0x54000000u | cond, target, pc, hoist) &&
+            !try_inline_fwd_branch(e, 0x54000000u | cond, target, pc)) {
             put(e, 0x54000000u | cond);
             put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
         }
@@ -1368,7 +1390,8 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
             e->pin_grp = -1; /* put_hoisted_check only touches x15; keep pin_grp2 (x7) live */
             put_hoisted_check(e, bare, target, pc);
         }
-        if (!try_inline_back_branch(e, bare, target, pc, hoist)) {
+        if (!try_inline_back_branch(e, bare, target, pc, hoist) &&
+            !try_inline_fwd_branch(e, bare, target, pc)) {
             put(e, bare);
             put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
         }
@@ -1398,7 +1421,8 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         e->pin_grp = -1; /* put_hoisted_check only touches x15; keep pin_grp2 (x7) live */
         put_hoisted_check(e, (bare & ~0x1fu) | s, target, pc);
     }
-    if (!try_inline_back_branch(e, (bare & ~0x1fu) | s, target, pc, hoist)) {
+    if (!try_inline_back_branch(e, (bare & ~0x1fu) | s, target, pc, hoist) &&
+        !try_inline_fwd_branch(e, (bare & ~0x1fu) | s, target, pc)) {
         put(e, (bare & ~0x1fu) | s);
         put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
     }
@@ -3289,6 +3313,52 @@ static int is_tpidr_mrs(uint32_t insn, uint32_t flags, int log) {
     return 0;
 }
 
+static void pre_scan_merges(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {
+    uint32_t clear_n = max < HV_MAX_BLOCK_INSNS ? max : HV_MAX_BLOCK_INSNS;
+    e->nfwd = 0;
+    e->sb_safe_end = 0;
+    memset(e->is_merge, 0, clear_n);
+    if (!superblocks() || e->no_ijc || !e->m->chain || e->m->trace) return;
+    uint32_t safe = 0;
+    for (; safe < clear_n; safe++) {
+        uint64_t pc = va + 4ull * safe;
+        if (safe > 0 && (pc == e->m->stop_pc || pc == e->m->stop_pc2)) break;
+        uint32_t insn = code[safe];
+        HvInsnKind k = hv_classify(insn);
+        if ((e->flags & HV_BLOCK_FPOFF) && k != HV_INSN_UNDEFINED && is_fp_insn(insn)) break;
+        if (k == HV_INSN_COPY || k == HV_INSN_PCREL || k == HV_INSN_LOAD_LITERAL ||
+            k == HV_INSN_MEMORY || k == HV_INSN_PREFETCH || k == HV_INSN_PAC) continue;
+        if (k == HV_INSN_BARRIER) {
+            uint32_t op2 = (insn >> 5) & 7;
+            if (op2 == 4 || op2 == 5 || op2 == 7) continue;
+            break;
+        }
+        if (k == HV_INSN_BRANCH) {
+            int cond = (insn & 0x7c000000) != 0x14000000 &&
+                       ((insn & 0xff000000) != 0x54000000 || (insn & 0xf) < 14);
+            if (cond && ((pc + 4) & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page && safe + 1 < 48) continue;
+            break;
+        }
+        break;
+    }
+    uint32_t end = safe;
+    if (safe < clear_n) {
+        uint64_t pc = va + 4ull * safe;
+        if (safe == 0 || (pc != e->m->stop_pc && pc != e->m->stop_pc2)) end = safe + 1;
+    }
+    e->sb_safe_end = end;
+    for (uint32_t i = 0; i < safe; i++) {
+        uint32_t insn = code[i];
+        if (hv_classify(insn) != HV_INSN_BRANCH) continue;
+        int64_t boff = (insn & 0xff000000u) == 0x54000000u ? (sext((insn >> 5) & 0x7ffff, 19) << 2)
+                     : (insn & 0x7e000000u) == 0x36000000u ? (sext((insn >> 5) & 0x3fff, 14) << 2)
+                                                           : (sext((insn >> 5) & 0x7ffff, 19) << 2);
+        if (boff <= 4) continue;
+        uint32_t ti = i + (uint32_t)(boff >> 2);
+        if (ti < end) e->is_merge[ti] = 1;
+    }
+}
+
 static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {
     e->ngrp = 0;
     uint32_t clear_n = max < HV_MAX_BLOCK_INSNS ? max : HV_MAX_BLOCK_INSNS;
@@ -3304,6 +3374,9 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
     for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
 #define KILL(r) (cur[(r) & 31] = -1)
     for (uint32_t i = 0; i < max && i < HV_MAX_BLOCK_INSNS; i++) {
+        if (e->is_merge[i]) {
+            for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
+        }
         uint32_t insn = code[i];
         uint64_t pc = va + 4ull * i;
         if (i > 0 && (pc == e->m->stop_pc || pc == e->m->stop_pc2)) break;
@@ -3613,6 +3686,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
 
     /* No prologue: hv_enter, chained exits and the indirect-branch cache all
        enter with guest x0 and x1 live. */
+    pre_scan_merges(e, code, max, b->va);
     plan_groups(e, code, max, b->va);
     uint32_t i = 0;
     int ended = 0;
@@ -3621,6 +3695,14 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         if (i > 0 && (pc == m->stop_pc || pc == m->stop_pc2)) break; /* so the dispatcher sees stop_pc at a block start */
         e->cur_pc = pc;
         e->cur_i = i;
+        if (e->is_merge[i]) {
+            rc_flush_all(e);
+            rc_reset(e);
+            e->pin_grp = -1;
+            e->pin_grp2 = -1;
+            e->pin_win = 0;
+            memset(e->val_kind, 0, sizeof e->val_kind);
+        }
         int in_grp = 0;
         if (!e->nogroup) {
             for (uint32_t g = 0; g < e->ngrp; g++) {
@@ -3654,6 +3736,12 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         put_branch_exit(e, b->va + 4ull * i, 1);
     } else {
         e->after[i] = e->n;
+    }
+    for (uint32_t k = 0; k < e->nfwd; k++) {
+        uint32_t at = e->fwd[k].at, ti = e->fwd[k].ti;
+        if (ti < i && hv_branch_retarget(&e->hot[at], (int64_t)e->insn_off[ti] - (int64_t)at)) continue;
+        if (e->nool < MAX_OOL) e->ool[e->nool++] = (Ool){.kind = OOL_EXIT, .at = at, .pc = b->va + 4ull * ti, .plain = 1};
+        else e->overflow = 1;
     }
     b->ninsns = i;
     uint32_t inline_words = e->n;

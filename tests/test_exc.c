@@ -469,6 +469,46 @@ int main(void) {
         hv_run(&c);
         check("fast_slow_mem", "real SMC falls back and increments flush_smc", m.stats.flush_smc - smc0, 1);
     }
+
+    /* Wave 35: internal forward diamond branches inside superblocks inline directly with zero slots/translations. */
+    {
+        static const uint32_t diamond_prog[] = {
+            0x36000061u, /* loop: tbz w1, #0, skip_odd (+12) */
+            0x8b010000u, /* add x0, x0, x1 */
+            0x910004c6u, /* add x6, x6, #1 (stolen reg mutated in diamond body) */
+            0xb4000046u, /* skip_odd: cbz x6, skip_stolen (+8, stolen reg branch) */
+            0x91000442u, /* add x2, x2, #1 */
+            0xd1000421u, /* skip_stolen: sub x1, x1, #1 */
+            0xb5ffff41u, /* cbnz x1, loop (-24) */
+            0xd503201fu, /* nop (stop) */
+        };
+        memcpy(code, diamond_prog, sizeof diamond_prog);
+        hv_invalidate_code(&m, ADDR(code));
+        int prev_sb = hv_knob[HV_K_SUPERBLOCKS];
+        int prev_hoist = hv_knob[HV_K_HOIST];
+        hv_knob[HV_K_SUPERBLOCKS] = 1;
+        hv_knob[HV_K_HOIST] = 1;
+        hv_flush_blocks(&m);
+        hv_cpu_reset(&c, &m);
+        c.x[0] = 0;
+        c.x[1] = 10;
+        c.x[2] = 0;
+        c.x[6] = 0;
+        c.pc = ADDR(code);
+        m.stop_pc = ADDR(code) + 28;
+        uint32_t slots0 = m.nslots;
+        uint64_t tr0 = m.stats.translations;
+        uint64_t ch0 = m.stats.chained;
+        hv_run(&c);
+        check("inline_fwd_diamond", "odd sum 9+7+5+3+1 == 25", c.x[0], 25);
+        check("inline_fwd_diamond", "stolen x6 == 5", c.x[6], 5);
+        check("inline_fwd_diamond", "x2 == 9", c.x[2], 9);
+        check("inline_fwd_diamond", "single superblock translated (no merge duplicate)", m.stats.translations - tr0, 1);
+        check("inline_fwd_diamond", "only trailing fall-through slot allocated", m.nslots - slots0, 1);
+        check("inline_fwd_diamond", "zero runtime chains", m.stats.chained - ch0, 0);
+        hv_knob[HV_K_SUPERBLOCKS] = prev_sb;
+        hv_knob[HV_K_HOIST] = prev_hoist;
+    }
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
