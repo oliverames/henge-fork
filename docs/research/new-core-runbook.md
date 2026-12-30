@@ -1,0 +1,91 @@
+# Oliver's Mac: Zero-JIT Signed-AOT Execution Core Runbook
+
+> **Living runbook** — re-read this file after any context compaction so the goal, architecture, invariants, and dated progress log stay intact across a long build.
+
+## 1. Product Goal & Bar
+- **Product:** A personal iOS app for Oliver's iPhone Duo (`Chickadee`, `iPhone19,4`, A20 Pro, iOS 27.4) that *is* his Mac (`macOS 27.2`, build `26B123`). Plug into any monitor + keyboard + mouse, tap the app, and macOS resumes from a saved state (or boots if none exists). Simple controls for sleep, hibernate, and shut down. Lives in **one signed `.ipa` + its disk/snapshot**.
+- **Zero-JIT Constraint:** **No pairing, no VPN, no debugger, no JIT region.** Every instruction executed on the phone is either **code-signed AOT ARM64 code** (compiled offline on MacBook Pro and embedded as signed frameworks/dylibs) or a **fast interpreter** for unknown/ephemeral code (or captured/pre-translated code).
+- **Performance Bar:** MacBook Neo-level performance (~48–50 Speedometer 3.0, crisp native-feeling desktop, sustained Hot and charging for hours).
+- **Fixed Rules:**
+  1. **Never** write to, move, or boot from `backups/2026-11-13-macos-27.2-post-onboarding-ssh-tailscale`. Always work on APFS `cp -c` clones under `~/Claude/henge-mac-work/`.
+  2. **Never** push Oliver's data, credentials, disk images, snapshots, or Apple's code/AOT translations to GitHub, CI, or any outside service. Only source code/tools/docs we write go to `oliverames/henge-fork`.
+  3. **Phone rule:** Hands off Chickadee until Oliver says `"phone is free"`.
+  4. **Mac rule:** Never run GPU/Metal random-input fuzz tests (`test_graphics_bounds` / fuzzers) on Oliver's Macs.
+
+## 2. Reference Numbers (Settled, Hot, 4 vCPUs, 8 GB RAM)
+- **Chickadee settled Hot baseline (`win0`, `HV_EL0_WINDOW=0, HV_SHARED_KEEP=1`):**
+  - Speedometer 3.0: **`4.40 ± 0.41`** (`105.6 s`), `IPC 1.45–1.53` (`P-IPC 1.76–1.88`, `P-core 55–69%`), `3.09` inline words/insn (`memory 1.89 = 61%`).
+  - Microbenchmarks: `JSC_20M 4–5 ms`, `CHASE_4M 20 ms`, `CHASE_32M 35 ms`, `COPY_320MB 13 ms`, `GETPID_100K 11.8 ms`, `SPAWN_50 3.87–6.75 ms`.
+- **MacBook Neo reference:** Speedometer 3.0 ~`48.6–50.4`, `SPAWN_50 ~1.7 ms`, `JSC_20M ~29 ms`.
+- **Native M2 Pro reference:** `JSC_20M 6–7 ms`, `CHASE_4M 16 ms`, `CHASE_32M 78 ms`, `COPY_320MB 8 ms`, `GETPID_100K 4.8 ms`, `SPAWN_50 1.92 ms`.
+
+## 3. Target Architecture (Zero-JIT Signed AOT + Direct Memory + InstantResume)
+
+### Pillar 1: Golden-State InstantResume (`host/snapshot.c`)
+- Boot once on MacBook Pro with deterministic hardened guest (no `SoftwareUpdate` / `STExtractionService` cryptex staging; fix `dt_fixup` early-boot race so `ignition` never fails Full Security).
+- Settle, save 8 GB `golden.snap` (`HENGESN1` LZ4 sparse), and verify identical kernel slide (`kslide`) and dyld shared-cache base across resumes.
+- On Chickadee: tap app -> restore `golden.snap` -> desktop in seconds, with fixed kernel & shared-cache slides matching the signed AOT image.
+
+### Pillar 2: Offline AOT Compiler & Signed Mach-O Image (`tools/henge-aot` + `core/aot.c`)
+- **Zero code patching at runtime:** All AOT code is immutable `PROT_READ | PROT_EXEC` Mach-O (`__TEXT,__text` in signed iOS framework(s), loaded via `dlopen` / linked dylibs, no StikJIT, no debugger, no `MAP_JIT`).
+- **One-to-one guest-ordered layout (Rosetta 2 principle):**
+  - Translate each guest instruction once, in original guest order, inside each 16 KB page, eliminating duplicated superblock tails and preserving instruction locality.
+  - **Intra-page branches (`B`, `BL`, `B.cond`, `CBZ`, `TBZ`):** Direct PC-relative ARM64 branches inside the same AOT page (zero dispatch overhead, zero exit checks on forward branches; single hoisted `exit_req` check on back-edges only).
+  - **Cross-page branches inside the same RO AOT image (kernel or shared cache):** Direct PC-relative ARM64 `B`/`BL` across pages when both pages live in the same immutable signed Mach-O (zero runtime table lookup, zero `exec_tag` check, zero code patching!).
+  - **Paired call/return:** Native host `BL` / `RET` or paired RSB return trampoline so Apple Silicon's hardware return stack predicts returns at ~100%.
+  - **Validation & slide safety:** Every AOT page entry records `(guest_va, content_sha256_or_xxh64, flags)`. Before first execution of a guest physical page, verify its 16 KB content hash once (cached per `HvRam` physical page generation). On any hash mismatch (e.g. modified page, reboot with different slide, unknown binary, JSC JIT code), seamlessly fall back to the fast zero-JIT interpreter.
+  - **Indirect calls / returns / cross-image edges:** Data-table lookup (`ret_tab` / `ijc` / `aot_page_map`) — pure data writes, zero code patching!
+
+### Pillar 3: Fast Zero-JIT Interpreter + Runtime-Generated Code Strategy (`core/interp.c`)
+- **iPhone-rules mode (`HV_IPHONE_RULES=1`):** Completely disables `hv_jit_init` / RWX mapping on Mac so every single guest instruction runs via signed AOT + interpreter, enforcing Chickadee's 64 GB high-VA cap and 4 vCPUs / 8 GB RAM.
+- **Fast threaded ARM64 interpreter (`core/interp.c`):** Computed-goto / tail-call threaded decoder running directly on `HvCpu` register state and fast SW-TLB, used for:
+  - Cold/unknown guest code (e.g., third-party binaries not yet in AOT image)
+  - Modified/SMC pages
+  - Fallback during boot before AOT pages are verified
+- **Making JSC / WebKit fast with zero JIT:**
+  1. Pre-translate WebKit/JavaScriptCore's **LLInt** (Low-Level Interpreter) and **Yarr** regex engine in the dyld shared cache as signed AOT code!
+  2. Investigate disabling JSC JIT (`JSC_useJIT=0`) vs capturing hot JSC/Wasm tiers vs accelerating LLInt in AOT — measure Speedometer 3.0 directly under both!
+  3. Capture hot runtime-generated code patterns if needed (nxnative-style captured AOT or guest-side tuning).
+
+### Pillar 4: Swing 1 Direct Hardware-Window Memory Path (`core/window.c` + `core/aot.c`)
+- **Why old `win3` failed to cut code size:** `core/translate.c:3050` restricted Mode 3 to compile-time const-VA confirmed-RO `[6, 14 GB)` loads (`<2%` of accesses), leaving `memory` at `1.88` vs `1.89` inline words/insn. Old Mode 2 bloated cold code `3×` (`8.4–9.3` w/i) because every memory site emitted a ~60-word private cascading cold fallback.
+- **New Swing 1 Design (No Inline SW-TLB Fallback, 1–2 Host Words Hot):**
+  - Drop per-process `win1` pool bloat (which hurt `SPAWN_50` `5×`).
+  - **Largest-first VA allocation inside Chickadee's 64 GB high-VA space (`0x7000000000–0x8000000000`):** Reserve windows before or coordinated with 8 GB guest RAM (zero 1.5 GB JIT RW view needed in zero-JIT mode — **that frees 1.5 GB of RAM AND 4 GB of high-VA on Chickadee!**).
+  - **Hot load/store:** Pinned window base register + range/tag check (elided via base proof for consecutive accesses) + native `[addr, win_base]` load/store -> **1–2 host words** hot, **2-word shared cold stub** (`BL shared_slow_mem_thunk`) instead of 60-word inline fallback!
+  - **Zero-fault coherence (Fixed Kernel Cooperating Guest / `pmap_*` Mirroring):** Mirror guest XNU `pmap_enter`/`pmap_remove`/`pmap_protect`/`pmap_switch` or intercept at verified kernel symbols so host Mach VM mappings stay warm across switches with minimal `SIGBUS` traps.
+
+### Pillar 5: Verified Native HLE for Hot Leaf Routines (`core/hle.c`)
+- Match verified read-only guest functions by exact content hash (`libsystem_platform` `memmove`/`memset`/`memcmp`/`strlen`/`bzero`, XNU `bzero`/`bcopy`/`pmap_zero_page`/`pmap_copy_page`).
+- Execute host ARM64 native routine 16 KB page at a time over guest RAM (preserving faults, page crossings, RO/code-page protection, and watchpoints), falling back cleanly on any edge case.
+
+### Pillar 6: Lockstep Differential Checker (`tests/lockstep.c` / `HV_LOCKSTEP=1`)
+- Run identical guest code (unit sequences, real extracted macOS 27.2 functions, and early boot) on both the reference JIT engine and the new AOT/interpreter core, comparing `x0..x30`, `sp`, `pc`, `nzcv`, `v0..v31`, and memory writes at every block boundary and stopping at the first mismatch.
+
+## 4. Additional Requirements & Verification Priorities
+1. **External Display (1440p & 4K):** Measure `devices/pvg_metal.m` / `host/pvg_mac.m` at `2560×1440` and `3840×2160`: frame time, buffer copies per frame, and memory footprint; determine whether CPU or GPU limits desktop responsiveness at those resolutions and fix whichever limits it.
+2. **macOS-Version-Agnostic AOT Pipeline:** `tools/henge-aot` takes the guest macOS disk/snapshot/extracted binaries as an input (never hard-coded to macOS 27.2 offsets or slides), so upgrading macOS on a clone is just rerunning the tool. Change one thing at a time (core first on 27.2, macOS version separately on a clone).
+3. **First Phone Checks (once Oliver says `"phone is free"`):**
+   1. Signed AOT framework loaded & executed with nothing attached (small, then 200–500 MB) — install, launch, RSS, and execution check.
+   2. New core's address-space reservations on Chickadee (without 1.5 GB JIT RW view).
+   3. Page-fault and `vm_remap` / `mprotect` cost for the Swing 1 memory design.
+   4. Snapshot save & resume at 8 GB on Chickadee.
+   5. One settled Hot baseline run on the old engine.
+
+## 5. Architecture Decisions & Ruled-Out Dead Ends
+- **Dropped:** App-extension multi-process isolation (Jetsam caps + `77.7K/s` EL1 SVC/copyin/out IPC).
+- **Dropped:** Identity-mapped `[448–512 GB]` heap (conflicts with 8 GB RAM inside Chickadee's 64 GB `0x7000000000–0x8000000000` ceiling).
+- **Dropped:** `build/hengevm-ref` (Hypervisor.framework) as desktop reference — it is an early-boot 1-vCPU diagnostic stub (`ISV=0: not handled` in AVPBooter).
+- **Bug Found (2026-12-30):** `host/dt_fixup.c` background scanner races with macOS 27.2 `ignition` Cryptex grafting; patching the ADT before `ignition` finishes causes `missing personalized manifest in full security: 2` -> `recovery-boot-mode=ignition-failure` reboot loop! `HV_NO_DT_FIXUP=1` eliminates it immediately.
+
+## 5. Dated Progress Log
+- **2026-12-30 16:00–17:05:** Completed Wave 85 (`346b01e`), Ideas Ledger (`ff39b09`), Chickadee settled Hot baselines (`win0` `4.40 ± 0.41`, `win3` `4.14 ± 0.53` dropped, `RUSAGE_INFO_V6` IPC/energy counters working). Cleanly released Chickadee (`CHICKADEE_RELEASED`).
+- **2026-12-30 17:10–17:22:** Branch `exp/new-core-swing1`. Verified backup `SHA256.txt`. Identified `dt_fixup.c` early-boot `ignition-failure` root cause; added `HV_NO_DT_FIXUP=1` and proved 3/3 clean reboots with hardened SoftwareUpdate.
+- **2026-12-30 17:22–17:48:** Fixed `host/snapshot.c` PCIe BAR restore bug (`hv_pcie_rebuild_bars`, eliminating 1M/s IRQ storm on INTID 70) + `HV_SNAPSHOT_ALLOW_CLONE=1`. Captured 8 GB `golden.snap` (`--no-pvg` / `pvg_metal.m`, 2.8 GB LZ4, restore in `1.06–1.20 s`), verified bit-identical shared-cache slides across resumes. Measured execution coverage (`99.85%` static RO on Desktop, `92.31%` on Speedometer 3.0; 99% covered by 55 kernel + 2,633 shared-cache + 299 binary pages), Speedometer Sync/Async split (`64.1%` / `35.9%`), dynamic VA range share (`[4–6 GB)` + `[6–14 GB)` = `80–88%` of all EL0 accesses in just `10 GB` VA!), and `JSC_useJIT=0` LLInt-only floor (`4.30 ± 0.53` vs `5.67 ± 0.49` = **75.8% retained with 100% static RO code**!). Audited 1440p/4K display (`docs/research/display-1440p-4k-audit.md`) and landed Fixes #1 and #5 in `devices/pvg_metal.m`.
+- **2026-12-30 17:48–17:56:** Built and verified complete Zero-JIT execution stack:
+  - `core/interp.{h,c}`, `core/interp_simd.S`, `tests/test_lockstep.c`: **43/43 differential lockstep tests PASS**, `151.3 MIPS` zero-JIT interpreter.
+  - `core/hle.{h,c}`, `tests/test_hle.c`: **ALL PASS** verified bulk-memory native HLE.
+  - `core/aot.{h,c}`, `tools/henge_aot.c`, `tests/test_aot.c`: **PASS (0 failures)** immutable `R-X` Mach-O AOT compiler + runtime verifier; `--mem=win1` achieves **`2.40` hot w/i (`1.80` on memory stream)** and **`1.00–1.05x`** reference JIT speed with **0 bytes of JIT allocated**.
+  - `ios/SignedAOTSpike/`: built & verified `HengeAOTSpikeSmall.framework` (81 KB) and `HengeAOTSpike.framework` (200 MB) iOS arm64 signed frameworks (`LC_CODE_SIGNATURE`, `codesign --verify --strict` valid).
+  - **MILESTONE — Zero-JIT Real macOS 27.2 Resume:** Resumed 8 GB `golden.snap` under `HV_IPHONE_RULES=1` (0 bytes RWX/MAP_JIT allocated!), reached live SSH in `10 s`, executed `uname -a; uptime` at `348.25M` insns/s across 4 vCPUs, and shut down cleanly!
+- **Next:** Compile real macOS 27.2 kernel + hot shared-cache + app pages into signed AOT `.dylib`s (`--mem=swtlb` and `--mem=win1`), benchmark Zero-JIT Signed-AOT macOS 27.2 + Speedometer 3.0 + HLE, and optimize Swing 1 toward MacBook Neo speed!

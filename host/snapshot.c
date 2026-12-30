@@ -699,7 +699,18 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
     }
     char disk_now[256];
     h.disk[sizeof h.disk - 1] = 0;
-    if (hv_vm_disk_identity(disk_now, sizeof disk_now) != 0 || strcmp(disk_now, h.disk)) {
+    int disk_ok = hv_vm_disk_identity(disk_now, sizeof disk_now) == 0 && !strcmp(disk_now, h.disk);
+    if (!disk_ok && getenv("HV_SNAPSHOT_ALLOW_CLONE")) {
+        /* Allow APFS cp -c clones whose sizes and exact mtimes match the saved disk/aux, differing only in st_ino. */
+        unsigned long long di1, ds1, ai1, as1, di2, ds2, ai2, as2;
+        char dm1[64] = "", am1[64] = "", dm2[64] = "", am2[64] = "";
+        if (sscanf(h.disk, "disk %llu %llu %63s aux %llu %llu %63s", &di1, &ds1, dm1, &ai1, &as1, am1) == 6 &&
+            sscanf(disk_now, "disk %llu %llu %63s aux %llu %llu %63s", &di2, &ds2, dm2, &ai2, &as2, am2) == 6 &&
+            ds1 == ds2 && as1 == as2 && !strcmp(dm1, dm2) && !strcmp(am1, am2)) {
+            disk_ok = 1;
+        }
+    }
+    if (!disk_ok) {
         close(fd);
         fprintf(stderr, "hengevm: snapshot: the disk changed since the save (%s, now %s)\n", h.disk, disk_now);
         return fail(err, errlen, "The Mac's disk has changed since it was saved.");
@@ -738,6 +749,7 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
         cpu_put(c, &cs[i]);
         c->cntvoff = m->cntvoff;
     }
+    hv_pcie_rebuild_bars(b->pcie);
     hv_gicv3_update(b->gic);
     if (b->snd) hv_virtio_snd_resume(b->snd);
     clock_gettime(CLOCK_MONOTONIC, &t1);

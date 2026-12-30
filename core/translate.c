@@ -2993,6 +2993,22 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     int win_bits = hv_window_enabled();
     int kwin_shift = hv_kwindow_shift();
     int block_el1 = (e->flags & HV_BLOCK_EL1) != 0;
+    if (hv_knob[HV_K_MEMRANGE] && !e->in_cold && !role && T != addr && U != addr) {
+        /* Dynamic VA range diagnostic (2 GB buckets across [0, 512 GB) + bucket 256 for >=512 GB).
+           Uses only non-flag-setting instructions on T/U; clears pin_win so T is never live across it. */
+        had_win = 0;
+        e->pin_win = 0;
+        put(e, UBFM_X(T, addr, 31, 38));                                  /* ubfx T, addr, #31, #8 */
+        put(e, UBFM_X(U, addr, 39, 55));                                  /* ubfx U, addr, #39, #17 (TBI-safe) */
+        put(e, 0xb4000040u | (uint32_t)U);                                /* cbz U, +2 */
+        put(e, 0xd2800000u | (256u << 5) | (uint32_t)T);                  /* movz T, #256 */
+        put(e, LDR_X(U, HV_HOST_CPU, block_el1 ? HV_CPU_MEM_VA2G1 : HV_CPU_MEM_VA2G0));
+        put(e, 0xb40000a0u | (uint32_t)U);                                /* cbz U, +5 (null guard) */
+        put(e, ADD_LSL(U, U, T, 3));                                      /* add U, U, T, lsl #3 */
+        put(e, LDR_X(T, U, 0));                                           /* ldr T, [U] */
+        put(e, 0x91000400u | ((uint32_t)T << 5) | (uint32_t)T);           /* add T, T, #1 */
+        put(e, STR_X(T, U, 0));                                           /* str T, [U] */
+    }
     uint8_t sp_tmp[4];
     int vec_win = vec_kind && !base_stolen && !(op.mode == HV_ADDR_POST && op.rm != 31);
     int win_kind = op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_PAIR || op.kind == HV_MEM_LDRA ||
@@ -5165,7 +5181,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
     memset(e->gid, -1, clear_n * sizeof e->gid[0]);
     memset(e->is_gend, 0, clear_n * sizeof e->is_gend[0]);
     memset(e->in_grp, 0, clear_n * sizeof e->in_grp[0]);
-    if (e->nogroup || e->slow_mem) return;
+    if (e->nogroup || e->slow_mem || hv_knob[HV_K_MEMRANGE]) return;
     /* HV_WINDOW_NOGROUP: user blocks leave every access to the window (an A/B against grouping's one TLB check). */
     static int win_nogroup = -1;
     if (win_nogroup < 0) win_nogroup = getenv("HV_WINDOW_NOGROUP") != NULL;
@@ -5808,6 +5824,13 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     }
     b->ninsns = i;
     uint32_t inline_words = e->n;
+    if (hv_knob[HV_K_PADPCT] > 0) {
+        /* Causal I-cache footprint diagnostic: unreachable NOPs placed after the terminating exit
+           so executed instruction count is unchanged while hot code footprint grows by PADPCT%. */
+        uint32_t pad = (inline_words * (uint32_t)hv_knob[HV_K_PADPCT] + 50u) / 100u;
+        if (pad > MAX_WORDS - e->n) pad = MAX_WORDS - e->n;
+        for (uint32_t p = 0; p < pad; p++) put(e, 0xd503201fu);
+    }
     cold_on(e);
     if (!e->nogroup && e->ngrp && emit_group_exits(e, b->va, i) != 0) return -1;
     emit_ool(e);

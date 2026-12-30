@@ -1204,6 +1204,7 @@ API_AVAILABLE(ios(17.0))
     CAMetalDisplayLink *link;
     __weak CAMetalLayer *link_layer;
     float target_hz;
+    uint32_t idle_vsyncs;
     _Atomic int stopped;
     _Atomic int shutdown_called;
 }
@@ -4785,12 +4786,17 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
             return;
         }
         if (!r->screen_dirty) {
-            os_unfair_lock_lock(&link_lock);
-            if (link == dl) dl.paused = YES;
-            os_unfair_lock_unlock(&link_lock);
+            /* Keep CAMetalDisplayLink alive for 8 clean vsyncs (~133 ms at 60 Hz) to eliminate
+               pause/wake beat judder against macOS's unsynchronized 60 Hz display timer during drags/scrolls. */
+            if (++idle_vsyncs >= 8u) {
+                os_unfair_lock_lock(&link_lock);
+                if (link == dl) dl.paused = YES;
+                os_unfair_lock_unlock(&link_lock);
+            }
             os_unfair_lock_unlock(&r->screen_lock);
             return;
         }
+        idle_vsyncs = 0;
         r->screen_dirty = NO;
         CAMetalLayer *target = r->layer;
         uint64_t generation = r->layer_generation;
@@ -4802,7 +4808,18 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         os_unfair_lock_unlock(&r->screen_lock);
 
         if (![r prepareScreenForLayer:target]) return;
+        /* Clamp drawableSize to physical monitor pixels so scaled HiDPI modes (e.g. 6016x3384 on a
+           4K monitor) downsample in one GPU pass instead of allocating 163-244 MB drawables. */
         CGSize want_size = CGSizeMake(W, H);
+        CGFloat scale = target.contentsScale > 0 ? target.contentsScale : 1.0;
+        CGFloat max_w = target.bounds.size.width * scale;
+        CGFloat max_h = target.bounds.size.height * scale;
+        if (max_w >= 64.0 && max_h >= 64.0 && (want_size.width > max_w || want_size.height > max_h)) {
+            CGFloat sx = max_w / want_size.width;
+            CGFloat sy = max_h / want_size.height;
+            CGFloat s = sx < sy ? sx : sy;
+            want_size = CGSizeMake(floor(want_size.width * s + 0.5), floor(want_size.height * s + 0.5));
+        }
         BOOL resized = !CGSizeEqualToSize(target.drawableSize, want_size);
         if (resized) {
             [CATransaction begin];

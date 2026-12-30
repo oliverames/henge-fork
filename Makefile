@@ -6,7 +6,7 @@ CFLAGS = -std=c11 -Wall -Wextra -O3 -g -Icore -Ihost -Idevices $(ENGINE_DEFS)
 B = build
 
 CORE = $(B)/classify.o $(B)/operands.o $(B)/translate.o $(B)/dispatch.o $(B)/mmu.o $(B)/memop.o \
-       $(B)/exception.o $(B)/sysreg.o $(B)/machine.o $(B)/window.o
+       $(B)/exception.o $(B)/sysreg.o $(B)/machine.o $(B)/window.o $(B)/interp.o $(B)/interp_simd.o $(B)/hle.o $(B)/aot.o
 HOST = $(B)/jit_region.o $(B)/enter.o $(B)/disk.o $(B)/legacy_vmm.o $(B)/legacy_vmm_policy.o
 DEV = $(B)/pvg_lite.o $(B)/pvg_metal.o $(B)/pvg_hash.o $(B)/platform.o $(B)/serial.o $(B)/gicv3.o $(B)/timer.o $(B)/pl011.o $(B)/pl031.o $(B)/cfg.o $(B)/bdif.o $(B)/pcie.o \
       $(B)/virtio.o $(B)/virtio_blk.o $(B)/virtio_net.o $(B)/virtio_input.o $(B)/virtio_snd.o $(B)/virtio_usb.o $(B)/virtio_balloon.o $(B)/xhci.o $(B)/vmapple.o $(B)/aes.o $(B)/pl061.o $(B)/metallib.o
@@ -82,6 +82,8 @@ $(B)/window.o: core/window.c core/*.h host/*.h | $(B)
 	$(CC) $(CFLAGS) -mgeneral-regs-only -c $< -o $@
 $(B)/%.o: core/%.c core/*.h host/*.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
+$(B)/%.o: core/%.S | $(B)
+	$(CC) $(ENGINE_DEFS) -c $< -o $@
 $(B)/%.o: host/%.c host/*.h core/*.h devices/*.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(B)/%.o: host/%.S | $(B)
@@ -435,3 +437,19 @@ test-devices-random: $(AB)/fuzz_devices
 # GPU, so not in `make test` (as test_pvg_lifecycle is not).
 $(B)/test_pvg_replay_cost: tests/test_pvg_replay_cost.m $(ENGINE) $(DEV)
 	$(CC) $(CFLAGS) -fobjc-arc $^ $(METAL_LIBS) -o $@
+
+# Zero-JIT Signed AOT compiler, snapshot extractor, and verification tests.
+$(B)/snap_extract: tools/snap_extract.c core/aot.h | $(B)
+	$(CC) $(CFLAGS) tools/snap_extract.c -lcompression -o $@
+
+$(B)/henge_aot: tools/henge_aot.c $(ENGINE) core/aot.h | $(B)
+	$(CC) $(CFLAGS) tools/henge_aot.c $(ENGINE) -o $@
+
+$(B)/test_lockstep: tests/test_lockstep.c $(ENGINE) | $(B)
+	$(CC) $(CFLAGS) tests/test_lockstep.c $(ENGINE) -o $@
+
+$(B)/test_hle: tests/test_hle.c $(ENGINE) | $(B)
+	$(CC) $(CFLAGS) tests/test_hle.c $(ENGINE) -o $@
+
+$(B)/test_aot: tests/test_aot.c $(ENGINE) $(B)/henge_aot | $(B)
+	$(CC) $(CFLAGS) tests/test_aot.c $(ENGINE) -o $@

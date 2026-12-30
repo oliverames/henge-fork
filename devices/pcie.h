@@ -55,5 +55,6 @@ void hv_pci_add_bar(HvPciDev *d, int bar, uint64_t size, int is64);
 int hv_pcie_attach(HvPcie *p, HvPciDev *d); /* returns the slot, or -1 */
 uint64_t hv_pci_bar_addr(HvPciDev *d, int bar);
 void hv_pci_set_intx(HvPciDev *d, int level);
+void hv_pcie_rebuild_bars(HvPcie *p);
 
 #endif

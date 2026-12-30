@@ -280,6 +280,7 @@ typedef struct HvPerCpu {
     uint64_t seen_pub_seq;   /* last m->jit_pub_seq this CPU synchronized with ISB */
     _Alignas(128) uint64_t seg_hits[HV_JIT_MAX_SEGS]; /* per-CPU block resolution hits per JIT segment (no cross-CPU atomic ping-pong) */
     uint64_t write_bloom[HV_WRITE_BLOOM_WORDS]; /* RAM pages mapped writable since last full TLB flush */
+    uint64_t *mem_va2g[2]; /* HV_MEM_RANGE_STATS: 257-entry 2 GB VA bucket counters [0]=EL0, [1]=EL1 */
 } HvPerCpu;
 _Static_assert(offsetof(HvPerCpu, fiq_line) == offsetof(HvPerCpu, irq_line) + 4, "irq_line and fiq_line must be adjacent for 8-byte load");
 
@@ -331,6 +332,9 @@ typedef struct HvMachine {
     int log;             /* 1: unknown sysregs, undefined instructions, unmapped accesses; 2: also every exception */
     int slow_mem;        /* tests: send every load and store through hv_mem_emulate */
     int no_fast_resume;  /* HV_NO_FAST_RESUME: disable fast SVC/ERET resume without dispatcher */
+    int no_jit;          /* HV_NO_JIT / HV_IPHONE_RULES: zero RWX/MAP_JIT; execute via signed AOT + interpreter */
+    int iphone_rules;    /* HV_IPHONE_RULES: enforce Chickadee zero-JIT + VA constraints on Mac */
+    struct HvAotRuntime *aot; /* Signed read-only AOT runtime (HV_AOT=/path/to/mod.dylib) */
     uint64_t switch_flush_pc[16]; /* HV_SWITCH_FLUSH>=3: kernel PCs of TLBI VMALLE1 seen within 20 us of a TTBR0 change */
     uint64_t stat_slow_mem; /* hv_mem_emulate calls */
     uint64_t access_pc;  /* guest PC of the load/store being emulated, for logs */
@@ -537,7 +541,7 @@ int hv_ic_ivau_drops(void);
 /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
-enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_JITSEGS, HV_K_SHAREDKEEP, HV_K_EL0WINDOW, HV_K_WIN2, HV_K_EL1WINDOW, HV_K_WALKCACHE, HV_K_REGCACHE, HV_K_COMPACT, HV_K_NOSTASH, HV_K_NOPIC, HV_K_SPTLB, HV_K_PATPL, HV_K_SHAREDIJC, HV_K_WIN2FIRST, HV_K_COUNT };
+enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_JITSEGS, HV_K_SHAREDKEEP, HV_K_EL0WINDOW, HV_K_WIN2, HV_K_EL1WINDOW, HV_K_WALKCACHE, HV_K_REGCACHE, HV_K_COMPACT, HV_K_NOSTASH, HV_K_NOPIC, HV_K_SPTLB, HV_K_PATPL, HV_K_SHAREDIJC, HV_K_WIN2FIRST, HV_K_PADPCT, HV_K_MEMRANGE, HV_K_COUNT };
 extern int hv_knob[HV_K_COUNT];
 int hv_knob_set(HvMachine *m, const char *name, int value);
 /* Debugging (HV_WATCH): which pages keep losing their translations. */

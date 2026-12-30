@@ -104,7 +104,7 @@ static void *profile_thread(void *unused) {
    the input file writes what it saw since the last time to NAME: where the host was, and
    which guest code. Guest addresses are symbolized afterwards (scratch/prof.py). */
 #define PROF_SLOTS (1u << 18)
-typedef struct { uint64_t va; uint32_t n, el; } ProfBlock;
+typedef struct { uint64_t va; uint32_t n, el, smc; } ProfBlock;
 static ProfBlock prof_blocks[PROF_SLOTS];
 static struct { void *start; const char *name; uint32_t n; } prof_fn[512];
 static int prof_nfn;
@@ -152,10 +152,11 @@ static void prof_sample(thread_act_t th) {
                     break;
                 }
         }
+        uint32_t smc = (b->ram && b->ram->page_gen && b->ram->page_gen[b->pg] > 0) ? 1u : 0u;
         uint32_t h = (uint32_t)((b->va >> 2) * 0x9e3779b1u) & (PROF_SLOTS - 1);
         for (int p = 0; p < 32; p++, h = (h + 1) & (PROF_SLOTS - 1)) {
             if (!prof_blocks[h].n || prof_blocks[h].va == b->va) {
-                prof_blocks[h].va = b->va, prof_blocks[h].el = el, prof_blocks[h].n++;
+                prof_blocks[h].va = b->va, prof_blocks[h].el = el, prof_blocks[h].smc |= smc, prof_blocks[h].n++;
                 break;
             }
         }
@@ -222,7 +223,7 @@ static void prof_dump(const char *path) {
         static ProfBlock sorted[PROF_SLOTS];
         memcpy(sorted, prof_blocks, sizeof sorted);
         qsort(sorted, PROF_SLOTS, sizeof sorted[0], prof_cmp_block);
-        for (uint32_t i = 0; i < 20000 && sorted[i].n; i++) fprintf(f, "b %u %llx %u\n", sorted[i].n, (unsigned long long)sorted[i].va, sorted[i].el);
+        for (uint32_t i = 0; i < PROF_SLOTS && sorted[i].n; i++) fprintf(f, "b %u %llx %u %u\n", sorted[i].n, (unsigned long long)sorted[i].va, sorted[i].el, sorted[i].smc);
         if (prof_pcs) { /* each hot run of host code as it stands, with its samples */
             qsort(prof_pcs, PROF_PCS, sizeof prof_pcs[0], prof_cmp_pc);
             HvMachine *pm = hv_vm_machine();

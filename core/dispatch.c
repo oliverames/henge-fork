@@ -8,8 +8,16 @@
 #include <dlfcn.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <errno.h>
+#include <sys/resource.h>
+extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);
+#endif
 
+#include "aot.h"
 #include "exception.h"
+#include "hle.h"
+#include "interp.h"
 #include "memop.h"
 #include "mmu.h"
 #include "sysreg.h"
@@ -28,6 +36,7 @@ static int poison_on(void) {
 }
 
 void hv_flush_blocks(HvMachine *m) {
+    if (m->no_jit) return;
     /* Every other CPU is parked (stop_the_world): the one moment the TLB layout can change. */
     if ((hv_knob[HV_K_TLBT] != 0) != hv_tlb_tmajor) {
         hv_tlb_tmajor = hv_knob[HV_K_TLBT] != 0;
@@ -812,7 +821,7 @@ static void *fast_resume(HvCpu *cpu) {
     if (off < 0) off = getenv("HV_NO_FAST_RESUME") != NULL;
     HvMachine *m = cpu->m;
     HvPerCpu *p = cpu->pc_state;
-    if (off || !m->chain || m->trace || m->log >= 2 || !p || cpu->pc == m->stop_pc || cpu->pc == m->stop_pc2 || cpu->halted || cpu->off) { if (m->stats_interval) m->stats.fr_fail[0]++; return NULL; }
+    if (off || (!m->chain && !m->aot) || m->trace || m->log >= 2 || !p || cpu->pc == m->stop_pc || cpu->pc == m->stop_pc2 || cpu->halted || cpu->off) { if (m->stats_interval) m->stats.fr_fail[0]++; return NULL; }
     if (__atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED) || __atomic_load_n(&m->flush_pending, __ATOMIC_RELAXED) ||
         __atomic_load_n(&m->stw_active, __ATOMIC_RELAXED)) {
         if (m->stats_interval) m->stats.fr_fail[1]++;
@@ -849,13 +858,35 @@ static void *fast_resume(HvCpu *cpu) {
         uint64_t *ent = tab + (size_t)hv_ijc_index(tag) * 2;
         code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
     }
-    if (!code) code = hv_ijc_resolve(cpu, va, flags); /* made already but not cached: cache it */
+    if (!code && m->aot) {
+        uint64_t fpa = 0;
+        uint32_t favail = 0;
+        const uint32_t *fcode = hv_mmu_fetch(cpu, va, &fpa, &favail);
+        if (fcode) {
+            code = hv_aot_lookup_for_cpu(m->aot, cpu, va, fpa, flags);
+            if (code) {
+                HvRam *ram = hv_ram_lookup(m, fpa);
+                if (ram) {
+                    uint64_t pg = (fpa - ram->pa) >> HV_AOT_PAGE_SHIFT;
+                    HvBlock tb = {
+                        .va = va, .pa = fpa, .flags = (uint16_t)flags, .sub_idx = 8u,
+                        .gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE),
+                        .ram = ram, .pg = pg, .code = (uint32_t *)code,
+                    };
+                    hv_ijc_fill_checked(cpu, &tb);
+                }
+            }
+        }
+    }
+    if (!code && m->jit.base) code = hv_ijc_resolve(cpu, va, flags); /* made already but not cached: cache it */
     if (code) {
         uintptr_t target = (uintptr_t)code;
-        uint64_t pub = __atomic_load_n(&m->jit_pub_seq, __ATOMIC_ACQUIRE);
-        if (p->seen_pub_seq != pub) {
-            p->seen_pub_seq = pub;
-            target |= 1u; /* signal _hv_helper_entry to run isb before entering code */
+        if (m->jit.base) {
+            uint64_t pub = __atomic_load_n(&m->jit_pub_seq, __ATOMIC_ACQUIRE);
+            if (p->seen_pub_seq != pub) {
+                p->seen_pub_seq = pub;
+                target |= 1u; /* signal _hv_helper_entry to run isb before entering code */
+            }
         }
         cpu->exit_reason = HV_EXIT_BRANCH;
         if (m->stats_interval) m->stats.fast_resumes++;
@@ -1189,6 +1220,84 @@ static void print_stats(HvCpu *cpu, int force) {
             last_busy = busy;
         }
         mach_port_deallocate(mach_task_self(), self);
+#ifdef __APPLE__
+        {
+            static struct rusage_info_v6 last_ru;
+            static int has_ru, ru_err_logged;
+            struct rusage_info_v6 ru;
+            memset(&ru, 0, sizeof ru);
+            int rc = proc_pid_rusage(getpid(), RUSAGE_INFO_V6, (rusage_info_t *)&ru);
+            if (rc == 0) {
+                if (has_ru && ru.ri_cycles >= last_ru.ri_cycles && ru.ri_instructions >= last_ru.ri_instructions) {
+                    static mach_timebase_info_data_t tb;
+                    if (!tb.denom) mach_timebase_info(&tb);
+                    double tick_s = (double)tb.numer / (double)tb.denom / 1e9;
+                    uint64_t di = ru.ri_instructions - last_ru.ri_instructions;
+                    uint64_t dc = ru.ri_cycles - last_ru.ri_cycles;
+                    uint64_t dpi = ru.ri_pinstructions - last_ru.ri_pinstructions;
+                    uint64_t dpc = ru.ri_pcycles - last_ru.ri_pcycles;
+                    uint64_t dei = di > dpi ? di - dpi : 0;
+                    uint64_t dec = dc > dpc ? dc - dpc : 0;
+                    double du = (double)(ru.ri_user_time - last_ru.ri_user_time) * tick_s;
+                    double ds = (double)(ru.ri_system_time - last_ru.ri_system_time) * tick_s;
+                    double e_mj = (ru.ri_energy_nj >= last_ru.ri_energy_nj) ? (double)(ru.ri_energy_nj - last_ru.ri_energy_nj) / 1e6 : 0.0;
+                    double pe_mj = (ru.ri_penergy_nj >= last_ru.ri_penergy_nj) ? (double)(ru.ri_penergy_nj - last_ru.ri_penergy_nj) / 1e6 : 0.0;
+                    fprintf(stderr,
+                            "  host rusage: insns %.2fB/s, cycles %.2fB/s, IPC %.2f, P-core %.1f%% insns / %.1f%% cyc (P-IPC %.2f, E-IPC %.2f), proc cpu %.0f%% (u %.0f%% s %.0f%%), energy %.0f mJ (P %.0f mJ, %.2f W)\n",
+                            (double)di / dt / 1e9, (double)dc / dt / 1e9,
+                            dc ? (double)di / (double)dc : 0.0,
+                            di ? 100.0 * (double)dpi / (double)di : 0.0,
+                            dc ? 100.0 * (double)dpc / (double)dc : 0.0,
+                            dpc ? (double)dpi / (double)dpc : 0.0,
+                            dec ? (double)dei / (double)dec : 0.0,
+                            100.0 * (du + ds) / dt, 100.0 * du / dt, 100.0 * ds / dt,
+                            e_mj, pe_mj, e_mj / 1000.0 / dt);
+                }
+                last_ru = ru;
+                has_ru = 1;
+            } else if (!ru_err_logged) {
+                fprintf(stderr, "  host rusage: proc_pid_rusage(V6) failed rc=%d errno=%d\n", rc, errno);
+                ru_err_logged = 1;
+            }
+        }
+#endif
+        if (hv_knob[HV_K_MEMRANGE]) {
+            static uint64_t last_va2g[2][257];
+            uint64_t cur[2][257];
+            memset(cur, 0, sizeof cur);
+            for (int c = 0; c < m->ncpus; c++) {
+                for (int el = 0; el < 2; el++) {
+                    uint64_t *p = m->percpu[c].mem_va2g[el];
+                    if (!p) continue;
+                    for (int b = 0; b < 257; b++) cur[el][b] += __atomic_load_n(&p[b], __ATOMIC_RELAXED);
+                }
+            }
+            uint64_t d0 = 0, d1 = 0;
+            uint64_t b0_4 = 0, b4_6 = 0, b6_14 = 0, b14_64 = 0, b64_448 = 0, b448_480 = 0, b480_512 = 0, b512p = 0;
+            for (int b = 0; b < 257; b++) {
+                uint64_t v0 = cur[0][b] >= last_va2g[0][b] ? cur[0][b] - last_va2g[0][b] : cur[0][b];
+                uint64_t v1 = cur[1][b] >= last_va2g[1][b] ? cur[1][b] - last_va2g[1][b] : cur[1][b];
+                d0 += v0;
+                d1 += v1;
+                if (b < 2) b0_4 += v0;
+                else if (b < 3) b4_6 += v0;
+                else if (b < 7) b6_14 += v0;
+                else if (b < 32) b14_64 += v0;
+                else if (b < 224) b64_448 += v0;
+                else if (b < 240) b448_480 += v0;
+                else if (b < 256) b480_512 += v0;
+                else b512p += v0;
+            }
+            memcpy(last_va2g, cur, sizeof cur);
+            double tot = (double)(d0 + d1) + 1e-9;
+            double e0 = (double)d0 + 1e-9;
+            fprintf(stderr,
+                    "  dyn mem accesses/s: total %.2fM (EL0 %.1f%% / EL1 %.1f%%); EL0 %.2fM/s: 0-4G %.1f%%, 4-6G %.1f%%, shared 6-14G %.1f%%, 14-64G %.1f%%, 64-448G %.1f%%, heap 448-480G %.1f%%, heap 480-512G %.1f%%, >=512G %.1f%%\n",
+                    (double)(d0 + d1) / dt / 1e6, 100.0 * (double)d0 / tot, 100.0 * (double)d1 / tot,
+                    (double)d0 / dt / 1e6, 100.0 * b0_4 / e0, 100.0 * b4_6 / e0, 100.0 * b6_14 / e0,
+                    100.0 * b14_64 / e0, 100.0 * b64_448 / e0, 100.0 * b448_480 / e0,
+                    100.0 * b480_512 / e0, 100.0 * b512p / e0);
+        }
         fprintf(stderr, "  whole-TLB flushes/s: TLBI all here %.0f, TLBI all shared %.0f, SCTLR %.0f, TTBR1 %.0f, TCR %.0f, MAIR %.0f, range of all %.0f, requests overflowed %.0f\n",
                 RATE(flush_why[0]), RATE(flush_why[1]), RATE(flush_why[2]), RATE(flush_why[3]), RATE(flush_why[4]), RATE(flush_why[5]),
                 RATE(flush_why[6]), RATE(flush_why[7]));
@@ -1365,6 +1474,28 @@ static void print_stats(HvCpu *cpu, int force) {
                 100 * RATE(why[3]) / tot, 100 * RATE(why[4]) / tot, 100 * RATE(why[5]) / tot);
     }
 #undef RATE
+    if (m->aot) {
+        static HvAotStats last_aot;
+        HvAotStats as = m->aot->stats;
+        uint64_t dl = as.lookups - last_aot.lookups;
+        uint64_t dh = as.hits - last_aot.hits;
+        uint64_t dm = as.misses - last_aot.misses;
+        fprintf(stderr,
+                "  aot: lookups %.1fK/s (hit %.1f%%, hits %.1fK/s, misses %.1fK/s), hash_checks %llu (mismatch %llu), "
+                "dispatch %.1fK/s (hits %.1fK/s), slow_mem %.1fK/s (refill %.1fK/s emul %.1fK/s), helper %.1fK/s, win_faults %.1fK/s\n",
+                (double)dl / dt / 1e3, dl ? 100.0 * (double)dh / (double)dl : 0.0,
+                (double)dh / dt / 1e3, (double)dm / dt / 1e3,
+                (unsigned long long)(as.hash_checks - last_aot.hash_checks),
+                (unsigned long long)(as.hash_mismatches - last_aot.hash_mismatches),
+                (double)(as.dispatch_calls - last_aot.dispatch_calls) / dt / 1e3,
+                (double)(as.dispatch_hits - last_aot.dispatch_hits) / dt / 1e3,
+                (double)(as.slow_mem_calls - last_aot.slow_mem_calls) / dt / 1e3,
+                (double)(as.slow_mem_refills - last_aot.slow_mem_refills) / dt / 1e3,
+                (double)(as.slow_mem_emulates - last_aot.slow_mem_emulates) / dt / 1e3,
+                (double)(as.helper_calls - last_aot.helper_calls) / dt / 1e3,
+                (double)(as.win_faults - last_aot.win_faults) / dt / 1e3);
+        last_aot = as;
+    }
     if (m->prof) print_profile(m);
     /* The five busiest system registers or SYS operations (reads + writes) this interval. */
     for (int k = 0; k < 14; k++) {
@@ -1560,6 +1691,14 @@ static int host_pointer_check(HvCpu *cpu, uint64_t prev_pc) {
     return 0;
 }
 
+static __thread uint64_t aot_interp_skip_page = ~0ull;
+
+static int aot_interp_stop(HvCpu *c, uint64_t pc) {
+    uint64_t pva = pc & ~((uint64_t)HV_AOT_PAGE_SIZE - 1ull);
+    if (pva == aot_interp_skip_page) return 0;
+    return hv_aot_has_page(c->m->aot, pc, block_flags(c));
+}
+
 static int run_loop(HvCpu *cpu, int one) {
     HvMachine *m = cpu->m;
     uint32_t since_tick = 0;
@@ -1616,6 +1755,74 @@ static int run_loop(HvCpu *cpu, int one) {
             if (!m->stop_hook) return HV_EXIT_HALT;
             m->stop_hook(cpu);
             pending_chain = NULL; /* every call must come back through here */
+        }
+
+        if (m->aot) {
+            uint64_t apa = 0;
+            uint32_t aavail = 0;
+            const uint32_t *acode = hv_mmu_fetch(cpu, cpu->pc, &apa, &aavail);
+            if (!acode) {
+                pending_chain = NULL;
+                want_nogroup = 0;
+                if (cpu->pc == last_fault) return HV_EXIT_FAULT_LOOP;
+                last_fault = cpu->pc;
+                continue;
+            }
+            last_fault = ~0ull;
+            uint32_t aflags = block_flags(cpu);
+            void *aot_entry = hv_aot_lookup_for_cpu(m->aot, cpu, cpu->pc, apa, aflags);
+            if (aot_entry) {
+                if (cpu->pc_state && cpu->pc_state->ijc && cpu->pc != m->stop_pc && cpu->pc != m->stop_pc2) {
+                    HvRam *aram = hv_ram_lookup(m, apa);
+                    if (aram) {
+                        uint64_t apg = (apa - aram->pa) >> HV_AOT_PAGE_SHIFT;
+                        HvBlock tb = {
+                            .va = cpu->pc, .pa = apa, .flags = (uint16_t)aflags, .sub_idx = 8u,
+                            .gen = __atomic_load_n(&aram->page_gen[apg], __ATOMIC_ACQUIRE),
+                            .ram = aram, .pg = apg, .code = (uint32_t *)aot_entry,
+                        };
+                        hv_ijc_fill_checked(cpu, &tb);
+                    }
+                }
+                pending_chain = NULL;
+                cpu->exit_reason = HV_EXIT_BRANCH;
+                cpu->last_stub = 0;
+                cpu->icount++;
+                if (cpu->pc_state) cpu->pc_state->blocks++;
+                if (m->stats_interval && cpu->index == 0 && (cpu->pc_state->blocks & 0xffff) == 0) print_stats(cpu, 0);
+                hv_aot_enter(cpu, aot_entry);
+                last_reason = cpu->exit_reason;
+                if (cpu->halted) return HV_EXIT_HALT;
+                if (cpu->exit_reason == HV_EXIT_WFI) {
+                    if (wait_for_interrupt(cpu) != 0) return HV_EXIT_WFI;
+                } else if (cpu->exit_reason != HV_EXIT_BRANCH && cpu->exit_reason != HV_EXIT_EXCEPTION &&
+                           cpu->exit_reason != HV_EXIT_SYSREG && cpu->exit_reason != HV_EXIT_FLUSH) {
+                    return (int)cpu->exit_reason;
+                }
+                if (one) return HV_EXIT_BRANCH;
+                continue;
+            }
+        }
+
+        if (m->no_jit) {
+            aot_interp_skip_page = cpu->pc & ~((uint64_t)HV_AOT_PAGE_SIZE - 1ull);
+            cpu->exit_reason = HV_EXIT_BRANCH;
+            hv_fp_leave(cpu);
+            uint64_t ran = hv_interp_run(cpu, one ? 1 : 4096, m->aot ? aot_interp_stop : NULL);
+            hv_fp_enter(cpu);
+            cpu->icount += ran;
+            if (cpu->pc_state) cpu->pc_state->blocks += ran ? ran : 1;
+            if (m->stats_interval && cpu->index == 0 && (cpu->icount & 0x3ffff) < 4096) print_stats(cpu, 0);
+            last_reason = cpu->exit_reason;
+            if (cpu->halted) return HV_EXIT_HALT;
+            if (cpu->exit_reason == HV_EXIT_WFI) {
+                if (wait_for_interrupt(cpu) != 0) return HV_EXIT_WFI;
+            } else if (cpu->exit_reason != HV_EXIT_BRANCH && cpu->exit_reason != HV_EXIT_EXCEPTION &&
+                       cpu->exit_reason != HV_EXIT_SYSREG && cpu->exit_reason != HV_EXIT_FLUSH) {
+                return (int)cpu->exit_reason;
+            }
+            if (one) return HV_EXIT_BRANCH;
+            continue;
         }
 
         if ((m->log || m->gen_checks) && cpu->el && (cpu->sctlr_el1 & 1) && !((cpu->pc >> 55) & 1) && cpu->pc >= 0x100000000ull) { /* EL1 at a user address: how did we get here? */

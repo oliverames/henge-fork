@@ -17,6 +17,7 @@
 
 #include "usb_host.h"
 #include "window.h"
+#include "aot.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -188,7 +189,8 @@ static int fail(char *err, size_t n, const char *msg) {
    there, for a crash report cannot. */
 static struct sigaction prior_ill, prior_bus, prior_segv;
 static void on_ill(int sig, siginfo_t *info, void *ctx) {
-    if (sig != SIGILL && hv_window_signal(&m, info, ctx)) return; /* a user page entering the window (window.c) */
+    if (sig != SIGILL && hv_window_signal(&m, info, ctx)) return; /* a user page entering the window (window.c / AOT win1) */
+    if (sig != SIGILL && m.aot && hv_aot_window_signal(m.aot, &m, info, ctx)) return; /* AOT standalone window or fallback */
     ucontext_t *uc = ctx;
     uint64_t pc = uc->uc_mcontext->__ss.__pc, rx = (uint64_t)(uintptr_t)m.jit.base, size = (uint64_t)m.jit.capacity * 4;
     uint64_t used = (uint64_t)hv_jit_extent(&m.jit) * 4;
@@ -372,13 +374,36 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         return fail(err, errlen, "Cannot build the machine (not enough memory for the guest's RAM?).");
     /* Reserve EL0 windows AFTER guest RAM is mapped so large pools never starve ram.tmp's 8 GB VA slot. */
     hv_window_reserve(&m, ncpus);
+    const char *aot_env = getenv("HV_AOT");
+    if (aot_env && *aot_env) {
+        m.aot = calloc(1, sizeof *m.aot);
+        if (!m.aot) return fail(err, errlen, "Out of memory allocating AOT runtime.");
+        hv_aot_init(m.aot);
+        char *copy = strdup(aot_env);
+        char *saveptr = NULL;
+        for (char *tok = strtok_r(copy, ",:", &saveptr); tok; tok = strtok_r(NULL, ",:", &saveptr)) {
+            if (!*tok) continue;
+            if (hv_aot_load_dylib(m.aot, tok) != 0) {
+                fprintf(stderr, "hengevm: HV_AOT: failed to load %s\n", tok);
+            } else {
+                const HvAotModule *mod = m.aot->modules[m.aot->nmodules - 1];
+                fprintf(stderr, "hengevm: HV_AOT: loaded %s (mode=%s pages=%u insns=%u hot_w=%u cold_w=%u)\n",
+                        tok, mod->mem_mode == HV_AOT_MEM_WIN1 ? "win1" : "swtlb",
+                        mod->npages, mod->total_insns, mod->total_hot_words, mod->total_cold_words);
+            }
+        }
+        free(copy);
+        fprintf(stderr, "hengevm: HV_AOT: %u module(s) active, %u total pages indexed\n",
+                m.aot->nmodules, m.aot->ht_count);
+    }
     if (hv_vmapple_load_rom(&board, c->rom) != 0) return fail(err, errlen, "Cannot read the ROM (AVPBooter.vmapple2.bin).");
     hv_vmapple_reset_cpu(&board);
     int account_compat = c->account_compat && !c->installer;
     if (getenv("HV_ACCOUNT_COMPAT")) account_compat = !c->installer; /* bring-up and tests */
     if (account_compat) hv_legacy_vmm_configure(&m);
-    hv_dt_fixup_set_identity(c->installer ? NULL : &id);
-    dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM,
+    int no_dt = getenv("HV_NO_DT_FIXUP") != NULL;
+    hv_dt_fixup_set_identity((c->installer || no_dt) ? NULL : &id);
+    dt_fixup_on = !c->installer && !no_dt && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM,
                                                      c->product_name && *c->product_name ? c->product_name : id.product_name,
                                                      c->model_id && *c->model_id ? c->model_id : id.model);
     if (dt_fixup_on) hv_dt_fixup_run();

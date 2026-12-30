@@ -1,0 +1,270 @@
+#include "hle.h"
+
+#include <string.h>
+
+#include "machine.h"
+#include "mmu.h"
+
+#define HLE_MAX_SIGS 128
+#define HLE_PAGE_SZ (1ull << HV_TLB_PAGE_BITS)
+#define HLE_PAGE_MASK (HLE_PAGE_SZ - 1ull)
+
+static HvHleSig g_sigs[HLE_MAX_SIGS];
+static int g_nsigs;
+static HvHleStats g_stats;
+
+uint64_t hv_hle_hash64(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+
+int hv_hle_register(uint64_t code_hash64, uint32_t sig_bytes, HvHleKind kind, const char *name) {
+    if (!sig_bytes || kind == HV_HLE_NONE) return -1;
+    for (int i = 0; i < g_nsigs; i++) {
+        if (g_sigs[i].code_hash64 == code_hash64 && g_sigs[i].sig_bytes == sig_bytes) {
+            g_sigs[i].kind = kind;
+            g_sigs[i].name = name;
+            return 0;
+        }
+    }
+    if (g_nsigs >= HLE_MAX_SIGS) return -1;
+    g_sigs[g_nsigs++] = (HvHleSig){
+        .code_hash64 = code_hash64,
+        .sig_bytes = sig_bytes,
+        .kind = kind,
+        .name = name,
+    };
+    return 0;
+}
+
+void hv_hle_reset(void) {
+    g_nsigs = 0;
+    memset(&g_stats, 0, sizeof g_stats);
+}
+
+HvHleKind hv_hle_match_bytes(const uint8_t *code_ptr, size_t avail_bytes) {
+    if (!code_ptr || !g_nsigs) return HV_HLE_NONE;
+    for (int i = 0; i < g_nsigs; i++) {
+        uint32_t len = g_sigs[i].sig_bytes;
+        if (len <= avail_bytes && hv_hle_hash64(code_ptr, len) == g_sigs[i].code_hash64)
+            return g_sigs[i].kind;
+    }
+    return HV_HLE_NONE;
+}
+
+void hv_hle_get_stats(HvHleStats *out) {
+    if (out) *out = g_stats;
+}
+
+/* Resolve one guest page to a host RAM pointer, strictly verifying:
+   - no active watchpoints on the machine
+   - valid RAM backing (never MMIO)
+   - write permission when write==1
+   - NOT a translated code page when write==1 (so SMC protection stays 100% intact)
+   Returns NULL on any miss or special case so the caller falls back untouched. */
+static uint8_t *resolve_ram_page(HvCpu *cpu, uint64_t va, int write) {
+    HvMachine *m = cpu->m;
+    if (!m || m->watch_va || m->watch_pa) return NULL;
+    int el = (int)cpu->el;
+    int tbl = hv_tlb_table(cpu, el);
+    uint64_t page = va & ~HLE_PAGE_MASK;
+    HvTlbEntry *e = hv_tlb_ent(cpu, (uint32_t)((va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1)), tbl);
+    uint64_t tag = e->tag;
+    int ok = write ? (hv_tlb_is_rw(tag) && hv_tlb_tag_va(tag) == page)
+                   : (hv_tlb_is_r(tag) && hv_tlb_tag_va(tag) == page);
+    if (!ok) {
+        uint32_t rflags = (uint32_t)(write ? 1 : 0) | ((uint32_t)tbl << 1);
+        hv_tlb_refill(cpu, va, rflags);
+        tag = e->tag;
+        ok = write ? (hv_tlb_is_rw(tag) && hv_tlb_tag_va(tag) == page)
+                   : (hv_tlb_is_r(tag) && hv_tlb_tag_va(tag) == page);
+        if (!ok) return NULL;
+    }
+    uint8_t *host = (uint8_t *)(uintptr_t)(va + (uint64_t)e->addend);
+    /* Verify the host pointer lies inside main RAM (and not code-protected if writing). */
+    HvRam *r = m->main_ram;
+    if (!r || host < r->host || host >= r->host + r->size) {
+        r = NULL;
+        for (int i = 0; i < m->nram; i++) {
+            if (host >= m->ram[i].host && host < m->ram[i].host + m->ram[i].size) {
+                r = &m->ram[i];
+                break;
+            }
+        }
+    }
+    if (!r) return NULL;
+    if (write) {
+        if (r->readonly) return NULL;
+        uint64_t pg = (uint64_t)(host - r->host) >> HV_TLB_PAGE_BITS;
+        if (__atomic_load_n(&r->code_pages[pg], __ATOMIC_SEQ_CST)) return NULL;
+    }
+    return host;
+}
+
+static int hle_memset_impl(HvCpu *cpu, uint64_t dst, int c, uint64_t n, int ret_dst) {
+    if (n == 0) {
+        if (ret_dst) cpu->x[0] = dst;
+        return 1;
+    }
+    if (n > (16ull << 20)) return 0; /* cap single HLE call so interrupts/watchdogs aren't delayed */
+    /* Pre-check every page before mutating any byte so partial faults never leak state. */
+    uint64_t cur = dst, rem = n;
+    while (rem > 0) {
+        uint64_t chunk = HLE_PAGE_SZ - (cur & HLE_PAGE_MASK);
+        if (chunk > rem) chunk = rem;
+        if (!resolve_ram_page(cpu, cur, 1)) return 0;
+        cur += chunk;
+        rem -= chunk;
+    }
+    cur = dst;
+    rem = n;
+    while (rem > 0) {
+        uint64_t chunk = HLE_PAGE_SZ - (cur & HLE_PAGE_MASK);
+        if (chunk > rem) chunk = rem;
+        uint8_t *h = resolve_ram_page(cpu, cur, 1);
+        if (!h) return 0;
+        memset(h, c & 0xff, (size_t)chunk);
+        cur += chunk;
+        rem -= chunk;
+    }
+    if (ret_dst) cpu->x[0] = dst;
+    g_stats.bytes_moved += n;
+    return 1;
+}
+
+static int hle_memmove_impl(HvCpu *cpu, uint64_t dst, uint64_t src, uint64_t n) {
+    if (n == 0 || dst == src) {
+        cpu->x[0] = dst;
+        return 1;
+    }
+    if (n > (16ull << 20)) return 0;
+    /* Pre-validate all source and destination pages so any fault falls back cleanly with zero mutation. */
+    for (uint64_t off = 0; off < n; ) {
+        uint64_t s_rem = HLE_PAGE_SZ - ((src + off) & HLE_PAGE_MASK);
+        uint64_t d_rem = HLE_PAGE_SZ - ((dst + off) & HLE_PAGE_MASK);
+        uint64_t step = s_rem < d_rem ? s_rem : d_rem;
+        if (step > n - off) step = n - off;
+        if (!resolve_ram_page(cpu, src + off, 0)) return 0;
+        if (!resolve_ram_page(cpu, dst + off, 1)) return 0;
+        off += step;
+    }
+    int backwards = (dst > src && dst - src < n);
+    if (!backwards) {
+        uint64_t off = 0;
+        while (off < n) {
+            uint64_t s_rem = HLE_PAGE_SZ - ((src + off) & HLE_PAGE_MASK);
+            uint64_t d_rem = HLE_PAGE_SZ - ((dst + off) & HLE_PAGE_MASK);
+            uint64_t step = s_rem < d_rem ? s_rem : d_rem;
+            if (step > n - off) step = n - off;
+            uint8_t *hs = resolve_ram_page(cpu, src + off, 0);
+            uint8_t *hd = resolve_ram_page(cpu, dst + off, 1);
+            if (!hs || !hd) return 0;
+            memmove(hd, hs, (size_t)step);
+            off += step;
+        }
+    } else {
+        uint64_t rem = n;
+        while (rem > 0) {
+            uint64_t s_end = src + rem;
+            uint64_t d_end = dst + rem;
+            uint64_t s_off = (s_end & HLE_PAGE_MASK) ? (s_end & HLE_PAGE_MASK) : HLE_PAGE_SZ;
+            uint64_t d_off = (d_end & HLE_PAGE_MASK) ? (d_end & HLE_PAGE_MASK) : HLE_PAGE_SZ;
+            uint64_t step = s_off < d_off ? s_off : d_off;
+            if (step > rem) step = rem;
+            rem -= step;
+            uint8_t *hs = resolve_ram_page(cpu, src + rem, 0);
+            uint8_t *hd = resolve_ram_page(cpu, dst + rem, 1);
+            if (!hs || !hd) return 0;
+            memmove(hd, hs, (size_t)step);
+        }
+    }
+    cpu->x[0] = dst;
+    g_stats.bytes_moved += n;
+    return 1;
+}
+
+static int hle_memcmp_impl(HvCpu *cpu, uint64_t a, uint64_t b, uint64_t n) {
+    if (n == 0) {
+        cpu->x[0] = 0;
+        return 1;
+    }
+    if (n > (16ull << 20)) return 0;
+    uint64_t off = 0;
+    while (off < n) {
+        uint64_t a_rem = HLE_PAGE_SZ - ((a + off) & HLE_PAGE_MASK);
+        uint64_t b_rem = HLE_PAGE_SZ - ((b + off) & HLE_PAGE_MASK);
+        uint64_t step = a_rem < b_rem ? a_rem : b_rem;
+        if (step > n - off) step = n - off;
+        uint8_t *ha = resolve_ram_page(cpu, a + off, 0);
+        uint8_t *hb = resolve_ram_page(cpu, b + off, 0);
+        if (!ha || !hb) return 0;
+        int cmp = memcmp(ha, hb, (size_t)step);
+        if (cmp != 0) {
+            cpu->x[0] = (uint64_t)(int64_t)cmp;
+            g_stats.bytes_moved += off + step;
+            return 1;
+        }
+        off += step;
+    }
+    cpu->x[0] = 0;
+    g_stats.bytes_moved += n;
+    return 1;
+}
+
+static int hle_strlen_impl(HvCpu *cpu, uint64_t s) {
+    uint64_t off = 0;
+    const uint64_t limit = 1ull << 20;
+    while (off < limit) {
+        uint64_t step = HLE_PAGE_SZ - ((s + off) & HLE_PAGE_MASK);
+        uint8_t *hs = resolve_ram_page(cpu, s + off, 0);
+        if (!hs) return 0;
+        const uint8_t *nul = (const uint8_t *)memchr(hs, 0, (size_t)step);
+        if (nul) {
+            uint64_t len = off + (uint64_t)(nul - hs);
+            cpu->x[0] = len;
+            g_stats.bytes_moved += len;
+            return 1;
+        }
+        off += step;
+    }
+    return 0;
+}
+
+int hv_hle_exec(HvCpu *cpu, HvHleKind kind) {
+    if (!cpu || kind == HV_HLE_NONE) return 0;
+    int ok = 0;
+    switch (kind) {
+    case HV_HLE_MEMSET:
+        ok = hle_memset_impl(cpu, cpu->x[0], (int)(cpu->x[1] & 0xff), cpu->x[2], 1);
+        break;
+    case HV_HLE_BZERO:
+        ok = hle_memset_impl(cpu, cpu->x[0], 0, cpu->x[1], 0);
+        break;
+    case HV_HLE_MEMMOVE:
+    case HV_HLE_MEMCPY:
+        ok = hle_memmove_impl(cpu, cpu->x[0], cpu->x[1], cpu->x[2]);
+        break;
+    case HV_HLE_MEMCMP:
+        ok = hle_memcmp_impl(cpu, cpu->x[0], cpu->x[1], cpu->x[2]);
+        break;
+    case HV_HLE_STRLEN:
+        ok = hle_strlen_impl(cpu, cpu->x[0]);
+        break;
+    default:
+        ok = 0;
+        break;
+    }
+    if (ok) {
+        g_stats.hits[kind]++;
+        /* Return to caller (strip PAC if any via guest x30). */
+        cpu->pc = cpu->x[30];
+        return 1;
+    }
+    g_stats.fallbacks[kind]++;
+    return 0;
+}

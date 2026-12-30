@@ -31,6 +31,7 @@
 
 #include "machine.h"
 #include "mmu.h"
+#include "aot.h"
 
 #define WPAGE (1ull << HV_TLB_PAGE_BITS)
 /* Two never-mapped pages (32 KB) past the window: guards accesses starting near the end of the window
@@ -1199,12 +1200,9 @@ int hv_window_reserve(HvMachine *m, int ncpus) {
         hv_knob[HV_K_EL0WINDOW] = 0;
         return -1;
     }
-    if (mode == 2 && swin_reserve(m) != 0) {
-        fprintf(stderr, "henge: HV_EL0_WINDOW=2 global 8 GB swin mmap failed; stepping to 4 GB [4 GB, 8 GB)\n");
-        mode = 4;
-        hv_knob[HV_K_EL0WINDOW] = 4;
-        window_layout(mode, &va_lo, &size);
-    }
+    if (m->main_ram)
+        fprintf(stderr, "henge: guest main RAM at host %p (%llu GB)\n", (void *)m->main_ram->host,
+                (unsigned long long)(m->main_ram->size >> 30));
     HvWindowPool *pool = calloc(1, sizeof *pool);
     if (!pool) return -1;
     pool->va_lo = va_lo;
@@ -1213,9 +1211,7 @@ int hv_window_reserve(HvMachine *m, int ncpus) {
     int min_win = ncpus > 1 ? ncpus : 1;
     if (min_win > HV_WINDOW_POOL_MAX) min_win = HV_WINDOW_POOL_MAX;
 retry_mode:;
-    /* Hold a temporary VA headroom guard while reserving windows so Metal/iOS allocators never starve.
-       Guest RAM is already mapped before hv_window_reserve, so 4 GB headroom lets iPhone Duo's
-       extended-VA map fit 3 x 16 GB or 5-6 x 8 GB windows safely alongside Metal. */
+    /* Hold a temporary VA headroom guard while reserving windows so Metal/iOS allocators never starve. */
     uint64_t headroom = size >= (32ull << 30) ? (8ull << 30) : size >= (8ull << 30) ? (4ull << 30) : (2ull << 30);
     void *guard = mmap(NULL, headroom, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (guard == MAP_FAILED && headroom > (2ull << 30)) {
@@ -1225,6 +1221,44 @@ retry_mode:;
     int win2_shift = hv_window_win2_shift();
     uint64_t win2_sz = win2_shift ? (1ull << win2_shift) : 0;
     const char *pool_env = getenv("HV_EL0_WINDOW_POOL");
+    /* Largest-first VA bin-packing: reserve big win2 slabs BEFORE swin and smaller primary windows
+       so iOS's 40-50 GB high-VA hole is never fragmented before large slabs are attempted. */
+    if (win2_shift && pool->nslabs == 0) {
+        uint64_t slab_total_sz = win2_sz + 2 * WGUARD;
+        int va_cap = (int)(HV_WINDOW_DEFAULT_VA_BUDGET / win2_sz);
+        if (va_cap < 2) va_cap = 2;
+        int want_slabs = HV_WIN2_SLABS_MAX;
+        if (win2_sz >= (16ull << 30) && want_slabs > 2) want_slabs = 2;
+        if (want_slabs > va_cap) want_slabs = va_cap;
+        const char *senv = getenv("HV_WIN2_SLABS");
+        if (senv && *senv) {
+            int sv = atoi(senv);
+            if (sv >= 1 && sv <= HV_WIN2_SLABS_MAX) want_slabs = sv;
+        }
+        for (int i = 0; i < want_slabs; i++) {
+            HvWin2Slab *s = calloc(1, sizeof *s);
+            if (!s) break;
+            void *p2 = mmap(NULL, slab_total_sz, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+            if (p2 == MAP_FAILED) {
+                free(s);
+                break;
+            }
+            s->base = (uint8_t *)p2 + WGUARD;
+            s->lo = ~0ull;
+            s->size = win2_sz;
+            s->shift = (uint32_t)win2_shift;
+            pool->slabs[pool->nslabs++] = s;
+        }
+    }
+    if (mode == 2 && !m->swin && swin_reserve(m) != 0) {
+        fprintf(stderr, "henge: HV_EL0_WINDOW=2 global 8 GB swin mmap failed; stepping to 4 GB [4 GB, 8 GB)\n");
+        mode = 4;
+        hv_knob[HV_K_EL0WINDOW] = 4;
+        window_layout(mode, &va_lo, &size);
+        pool->va_lo = va_lo;
+        pool->size = size;
+        want = pool_target_count(va_lo, size, ncpus);
+    }
     int primary_want = want;
     /* Leave room for decoupled win2 slabs when HV_EL0_WINDOW=2 + HV_WIN2 are both enabled on tight VA maps. */
     if (win2_shift && mode == 2 && !(pool_env && *pool_env) && primary_want > 10) primary_want = 10;
@@ -1268,33 +1302,14 @@ retry_mode:;
         }
         fprintf(stderr, "henge: only %d x %llu GB window fit for %d CPUs; running without windows\n",
                 got, (unsigned long long)(size >> 30), min_win);
+        for (int i = 0; i < pool->nslabs; i++) {
+            munmap(pool->slabs[i]->base - WGUARD, pool->slabs[i]->size + 2 * WGUARD);
+            free(pool->slabs[i]);
+        }
         swin_free(m);
         free(pool);
         hv_knob[HV_K_EL0WINDOW] = 0;
         return -1;
-    }
-    /* Reserve decoupled win2 slabs after primary windows while holding the headroom guard. */
-    if (win2_shift) {
-        uint64_t slab_total_sz = win2_sz + 2 * WGUARD;
-        int va_cap = (int)(HV_WINDOW_DEFAULT_VA_BUDGET / win2_sz);
-        if (va_cap < 2) va_cap = 2;
-        int want_slabs = pool->nwin < HV_WIN2_SLABS_MAX ? pool->nwin : HV_WIN2_SLABS_MAX;
-        if (want_slabs < 2) want_slabs = 2;
-        if (want_slabs > va_cap) want_slabs = va_cap;
-        for (int i = 0; i < want_slabs; i++) {
-            HvWin2Slab *s = calloc(1, sizeof *s);
-            if (!s) break;
-            void *p2 = mmap(NULL, slab_total_sz, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-            if (p2 == MAP_FAILED) {
-                free(s);
-                break;
-            }
-            s->base = (uint8_t *)p2 + WGUARD;
-            s->lo = ~0ull;
-            s->size = win2_sz;
-            s->shift = (uint32_t)win2_shift;
-            pool->slabs[pool->nslabs++] = s;
-        }
     }
     if (guard != MAP_FAILED) munmap(guard, headroom);
     if (pool->nslabs == 0 && win2_shift) hv_knob[HV_K_WIN2] = 0;
@@ -3046,10 +3061,14 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
     ucontext_t *uc = ctx;
     uint64_t pc = uc->uc_mcontext->__ss.__pc;
     uint64_t rx = (uint64_t)(uintptr_t)m->jit.base;
-    if (pc - rx >= (uint64_t)m->jit.capacity * 4) return 0;
     uint64_t tlb_path = 0;
     int found_fault = 0;
-    if (m->wft_enabled) {
+    if (m->aot && hv_aot_fault_fallback(m->aot, pc, &tlb_path)) {
+        found_fault = 1;
+    } else if (!m->jit.base || pc - rx >= (uint64_t)m->jit.capacity * 4) {
+        return 0;
+    }
+    if (!found_fault && m->wft_enabled) {
         uint32_t woff = (uint32_t)((pc - rx) >> 2);
         uint32_t cid = woff >> HV_WFT_CHUNK_SHIFT;
         if (cid < m->wft_nchunks) {

@@ -94,7 +94,8 @@ static uint64_t ecam_read(void *opaque, uint64_t off, unsigned size) {
     return v;
 }
 
-static void rebuild_bars(HvPcie *p) {
+void hv_pcie_rebuild_bars(HvPcie *p) {
+    if (!p) return;
     int n = 0;
     for (int s = 0; s < HV_PCI_SLOTS; s++) {
         HvPciDev *d = p->dev[s];
@@ -109,6 +110,8 @@ static void rebuild_bars(HvPcie *p) {
     p->nactive_bars = n;
     if (p->last_bar >= n) p->last_bar = 0;
 }
+
+static void rebuild_bars(HvPcie *p) { hv_pcie_rebuild_bars(p); }
 
 static void ecam_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvPcie *p = opaque;

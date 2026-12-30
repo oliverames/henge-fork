@@ -14,6 +14,7 @@
 #include "mmu.h"
 #include "sysreg.h"
 #include "translate.h"
+#include "aot.h"
 
 extern void hv_exit(void);
 extern void hv_helper_entry(void);
@@ -33,7 +34,7 @@ extern void hv_refill_thunk(void);
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_SHARED_KEEP", "HV_EL0_WINDOW", "HV_WIN2", "HV_EL1_WINDOW", "HV_WALK_CACHE", "HV_REGCACHE", "HV_COMPACT", "HV_NO_STASH", "HV_NO_PIC", "HV_SP_TLB", "HV_PA_TPL", "HV_SHARED_IJC", "HV_WIN2_FIRST"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_SHARED_KEEP", "HV_EL0_WINDOW", "HV_WIN2", "HV_EL1_WINDOW", "HV_WALK_CACHE", "HV_REGCACHE", "HV_COMPACT", "HV_NO_STASH", "HV_NO_PIC", "HV_SP_TLB", "HV_PA_TPL", "HV_SHARED_IJC", "HV_WIN2_FIRST", "HV_PAD_BLOCKS", "HV_MEM_RANGE_STATS"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -54,6 +55,7 @@ static void knobs_init(void) {
     if (!getenv("HV_PA_TPL")) hv_knob[HV_K_PATPL] = 1;
     if (!getenv("HV_SHARED_IJC")) hv_knob[HV_K_SHAREDIJC] = 1;
     if (!getenv("HV_WIN2")) hv_knob[HV_K_WIN2] = 0;
+    if (hv_knob[HV_K_PADPCT] > 0 || hv_knob[HV_K_MEMRANGE]) hv_knob[HV_K_PATPL] = 0;
 }
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {
@@ -70,7 +72,11 @@ int hv_knob_set(HvMachine *m, const char *name, int value) {
 int hv_machine_init(HvMachine *m, size_t jit_bytes) {
     knobs_init();
     memset(m, 0, sizeof *m);
-    if (hv_jit_region_open(&m->jit, jit_bytes) != 0) return -1;
+    m->iphone_rules = getenv("HV_IPHONE_RULES") != NULL;
+    m->no_jit = m->iphone_rules || getenv("HV_NO_JIT") != NULL || jit_bytes == 0;
+    if (!m->no_jit) {
+        if (hv_jit_region_open(&m->jit, jit_bytes) != 0) return -1;
+    }
     return init_rest(m);
 }
 
@@ -149,6 +155,15 @@ static int init_rest(HvMachine *m) {
     /* Shared-region EL0 IJC salt: shares dyld shared-cache indirect targets across processes with verified L2 identity. */
     hv_knob[HV_K_SHAREDIJC] = getenv("HV_SHARED_IJC") ? atoi(getenv("HV_SHARED_IJC")) : 1;
     hv_knob[HV_K_NOSTASH] = getenv("HV_NO_STASH") != NULL;
+    m->stop_pc = ~0ull;
+    m->stop_pc2 = ~0ull;
+    m->no_fast_resume = getenv("HV_NO_FAST_RESUME") != NULL;
+    if (m->no_jit) {
+        m->chain = 0;
+        fprintf(stderr, "hengevm: zero-JIT mode active%s (0 bytes RWX/MAP_JIT allocated)\n",
+                m->iphone_rules ? " [iPhone rules]" : "");
+        return 0;
+    }
     /* As many blocks as the region holds, so the region filling, not this table, is what flushes; two
        chainable exits each at most. Untouched entries cost nothing. */
     size_t bytes = m->jit.capacity * sizeof(uint32_t);
@@ -164,10 +179,7 @@ static int init_rest(HvMachine *m) {
     m->hash_seen = calloc(HV_BLOCK_HASH / 32, sizeof *m->hash_seen);
     if (!m->chunk_len || !m->chunk_seg || !m->chunk_next || !m->hash_seen) return -1;
     hv_reset_block_chunks(m);
-    m->stop_pc = ~0ull;
-    m->stop_pc2 = ~0ull;
     m->chain = 1;
-    m->no_fast_resume = getenv("HV_NO_FAST_RESUME") != NULL;
     m->slots = calloc(m->max_slots, sizeof *m->slots);
     m->slot_site = calloc(m->max_slots, sizeof *m->slot_site);
     m->slot_stub = calloc(m->max_slots, sizeof *m->slot_stub);
@@ -491,6 +503,11 @@ void hv_machine_wake(HvMachine *m) {
 }
 
 void hv_machine_free(HvMachine *m) {
+    if (m->aot) {
+        hv_aot_free(m->aot);
+        free(m->aot);
+        m->aot = NULL;
+    }
     hv_jit_region_close(&m->jit);
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages);
@@ -529,6 +546,8 @@ void hv_machine_free(HvMachine *m) {
         free(m->percpu[i].ijc);
         free(m->percpu[i].ucode);
         free(m->percpu[i].cid_chunks);
+        free(m->percpu[i].mem_va2g[0]);
+        free(m->percpu[i].mem_va2g[1]);
         for (int k = 0; k < HV_STASHES; k++) {
             free(m->percpu[i].stash[k].slot);
             free(m->percpu[i].stash[k].ent);
@@ -1002,6 +1021,14 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     memset(p->shared_ijc_cached, 0, sizeof p->shared_ijc_cached);
     memset(p->shared_ijc_l2, 0, sizeof p->shared_ijc_l2);
     cpu->ijc_shared_salt = 0;
+    if (hv_knob[HV_K_MEMRANGE]) {
+        if (!p->mem_va2g[0]) p->mem_va2g[0] = calloc(257, sizeof(uint64_t));
+        if (!p->mem_va2g[1]) p->mem_va2g[1] = calloc(257, sizeof(uint64_t));
+        if (p->mem_va2g[0]) memset(p->mem_va2g[0], 0, 257 * sizeof(uint64_t));
+        if (p->mem_va2g[1]) memset(p->mem_va2g[1], 0, 257 * sizeof(uint64_t));
+    }
+    cpu->mem_va2g[0] = (uint64_t)(uintptr_t)p->mem_va2g[0];
+    cpu->mem_va2g[1] = (uint64_t)(uintptr_t)p->mem_va2g[1];
     cpu->ijc = (uint64_t)(uintptr_t)p->ijc;
     cpu->lines_ptr = (uint64_t)(uintptr_t)&p->irq_line;
     for (int t = 0; t < HV_IJC_TABLES; t++) cpu->ijc_tab[t] = (uint64_t)(uintptr_t)(p->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8));
