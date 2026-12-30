@@ -365,8 +365,8 @@ int main(void) {
         hv_self = self;
     }
 
-    /* A code change unchains the exits from other pages chained into its page, and only those: each page's are a list
-       (HvRam.xhead through slot_xnext), as chain() in dispatch.c makes it. */
+    /* A code change unchains the exits from other pages chained into its page, and only those: each page's are
+       tracked per source segment (HvRam.xhead[sseg] -> HvMachine.seg_xnodes[sseg]), as chain() in dispatch.c makes it. */
     {
         HvRam *r = &m.ram[0];
         uint32_t base = m.nslots + 16, pages[4] = {10, 11, 10, 10}, n0 = m.nxchained;
@@ -375,9 +375,7 @@ int main(void) {
             m.slots[idx] = 0x1000 + i;
             m.slot_site[idx] = 0;
             m.slot_xpa[idx] = hv_xpa_enc(&m, r, pg, r->pa + ((uint64_t)pg << 14));
-            m.slot_xnext[idx] = r->xhead[pg];
-            r->xhead[pg] = idx + 1;
-            m.nxchained++;
+            hv_slot_xlist_insert(&m, i & 1u, r, pg, idx);
         }
         r->code_pages[10] = 1;
         hv_invalidate_code(&m, r->pa + (10ull << 14) + 0x40);
@@ -387,13 +385,13 @@ int main(void) {
             if (gone != (pages[i] == 10)) printf("  FAIL code change %s an exit chained into page %u\n", gone ? "unchained" : "kept", pages[i]), failures++;
         }
         checks += 3;
-        if (r->xhead[10]) printf("  FAIL the changed page's list is not empty\n"), failures++;
-        if (r->xhead[11] != base + 2) printf("  FAIL the other page's list changed\n"), failures++;
+        if ((r->xhead[0] && r->xhead[0][10]) || (r->xhead[1] && r->xhead[1][10])) printf("  FAIL the changed page's list is not empty\n"), failures++;
+        if (!r->xhead[1] || !r->xhead[1][11]) printf("  FAIL the other page's list changed\n"), failures++;
         if (m.nxchained != n0 + 1) printf("  FAIL chained count %u, want %u\n", m.nxchained, n0 + 1), failures++;
         r->code_pages[11] = 1;
         hv_invalidate_code(&m, r->pa + (11ull << 14));
         checks++;
-        if (m.slots[base + 1] || r->xhead[11] || m.nxchained != n0) printf("  FAIL the second page's exit stayed chained\n"), failures++;
+        if (m.slots[base + 1] || (r->xhead[1] && r->xhead[1][11]) || m.nxchained != n0) printf("  FAIL the second page's exit stayed chained\n"), failures++;
     }
 
     /* Another CPU's big range TLBI (64 user pages of ASID 5: over the 32 done from here by default). With HV_RANGE_DROP it is done from here in one pass:
@@ -3070,6 +3068,155 @@ int main(void) {
                                         failures++;
                                     }
                                     hv_knob[HV_K_SHAREDKEEP] = saved_sk;
+
+                                    /* Wave 85B: win2_hot pin_win (x13=win2_base) + WinProof (kind=2) reuse.
+                                       3 consecutive loads on non-SP base x1 at a latched win2a bucket must
+                                       elide tag/range checks and base reloads on loads 2 & 3 (1 hot insn each),
+                                       while an out-of-win2a base (in win1) exits cleanly on cold rejoin and
+                                       loads the exact values without misusing win2_base. */
+                                    {
+                                        hv_knob[HV_K_EL0WINDOW] = 2;
+                                        hv_knob[HV_K_WIN2] = 32;
+                                        hv_knob[HV_K_WIN2FIRST] = 1;
+                                        hv_knob[HV_K_GROUPS] = 0;
+                                        hv_window_pool_free(&wm);
+                                        hv_flush_blocks(&wm);
+                                        hv_tlb_flush(&wcpu);
+                                        if (hv_window_reserve(&wm, 1) == 0) {
+                                            hv_window_attach(&wcpu);
+                                            hv_window_switch(&wcpu, 0, wcpu.ttbr0_el1, 1, 0, 0, NULL, 0);
+                                            uint64_t *a0_mem = (uint64_t *)(wmem + (pa_a0 - PT_PA));
+                                            a0_mem[0] = 0x1122334455667788ull;
+                                            a0_mem[1] = 0x99aabbccddeeff00ull;
+                                            a0_mem[2] = 0xdeadbeefcafebabeull;
+                                            /* Prime win2a latch on bkt_a (>=64 GB) */
+                                            for (int k = 0; k < 32 && wcpu.win2_tag != (bkt_a >> 32); k++)
+                                                hv_window_note_hi_refill(&wcpu, bkt_a);
+                                            uint32_t prog85[] = {
+                                                0xf9400024u, /* ldr x4, [x1, #0]  */
+                                                0xf9400425u, /* ldr x5, [x1, #8]  */
+                                                0xf9400826u, /* ldr x6, [x1, #16] */
+                                                0xd503201fu, /* nop (stop_pc)     */
+                                            };
+                                            memcpy(wmem + (pa_c78 - PT_PA) + 0x9c0u, prog85, sizeof prog85);
+                                            wcpu.pc = code78_va + 0x9c0u;
+                                            wcpu.x[1] = bkt_a;
+                                            wcpu.x[4] = wcpu.x[5] = wcpu.x[6] = 0;
+                                            wm.stop_pc = code78_va + 0x9ccu;
+                                            hv_run(&wcpu);
+                                            checks++;
+                                            if (wcpu.win2_tag != (bkt_a >> 32) || wcpu.x[4] != a0_mem[0] || wcpu.x[5] != a0_mem[1] || wcpu.x[6] != a0_mem[2]) {
+                                                printf("  FAIL Wave 85B win2_hot WinProof win2a hit: tag=%llx x4=%llx x5=%llx x6=%llx\n",
+                                                       (unsigned long long)wcpu.win2_tag,
+                                                       (unsigned long long)wcpu.x[4], (unsigned long long)wcpu.x[5], (unsigned long long)wcpu.x[6]);
+                                                failures++;
+                                            }
+                                            /* Verify WinProof + pin_win elided loads 2 & 3 tag checks: exactly 1 EOR_LSR #32 in hot block */
+                                            uint64_t va85 = code78_va + 0x9c0u, pa85 = pa_c78 + 0x9c0u;
+                                            HvBlock *b85 = hv_block_find_live(&wm, hv_block_hash(va85, pa85, 0), va85, pa85, 0);
+                                            checks++;
+                                            if (!b85) {
+                                                printf("  FAIL Wave 85B block not found\n");
+                                                failures++;
+                                            } else {
+                                                int eor_lsr_cnt = 0;
+                                                size_t max_w = (size_t)((wm.jit.base + wm.jit.used) - b85->code);
+                                                if (max_w > 64) max_w = 64;
+                                                for (size_t wi = 0; wi < max_w; wi++) {
+                                                    if ((b85->code[wi] & 0xffc0fc00u) == (0xca400000u | (32u << 10))) eor_lsr_cnt++;
+                                                }
+                                                if (eor_lsr_cnt != 1) {
+                                                    printf("  FAIL Wave 85B expected 1 win2 EOR_LSR check in hot block, got %d (max_w=%zu)\n", eor_lsr_cnt, max_w);
+                                                    failures++;
+                                                }
+                                            }
+                                            /* Verify cold fallback when x1 points into win1 ([4 GB, 6 GB)) instead of win2a */
+                                            uint64_t *w1_mem = (uint64_t *)(wmem + (pa_c78 - PT_PA) + 0x2000u);
+                                            w1_mem[0] = 0xaaaa111122223333ull;
+                                            w1_mem[1] = 0xbbbb444455556666ull;
+                                            w1_mem[2] = 0xcccc777788889999ull;
+                                            wcpu.pc = code78_va + 0x9c0u;
+                                            wcpu.x[1] = code78_va + 0x2000u;
+                                            wcpu.x[4] = wcpu.x[5] = wcpu.x[6] = 0;
+                                            wm.stop_pc = code78_va + 0x9ccu;
+                                            hv_run(&wcpu);
+                                            checks++;
+                                            if (wcpu.x[4] != w1_mem[0] || wcpu.x[5] != w1_mem[1] || wcpu.x[6] != w1_mem[2]) {
+                                                printf("  FAIL Wave 85B win2_hot WinProof win1 fallback: x4=%llx x5=%llx x6=%llx\n",
+                                                       (unsigned long long)wcpu.x[4], (unsigned long long)wcpu.x[5], (unsigned long long)wcpu.x[6]);
+                                                failures++;
+                                            }
+                                        }
+                                        hv_knob[HV_K_WIN2] = 0;
+                                        hv_knob[HV_K_WIN2FIRST] = 0;
+                                        hv_knob[HV_K_GROUPS] = 1;
+                                    }
+
+                                    /* Wave 85A: flat tseg_edges + per-segment xnodes/xpages eviction invariants:
+                                       evicting a source segment clears its xhead/slots and invalidates its outgoing
+                                       tseg_edges via seg_epoch; evicting a target segment unchains only live edges
+                                       still pointing into it (skipping epoch-stale and re-chained edges). */
+                                    {
+                                        hv_knob[HV_K_EL0WINDOW] = 0;
+                                        hv_window_pool_free(&wm);
+                                        hv_flush_blocks(&wm);
+                                        if (wm.jit.nseg >= 4 && wm.jit.seg_words >= 4) {
+                                            HvRam *rr = &wm.ram[0];
+                                            uint32_t s_src = 0, s_dst = 1, s_other = 2;
+                                            uint32_t *c_src = wm.jit.base + (size_t)s_src * wm.jit.seg_words;
+                                            uint32_t *c_dst = wm.jit.base + (size_t)s_dst * wm.jit.seg_words;
+                                            uint32_t *c_oth = wm.jit.base + (size_t)s_other * wm.jit.seg_words;
+                                            uint32_t idx_live = 10, idx_rechain = 11, idx_stale = 12;
+                                            /* Slot idx_live in s_src -> s_dst (should be unchained when s_dst is evicted) */
+                                            wm.slots[idx_live] = (uint64_t)(uintptr_t)c_dst;
+                                            wm.slot_site[idx_live] = hv_slot_enc(&wm, c_src);
+                                            wm.slot_stub[idx_live] = hv_slot_enc(&wm, c_src + 2);
+                                            wm.slot_xpa[idx_live] = hv_xpa_enc(&wm, rr, 10, rr->pa + (10ull << 14));
+                                            hv_slot_tlist_insert(&wm, s_src, s_dst, idx_live);
+                                            hv_slot_xlist_insert(&wm, s_src, rr, 10, idx_live);
+                                            /* Slot idx_rechain in s_src: recorded into s_dst, then re-chained to s_other */
+                                            wm.slots[idx_rechain] = (uint64_t)(uintptr_t)c_oth;
+                                            wm.slot_site[idx_rechain] = hv_slot_enc(&wm, c_src + 4);
+                                            wm.slot_stub[idx_rechain] = hv_slot_enc(&wm, c_src + 6);
+                                            hv_slot_tlist_insert(&wm, s_src, s_dst, idx_rechain);
+                                            /* Slot idx_stale in s_other: recorded into s_dst, then s_other epoch bumps (simulating s_other evicted + slot reused) */
+                                            wm.slots[idx_stale] = (uint64_t)(uintptr_t)c_dst;
+                                            wm.slot_site[idx_stale] = hv_slot_enc(&wm, c_oth);
+                                            wm.slot_stub[idx_stale] = hv_slot_enc(&wm, c_oth + 2);
+                                            hv_slot_tlist_insert(&wm, s_other, s_dst, idx_stale);
+                                            wm.jit.seg_epoch[s_other]++;
+                                            /* Force hv_evict_blocks to pick s_dst (age it oldest & zero its hits) */
+                                            wm.evict_seq = wm.jit.nseg + 10;
+                                            for (uint32_t si = 0; si < wm.jit.nseg; si++) wm.seg_age[si] = wm.evict_seq;
+                                            wm.seg_age[s_dst] = 0;
+                                            wm.seg_tchains[s_dst] = 0;
+                                            hv_evict_blocks(&wm);
+                                            checks += 3;
+                                            if (wm.slots[idx_live] != 0 || wm.slot_xpa[idx_live] != 0) {
+                                                printf("  FAIL Wave 85A live incoming edge was not unchained on target evict\n");
+                                                failures++;
+                                            }
+                                            if (wm.slots[idx_rechain] != (uint64_t)(uintptr_t)c_oth) {
+                                                printf("  FAIL Wave 85A re-chained edge to s_other was clobbered\n");
+                                                failures++;
+                                            }
+                                            if (wm.slots[idx_stale] != (uint64_t)(uintptr_t)c_dst) {
+                                                printf("  FAIL Wave 85A epoch-stale edge clobbered reused slot\n");
+                                                failures++;
+                                            }
+                                            /* Now evict s_src and verify xhead[s_src][10] is cleared in O(pages) */
+                                            wm.seg_xpages_len[s_src] = wm.seg_xpages_len[s_src];
+                                            wm.evict_seq += 10;
+                                            for (uint32_t si = 0; si < wm.jit.nseg; si++) wm.seg_age[si] = wm.evict_seq;
+                                            wm.seg_age[s_src] = 0;
+                                            hv_evict_blocks(&wm);
+                                            checks++;
+                                            if ((rr->xhead[s_src] && rr->xhead[s_src][10] != 0) || wm.seg_xnodes_len[s_src] != 0 || wm.seg_xpages_len[s_src] != 0) {
+                                                printf("  FAIL Wave 85A source segment evict left stale xhead/xnodes/xpages\n");
+                                                failures++;
+                                            }
+                                        }
+                                    }
                                 }
                             }
 

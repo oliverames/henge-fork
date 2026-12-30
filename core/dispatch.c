@@ -58,14 +58,19 @@ void hv_flush_blocks(HvMachine *m) {
     m->nslot_free = m->slot_take = 0;
     m->nxchained = 0;
     m->slot_trash_head = 0;
-    memset(m->tseg_head, 0, sizeof m->tseg_head);
+    memset(m->tseg_edges_len, 0, sizeof m->tseg_edges_len);
     memset(m->seg_tchains, 0, sizeof m->seg_tchains);
+    memset(m->seg_xnodes_len, 0, sizeof m->seg_xnodes_len);
+    memset(m->seg_xpages_len, 0, sizeof m->seg_xpages_len);
+    memset(m->seg_xchains, 0, sizeof m->seg_xchains);
     for (int i = 0; i < HV_MAX_CPUS; i++) memset(m->percpu[i].seg_hits, 0, sizeof m->percpu[i].seg_hits);
     memset(m->seg_age, 0, sizeof m->seg_age);
     m->evict_seq = 0;
     for (int i = 0; i < HV_JIT_MAX_SEGS; i++) m->seg_slots_len[i] = 0;
     for (int i = 0; i < m->nram; i++) {
-        memset(m->ram[i].xhead, 0, m->ram[i].npages * sizeof *m->ram[i].xhead); /* slots restart from 0 */
+        for (int s = 0; s < HV_JIT_MAX_SEGS; s++)
+            if (m->ram[i].xhead[s])
+                memset(m->ram[i].xhead[s], 0, m->ram[i].npages * sizeof *m->ram[i].xhead[s]); /* slots restart from 0 */
         memset(m->ram[i].code_pages, 0, m->ram[i].npages);
         memset(m->ram[i].straddle_sub, 0, m->ram[i].npages);
         memset(m->ram[i].code_sub, 0, m->ram[i].npages * sizeof *m->ram[i].code_sub);
@@ -201,40 +206,66 @@ void hv_evict_blocks(HvMachine *m) {
     }
     for (uint32_t k = m->slot_trash_head; k;) {
         uint32_t idx = k - 1u;
-        k = m->slot_xnext[idx];
-        m->slot_xnext[idx] = 0;
+        k = m->slot_xpa[idx];
+        m->slot_xpa[idx] = 0;
         m->slot_free[nfree++] = idx;
     }
     m->slot_trash_head = 0;
+    /* Drop all outgoing xchains owned by seg in O(unique touched code pages) — zero doubly-linked unlinking. */
+    uint32_t *xp = m->seg_xpages[seg];
+    uint32_t nxp = m->seg_xpages_len[seg];
+    for (uint32_t i = 0; i < nxp; i++) {
+        uint32_t key = xp[i];
+        uint32_t ridx = key >> 28;
+        uint32_t pg = key & 0x0fffffffu;
+        if (ridx < (uint32_t)m->nram && m->ram[ridx].xhead[seg] && pg < m->ram[ridx].npages)
+            m->ram[ridx].xhead[seg][pg] = 0;
+    }
+    m->seg_xpages_len[seg] = 0;
+    m->seg_xnodes_len[seg] = 0;
+    if (m->nxchained >= m->seg_xchains[seg]) m->nxchained -= m->seg_xchains[seg];
+    else m->nxchained = 0;
+    m->seg_xchains[seg] = 0;
+    /* Free all slots owned by seg linearly (outgoing tseg edges are already invalidated by seg_epoch[seg]++). */
     uint32_t *ss = m->seg_slots[seg];
     uint32_t nss = m->seg_slots_len[seg];
     for (uint32_t i = 0; i < nss; i++) {
-        if (i + 12 < nss) __builtin_prefetch(&m->slots[ss[i + 12]], 0, 0);
-        uint32_t idx = ss[i];
-        if (m->slots[idx]) {
-            if (m->slot_tseg[idx]) hv_slot_tlist_unlink(m, idx);
-            if (m->slot_xpa[idx]) hv_slot_xlist_unlink(m, idx);
-            m->slots[idx] = 0;
+        if (i + 16 < nss) {
+            uint32_t nidx = ss[i + 16];
+            __builtin_prefetch(&m->slots[nidx], 1, 0);
+            __builtin_prefetch(&m->slot_xpa[nidx], 1, 0);
         }
-        m->slot_free[nfree++] = idx;
+        uint32_t idx = ss[i];
+        m->slots[idx] = 0;
+        m->slot_xpa[idx] = 0;
+    }
+    if (nss) {
+        memcpy(m->slot_free + nfree, ss, (size_t)nss * sizeof *ss);
+        nfree += nss;
     }
     m->seg_slots_len[seg] = 0;
     hv_jit_write_stw_begin(r);
-    for (uint32_t k = m->tseg_head[seg]; k;) {
-        uint32_t idx = k - 1u;
-        k = m->slot_tnext[idx];
-        if (k) {
-            uint32_t nk = k - 1u;
-            __builtin_prefetch(&m->slot_tnext[nk], 0, 0);
-            __builtin_prefetch(&m->slots[nk], 1, 0);
-            __builtin_prefetch(&m->slot_site[nk], 0, 0);
+    HvEdge *es = m->tseg_edges[seg];
+    uint32_t nes = m->tseg_edges_len[seg];
+    for (uint32_t i = 0; i < nes; i++) {
+        if (i + 16 < nes) {
+            uint32_t nidx = es[i + 16].idx;
+            __builtin_prefetch(&m->slots[nidx], 1, 0);
+            __builtin_prefetch(&m->slot_site[nidx], 0, 0);
         }
-        m->slot_tnext[idx] = 0;
-        m->slot_tprev[idx] = 0;
-        m->slot_tseg[idx] = 0;
-        if (!m->slots[idx]) continue; /* owned by seg itself and already freed above */
+        uint32_t idx = es[i].idx;
+        uint32_t st = es[i].src_tag;
+        uint32_t sseg = st >> 26;
+        if ((r->seg_epoch[sseg] & 0x03ffffffu) != (st & 0x03ffffffu)) continue; /* source segment already evicted */
+        uint64_t target = m->slots[idx];
+        if (!target) continue; /* already unchained by SMC or duplicate */
+        if (hv_jit_seg_of(m, (const uint32_t *)(uintptr_t)target) != seg) continue; /* re-chained into another segment */
         m->slots[idx] = 0;
-        if (m->slot_xpa[idx]) hv_slot_xlist_unlink(m, idx);
+        if (m->slot_xpa[idx]) {
+            m->slot_xpa[idx] = 0;
+            if (m->seg_xchains[sseg]) m->seg_xchains[sseg]--;
+            if (m->nxchained) m->nxchained--;
+        }
         uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
         uint32_t *stub = hv_slot_dec(m, m->slot_stub[idx]);
         if (site && stub) {
@@ -258,7 +289,7 @@ void hv_evict_blocks(HvMachine *m) {
         }
         m->stats.evict_unchained++;
     }
-    m->tseg_head[seg] = 0;
+    m->tseg_edges_len[seg] = 0;
     m->nslot_free = nfree;
     m->slot_take = 0;
     uint64_t t2 = mach_absolute_time();
@@ -1373,17 +1404,17 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         if (host - (b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != xa) return;
     }
     tr_lock(m);
-    if (!hv_block_is_live(b) || m->slot_tseg[idx] || m->slots[idx] || m->slot_xpa[idx]) {
+    if (!hv_block_is_live(b) || m->slots[idx] || m->slot_xpa[idx]) {
         pthread_mutex_unlock(&m->tr_mu);
         return;
     }
     uint32_t sseg = hv_jit_seg_of(m, site ? site : hv_slot_dec(m, m->slot_stub[idx]));
     uint32_t tseg = hv_jit_seg_of(m, b->code);
-    if (tseg != sseg) hv_slot_tlist_insert(m, tseg, idx);
+    if (tseg != sseg) hv_slot_tlist_insert(m, sseg, tseg, idx);
     int cross_slice = !xa && !m->slot_cond[idx]; /* same-page cross-slice chain needs xhead tracking */
     if (xa || cross_slice) {
         m->slot_xpa[idx] = hv_xpa_enc(m, b->ram, b->pg, b->pa);
-        hv_slot_xlist_insert(m, b->ram, b->pg, idx); /* on the target page's list (hv_invalidate_code_range) */
+        hv_slot_xlist_insert(m, sseg, b->ram, b->pg, idx); /* on the target page's per-segment list (hv_invalidate_code_range) */
     }
     __atomic_store_n(slot, (uint64_t)(uintptr_t)b->code, __ATOMIC_RELEASE);
     /* And the stub's B, when the target is in its range: a direct branch, no load. */

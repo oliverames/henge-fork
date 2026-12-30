@@ -378,3 +378,32 @@ Reference target: MacBook Neo (A18 Pro) measures ~48.6 on Speedometer 3.0 (49.3 
 - **Safe shutdown log check:** Always filter out `[prev]` lines when polling `Documents/henge.log` for `"the machine stopped.*disks flushed, machine released"`, or a prior run's line triggers an early kill.
 - **Next measurements and Wave 85 queue:** (1) Measure Wave 84A/84B (`win0 + HV_SHARED_KEEP=1`, `+HV_SP_TLB=1`, `+HV_EL0_WINDOW=3`, and fixed `HV_EL0_WINDOW=2 + HV_WIN2=32/35 + HV_WIN2_FIRST=1 + HV_EL1_WINDOW=33`, since `[448 to 512 GB]` holds 99.6% of WebKit's 64 to 512 GB traffic); (2) cut the 4.5 s stop-the-world eviction exit-unchaining cost (`seg_slots` doubly-linked list unlinking) and enable `pin_win` / `WinProof` reuse on `win2_hot` accesses.
 
+### 8.6 Verified Waves 84 and 85 results on Chickadee (`2026-12-30`)
+
+All runs below used Chickadee (`iPhone19,4`, A20 Pro, iOS 27.4) with 4 vCPUs, 8 GB RAM, 1,536 MB StikJIT, macOS 27.2 (`26B123`) restored from `backups/2026-11-13-macos-27.2-post-onboarding-ssh-tailscale/` with all six `com.apple.SoftwareUpdate` automatic/Splat keys disabled (`network rx ~5.5 to 9K` packets, 0 RecoveryOS loops), and single-tab live Safari driven via `Speedometer3.0/?startAutomatically`. Note: `EngineTuning.defaults` overwrites `HV_STATS`, `HV_HZ`, `HV_WFI_SPIN`, `HV_FLUSH`, and `HV_SUPERBLOCKS` via `setenv(..., 1)`, so `HV_STATS=10` was passed via `Documents/henge-env.txt` and cleared back to empty after each run.
+
+| Run / Config (4 vCPUs, live Safari) | Speedometer 3.0 | Duration | `POST SPAWN_50` | Evictions (`total / exits`) | Notes |
+|---|---|---|---|---|---|
+| W84 Arm 1 (`30bac16`, `win0 + HV_SHARED_KEEP=1`, Hot) | **3.01 ± 0.36** | 155.9 s | 5.01 ms | — | `dd 560 MB/s w / 5.42 GB/s r` |
+| W84 Arm 5 (`30bac16`, `win0 + HV_STATS=10 + HV_PROF_IOS=2 + HV_SHARED_KEEP=2`, Hot) | **3.00 ± 0.52** | 146.8 s | 4.11 ms | 15: `5,464 ms` (`4,147 ms`, `276 ms`/evict) | Confirmed PR #274 (`late 89 to 165/s`, `<200 us 0 to 2/s`, `branch-cache drops` `82/79` to `15/2`); 0 stale shared entries; `swtch_pri 0%`, `tlb_switch_user_impl 0.14%` |
+| W84 Arm 2 (`30bac16`, `win0 + HV_SP_TLB=1`) | panic | — | — | — | Early-boot EL1 kernel panic (`undefined: pc fffffe003103eea8 insn e7ffdeff el1`, `pvpanic event 2`) |
+| W84 Arm 3 (`30bac16`, `HV_EL0_WINDOW=3 + HV_SHARED_KEEP=1`, Hot) | **3.14 ± 0.40** | 139.6 s | 19.23 ms | — | Fastest W84 arm despite deeper heat soak; `1 x 8 GB RO swin [6, 14 GB)` |
+| W84 Arm 4a (`30bac16`, `win2=32 + win2_first + HV_EL1_WINDOW=33`) | panic | — | — | — | Desktop kernel panic (`c_decompress_page: c_segno 52239 >= 12288`) + `pvg-metal: surface has no pages` |
+| W84 Arm 4c (`30bac16`, `win2=32 + win2_first + HV_EL1_WINDOW=0`) | **2.33 ± 0.26** | 205.4 s | 26.64 ms | — | Isolated Arm 4a panic to `HV_EL1_WINDOW=33`; `10 x 2 GB win1` churn hurt spawn 5x |
+| W85 Arm 1 (`85A+85B`, `HV_EL0_WINDOW=3 + HV_SHARED_KEEP=1 + HV_STATS=10`, Warm to Hot at 201 s) | **5.04 ± 0.56** | 89.7 s | **3.60 ms** | 11: `2,270 ms` (`1,693 ms`; steady-state `17 to 41 ms`) | All-time record `SPAWN_50` (`3.60 ms`), `dd 2.16 GB/s w / 16.15 GB/s r`, even with `HV_STATS=10` active |
+| W85 Arm 2 (`85A+85B`, `win2=35 + win2_first + HV_EL1_WINDOW=0 + HV_STATS=10`, Hot) | **2.27 ± 0.19** | 210.8 s | 16.31 ms | 33: **`1,740 ms` (`856 ms`, `25.9 ms`/evict, -10.7x)** | `0` `win2` slabs fit (VA bin-packing: `swin`/`guard`/`win1` fragmented the 40 GB hole at `0x7000000000` before `mmap(32 GB)`); confirmed steady-state eviction `17 ms` total / `6 ms` exits |
+
+Verified Wave 85 changes:
+
+- **Wave 85A (`core/machine.h`, `core/machine.c`, `core/dispatch.c`, `core/translate.c`):** replaced doubly-linked `tseg_head`/`slot_tseg`/`slot_tprev`/`slot_tnext` with flat epoch-validated `HvEdge *tseg_edges[HV_JIT_MAX_SEGS]` (`seg_epoch` checked so outgoing edges drop in O(1)) and replaced intrusive `HvRam.xhead` + `slot_xnext`/`slot_xprev` with lazily allocated per-segment `HvRam.xhead[HV_JIT_MAX_SEGS]` + `HvXNode *seg_xnodes[HV_JIT_MAX_SEGS]` + `seg_xpages[HV_JIT_MAX_SEGS]` (dropping 17 B/slot and reusing `slot_xpa` for lock-free `slot_trash_head`). Cut eviction exit-unchaining time 10.7x (`276 ms` to `25.9 ms` average; `6 ms` steady state).
+- **Wave 85B (`core/translate.c`):** extended `pin_win` (`0=none`, `1=primary`, `2=win2a`) and `WinProof` (`win_ok_kind[32]`) with forward-merge meet (`merge_win`, `merge_win_kind`) and `reload_win == 3`, allowing `win2_hot` accesses and `gwin2_hot` groups to reuse `x13 = win2_base` and elide subsequent tag checks within +/-16 KB.
+- **Wave 84 PR upstreaming:** `Leviidev/Henge#274` marked ready for review with verified Chickadee `HV_STATS=10` telemetry.
+
+Key bottlenecks surfaced by `w85-arm1-win3-stats` telemetry for Wave 86+:
+
+- **`HV_SWITCH_FLUSH=5` post-switch wipe:** `tlb_flush_user_slots_impl(cpu, 1)` runs on `TLBI all here` (`903/s`) immediately after `tlb_switch_user_impl` restores `HvTlbStash`, wiping the just-restored user entries and `wc_ent[0]` and driving `259K/s` below-64 GB light refills.
+- **Sticky `wr_slot` overflow:** `code-page protects/s` logged `410/s` full 49,152-entry TLB scans because `wr_slot` stays at `0xffffu` permanently once overflowed.
+- **Coarse SMC `ret_tab` wipes:** `hv_ijc_drop_code_page` (`276 to 304/s` SMC) calls `clear_all_asid_ret` + `ret_new`, wiping all user return predictions on every JSC JIT page write.
+- **VA bin-packing and Mode 5 windowing:** reserving `win2` largest-first inside the 40 GB hole (`0x7000000000`) and eliminating `win1` (`swin` + lazy `win2` only) avoids the `38K vm_remap/s` `win1` spawn churn while fitting a 32 GB `win2` slab for WebKit's `[448 to 512 GB]` heap.
+- **TLBI ack waits and cross-emulator queue:** `tlbi acks` hit `2.4 to 7.9%` of 1 CPU; deferred cross-ASID TLBI, an 8-entry L1d victim TLB in `hv_refill_thunk`, CMODX `NOP -> B` window backpatching, two-tier JIT (unchained compact Tier-0 + hot Tier-1), persistent disk `HvTplCache` AOT, and loop-invariant SW-TLB hoisting are queued next.
+

@@ -174,11 +174,6 @@ static int init_rest(HvMachine *m) {
     m->slot_cond = calloc(m->max_slots, sizeof *m->slot_cond);
     m->slot_xa = calloc(m->max_slots, sizeof *m->slot_xa);
     m->slot_xpa = calloc(m->max_slots, sizeof *m->slot_xpa);
-    m->slot_xnext = calloc(m->max_slots, sizeof *m->slot_xnext);
-    m->slot_xprev = calloc(m->max_slots, sizeof *m->slot_xprev);
-    m->slot_tseg = calloc(m->max_slots, sizeof *m->slot_tseg);
-    m->slot_tprev = calloc(m->max_slots, sizeof *m->slot_tprev);
-    m->slot_tnext = calloc(m->max_slots, sizeof *m->slot_tnext);
     m->slot_info = calloc(m->max_slots, sizeof *m->slot_info);
     m->slot_free = calloc(m->max_slots, sizeof *m->slot_free);
     if (!m->slot_info || !m->slot_free) return -1;
@@ -186,8 +181,7 @@ static int init_rest(HvMachine *m) {
        everything). The boot of macOS 27 on a phone fills 1.5 GB in about three minutes and kept doing so: dropping
        it all meant translating the whole working set again each time. */
     hv_jit_ring(&m->jit, hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : 8);
-    if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa ||
-        !m->slot_xnext || !m->slot_xprev || !m->slot_tseg || !m->slot_tprev || !m->slot_tnext) return -1;
+    if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa) return -1;
     /* Per-CPU IJC, ucode, cid_chunks, and TLB stashes are allocated lazily in hv_cpu_reset_index so unused
        slots out of HV_MAX_CPUS=8 consume zero memory (~140-210 MiB saved on 2-4 vCPU iPhone Duo configs). */
     m->wft_nchunks = (uint32_t)(m->jit.capacity >> HV_WFT_CHUNK_SHIFT);
@@ -508,7 +502,7 @@ void hv_machine_free(HvMachine *m) {
         free(m->ram[i].write_seq);
         free(m->ram[i].wr_slot);
         free(m->ram[i].ijc_va);
-        free(m->ram[i].xhead);
+        for (int s = 0; s < HV_JIT_MAX_SEGS; s++) free(m->ram[i].xhead[s]);
 #ifdef __APPLE__
         if (m->ram[i].ro_entry) mach_port_deallocate(mach_task_self(), (mach_port_t)m->ram[i].ro_entry);
 #endif
@@ -518,7 +512,12 @@ void hv_machine_free(HvMachine *m) {
     free(m->chunk_seg);
     free(m->chunk_next);
     free(m->hash_seen);
-    for (int i = 0; i < HV_JIT_MAX_SEGS; i++) free(m->seg_slots[i]);
+    for (int i = 0; i < HV_JIT_MAX_SEGS; i++) {
+        free(m->seg_slots[i]);
+        free(m->tseg_edges[i]);
+        free(m->seg_xnodes[i]);
+        free(m->seg_xpages[i]);
+    }
     hv_tpl_free(m);
     if (m->wft_base) munmap(m->wft_base, (size_t)m->wft_nchunks * HV_WFT_CHUNK_CAP * sizeof *m->wft_base);
     free(m->wft_len);
@@ -546,11 +545,6 @@ void hv_machine_free(HvMachine *m) {
     free(m->slot_cond);
     free(m->slot_xa);
     free(m->slot_xpa);
-    free(m->slot_xnext);
-    free(m->slot_xprev);
-    free(m->slot_tseg);
-    free(m->slot_tprev);
-    free(m->slot_tnext);
     free(m->slot_info);
     free(m->slot_free);
     if (m->locks_initialized) {
@@ -586,7 +580,7 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
     r->wr_slot = calloc(pages, sizeof *r->wr_slot);
     r->npages = pages;
     r->ijc_va = calloc(pages, sizeof *r->ijc_va);
-    r->xhead = calloc(pages, sizeof *r->xhead);
+    memset(r->xhead, 0, sizeof r->xhead);
     r->ro_entry = 0;
 #ifdef __APPLE__
     if (size >= (1u << HV_TLB_PAGE_BITS) && ((uintptr_t)host & ((1u << HV_TLB_PAGE_BITS) - 1)) == 0) {
@@ -599,7 +593,53 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
             mach_port_deallocate(mach_task_self(), port);
     }
 #endif
-    return r->code_pages && r->page_gen && r->sub_gen && r->straddle_sub && r->code_sub && r->code_blocks && r->write_seq && r->wr_slot && r->ijc_va && r->xhead ? 0 : -1;
+    return r->code_pages && r->page_gen && r->sub_gen && r->straddle_sub && r->code_sub && r->code_blocks && r->write_seq && r->wr_slot && r->ijc_va ? 0 : -1;
+}
+
+void hv_slot_tlist_insert(HvMachine *m, uint32_t sseg, uint32_t tseg, uint32_t idx) {
+    if (sseg >= HV_JIT_MAX_SEGS || tseg >= HV_JIT_MAX_SEGS) return;
+    if (m->tseg_edges_len[tseg] == m->tseg_edges_cap[tseg]) {
+        uint32_t cap = m->tseg_edges_cap[tseg] ? m->tseg_edges_cap[tseg] * 2u : 4096u;
+        HvEdge *arr = realloc(m->tseg_edges[tseg], (size_t)cap * sizeof *arr);
+        if (!arr) return;
+        m->tseg_edges[tseg] = arr;
+        m->tseg_edges_cap[tseg] = cap;
+    }
+    uint32_t tag = (sseg << 26) | (m->jit.seg_epoch[sseg] & 0x03ffffffu);
+    m->tseg_edges[tseg][m->tseg_edges_len[tseg]++] = (HvEdge){.idx = idx, .src_tag = tag};
+    m->seg_tchains[tseg]++;
+}
+
+void hv_slot_xlist_insert(HvMachine *m, uint32_t sseg, HvRam *ram, uint64_t pg, uint32_t idx) {
+    if (sseg >= HV_JIT_MAX_SEGS || !ram || pg >= ram->npages) return;
+    if (!ram->xhead[sseg]) {
+        ram->xhead[sseg] = calloc(ram->npages, sizeof *ram->xhead[sseg]);
+        if (!ram->xhead[sseg]) return;
+    }
+    if (m->seg_xnodes_len[sseg] == m->seg_xnodes_cap[sseg]) {
+        uint32_t cap = m->seg_xnodes_cap[sseg] ? m->seg_xnodes_cap[sseg] * 2u : 4096u;
+        HvXNode *arr = realloc(m->seg_xnodes[sseg], (size_t)cap * sizeof *arr);
+        if (!arr) return;
+        m->seg_xnodes[sseg] = arr;
+        m->seg_xnodes_cap[sseg] = cap;
+    }
+    uint32_t old_head = ram->xhead[sseg][pg];
+    if (!old_head) {
+        if (m->seg_xpages_len[sseg] == m->seg_xpages_cap[sseg]) {
+            uint32_t cap = m->seg_xpages_cap[sseg] ? m->seg_xpages_cap[sseg] * 2u : 1024u;
+            uint32_t *arr = realloc(m->seg_xpages[sseg], (size_t)cap * sizeof *arr);
+            if (!arr) return;
+            m->seg_xpages[sseg] = arr;
+            m->seg_xpages_cap[sseg] = cap;
+        }
+        uint32_t ridx = (uint32_t)(ram - m->ram);
+        m->seg_xpages[sseg][m->seg_xpages_len[sseg]++] = (ridx << 28) | ((uint32_t)pg & 0x0fffffffu);
+    }
+    uint32_t ni = m->seg_xnodes_len[sseg]++;
+    m->seg_xnodes[sseg][ni] = (HvXNode){.idx = idx, .next = old_head};
+    ram->xhead[sseg][pg] = ni + 1u;
+    m->seg_xchains[sseg]++;
+    m->nxchained++;
 }
 
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
@@ -707,36 +747,49 @@ static void invalidate_code_impl(HvMachine *m, uint64_t pa, int slice) {
     uint32_t *sites_stack[64];
     uint32_t **sites = sites_stack;
     size_t nsites = 0, sites_cap = 64;
-    for (uint32_t k = r->xhead[pg]; k;) {
-        uint32_t idx = k - 1;
-        uint32_t next_k = m->slot_xnext[idx];
-        if (partial && (int)(m->slot_xpa[idx] & 7u) != slice) {
-            k = next_k;
-            continue;
-        }
-        hv_slot_xlist_unlink(m, idx);
-        if (m->slot_tseg[idx]) hv_slot_tlist_unlink(m, idx);
-        __atomic_store_n(&m->slots[idx], 0, __ATOMIC_RELEASE);
-        uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
-        if (site) {
-            uint32_t insn = 0x14000000u | (uint32_t)((hv_slot_dec(m, m->slot_stub[idx]) - site) & 0x3ffffff); /* back to its stub */
-            hv_jit_write(&m->jit, site, &insn, 4);
-            if (nsites == sites_cap) {
-                size_t ncap = sites_cap * 2;
-                uint32_t **nw = sites == sites_stack ? malloc(ncap * sizeof *nw) : realloc(sites, ncap * sizeof *nw);
-                if (nw) {
-                    if (sites == sites_stack) memcpy(nw, sites_stack, nsites * sizeof *nw);
-                    sites = nw, sites_cap = ncap;
-                } else {
-                    hv_jit_finish_words(&m->jit, sites, nsites);
-                    nsites = 0;
-                }
+    uint32_t ridx = (uint32_t)(r - m->ram);
+    uint32_t nseg = m->jit.nseg ? m->jit.nseg : 1u;
+    for (uint32_t s = 0; s < nseg; s++) {
+        if (!r->xhead[s] || !r->xhead[s][pg]) continue;
+        uint32_t *pp = &r->xhead[s][pg];
+        HvXNode *nodes = m->seg_xnodes[s];
+        while (*pp) {
+            HvXNode *nd = &nodes[*pp - 1u];
+            uint32_t idx = nd->idx;
+            uint32_t enc = m->slot_xpa[idx];
+            if (!m->slots[idx] || !enc || ((enc >> 28) - 1u) != ridx || ((enc >> 3) & 0x01ffffffu) != pg) {
+                *pp = nd->next;
+                continue;
             }
-            sites[nsites++] = site;
+            if (partial && (int)(enc & 7u) != slice) {
+                pp = &nd->next;
+                continue;
+            }
+            *pp = nd->next;
+            m->slot_xpa[idx] = 0;
+            if (m->seg_xchains[s]) m->seg_xchains[s]--;
+            if (m->nxchained) m->nxchained--;
+            __atomic_store_n(&m->slots[idx], 0, __ATOMIC_RELEASE);
+            uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
+            if (site) {
+                uint32_t insn = 0x14000000u | (uint32_t)((hv_slot_dec(m, m->slot_stub[idx]) - site) & 0x3ffffff); /* back to its stub */
+                hv_jit_write(&m->jit, site, &insn, 4);
+                if (nsites == sites_cap) {
+                    size_t ncap = sites_cap * 2;
+                    uint32_t **nw = sites == sites_stack ? malloc(ncap * sizeof *nw) : realloc(sites, ncap * sizeof *nw);
+                    if (nw) {
+                        if (sites == sites_stack) memcpy(nw, sites_stack, nsites * sizeof *nw);
+                        sites = nw, sites_cap = ncap;
+                    } else {
+                        hv_jit_finish_words(&m->jit, sites, nsites);
+                        nsites = 0;
+                    }
+                }
+                sites[nsites++] = site;
+            }
         }
-        k = next_k;
+        if (!partial) r->xhead[s][pg] = 0;
     }
-    if (!partial) r->xhead[pg] = 0;
     if (nsites) hv_jit_finish_words(&m->jit, sites, nsites);
     if (sites != sites_stack) free(sites);
     pthread_mutex_unlock(&m->tr_mu);

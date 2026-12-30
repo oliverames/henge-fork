@@ -25,10 +25,10 @@ typedef struct HvRam {
     /* Per page: the VA page (| 2) its blocks have been cached as branch targets under since its code last changed;
        0 none, ~0 more than one. So a code change drops just those cached targets (hv_invalidate_code). */
     uint64_t *ijc_va;
-    /* Per page: the exits from other pages chained into it (a slot + 1, 0 none), listed through HvMachine.slot_xnext,
-       so its code changing unchains just those (it scanned every such exit, under the translation lock: 2.3% of the
-       phone's busy time at a login, and the other CPUs waited for the lock). */
-    uint32_t *xhead;
+    /* Per segment, per page: exits from that segment chained into this page (1-based index into
+       HvMachine.seg_xnodes[seg], 0 none), allocated lazily per segment so evicting a segment drops
+       all its outgoing xchains in O(unique touched pages) with zero doubly-linked list unlinking. */
+    uint32_t *xhead[HV_JIT_MAX_SEGS];
     size_t npages;
     uint32_t ro_entry;   /* mach_port_t (VM_PROT_READ memory entry) for 1-syscall vm_map RO aliases */
 } HvRam;
@@ -41,6 +41,16 @@ typedef struct HvMmio {
     const char *name;
     int self_locked;     /* the device takes its own lock (the GIC): no device lock around it */
 } HvMmio;
+
+typedef struct HvEdge {
+    uint32_t idx;
+    uint32_t src_tag; /* (src_seg << 26) | (seg_epoch[src_seg] & 0x03ffffffu) */
+} HvEdge;
+
+typedef struct HvXNode {
+    uint32_t idx;
+    uint32_t next; /* 1-based index into seg_xnodes[seg], 0 end */
+} HvXNode;
 
 typedef struct HvBlock {
     uint64_t va, pa;
@@ -335,22 +345,27 @@ typedef struct HvMachine {
     /* Exits to another page (see put_branch_exit): the host addend the target
        page's TLB entry must hold for the exit to go straight to the chained
        block (0: a same-page exit), and once chained, the target's physical page
-       (| 1) so that invalidating its code can unchain it. Doubly linked on HvRam.xhead
-       through slot_xnext/slot_xprev (slot + 1, 0 at the ends) for O(1) removal on eviction. */
+       (slot_xpa) so that invalidating its code can unchain it via per-segment
+       singly-linked bump pools (seg_xnodes/seg_xpages, O(pages) drop on eviction). */
     uint64_t *slot_xa;
-    uint32_t *slot_xpa; /* compact ((ram_idx + 1) << 28) | ((pg & 0x1ffffff) << 3) | slice (4 B/slot, O(1) unlink) */
-    uint32_t *slot_xnext, *slot_xprev, nxchained;
+    uint32_t *slot_xpa; /* compact ((ram_idx + 1) << 28) | ((pg & 0x1ffffff) << 3) | slice (4 B/slot) */
+    uint32_t nxchained;
     HvExitInfo *slot_info;   /* where each exit goes, for its stub's thunk */
-    /* Incoming chain list per target JIT segment (slot_tseg = seg + 1 when chained, 0 otherwise)
-       and per-source-segment owned slot lists, so evicting one segment is O(segment). */
-    uint8_t *slot_tseg;
-    uint32_t *slot_tprev, *slot_tnext;
-    uint32_t tseg_head[HV_JIT_MAX_SEGS];
+    /* Flat incoming cross-segment chain arrays per target JIT segment (validated by source seg_epoch,
+       so evicting a source segment drops all its outgoing edges in O(1)) and per-source-segment owned
+       slot / xnode / dirty-page lists. */
+    HvEdge *tseg_edges[HV_JIT_MAX_SEGS];
+    uint32_t tseg_edges_len[HV_JIT_MAX_SEGS], tseg_edges_cap[HV_JIT_MAX_SEGS];
     uint32_t seg_tchains[HV_JIT_MAX_SEGS]; /* live incoming chained exits per target JIT segment */
     uint32_t seg_age[HV_JIT_MAX_SEGS], evict_seq;
     uint32_t *seg_slots[HV_JIT_MAX_SEGS];
     uint32_t seg_slots_len[HV_JIT_MAX_SEGS], seg_slots_cap[HV_JIT_MAX_SEGS];
-    uint32_t slot_trash_head; /* lock-free singly linked list through slot_xnext for aborted/discarded translations */
+    HvXNode *seg_xnodes[HV_JIT_MAX_SEGS];
+    uint32_t seg_xnodes_len[HV_JIT_MAX_SEGS], seg_xnodes_cap[HV_JIT_MAX_SEGS];
+    uint32_t *seg_xpages[HV_JIT_MAX_SEGS]; /* ((ram_idx) << 28) | (pg & 0x0fffffffu) */
+    uint32_t seg_xpages_len[HV_JIT_MAX_SEGS], seg_xpages_cap[HV_JIT_MAX_SEGS];
+    uint32_t seg_xchains[HV_JIT_MAX_SEGS]; /* live xchained exits owned by each segment */
+    uint32_t slot_trash_head; /* lock-free singly linked list through slot_xpa for aborted/discarded translations */
     uint64_t kicker_next_wake; /* mach_absolute_time when kicker_thread plans to wake next */
     uint32_t kicker_wake_seq;  /* ulock word bumped when a vCPU arms an earlier timer */
     uint32_t nslots;         /* slots ever handed out since the last full flush (may run past max_slots) */
@@ -495,38 +510,8 @@ static inline uint32_t *hv_slot_dec(const HvMachine *m, uint32_t enc) {
     return enc ? m->jit.base + (enc - 1u) : NULL;
 }
 
-static inline void hv_slot_tlist_insert(HvMachine *m, uint32_t tseg, uint32_t idx) {
-    uint32_t old_head = m->tseg_head[tseg];
-    m->slot_tnext[idx] = old_head;
-    m->slot_tprev[idx] = 0;
-    if (old_head) m->slot_tprev[old_head - 1] = idx + 1u;
-    m->tseg_head[tseg] = idx + 1u;
-    m->slot_tseg[idx] = (uint8_t)(tseg + 1u);
-    m->seg_tchains[tseg]++;
-}
-
-static inline void hv_slot_tlist_unlink(HvMachine *m, uint32_t idx) {
-    uint8_t ts = m->slot_tseg[idx];
-    if (!ts) return;
-    uint32_t tseg = (uint32_t)(ts - 1u);
-    uint32_t prev = m->slot_tprev[idx], next = m->slot_tnext[idx];
-    if (prev) m->slot_tnext[prev - 1] = next;
-    else if (m->tseg_head[tseg] == idx + 1u) m->tseg_head[tseg] = next;
-    if (next) m->slot_tprev[next - 1] = prev;
-    if (m->seg_tchains[tseg]) m->seg_tchains[tseg]--;
-    m->slot_tseg[idx] = 0;
-    m->slot_tprev[idx] = 0;
-    m->slot_tnext[idx] = 0;
-}
-
-static inline void hv_slot_xlist_insert(HvMachine *m, HvRam *ram, uint64_t pg, uint32_t idx) {
-    uint32_t old_head = ram->xhead[pg];
-    m->slot_xnext[idx] = old_head;
-    m->slot_xprev[idx] = 0;
-    if (old_head) m->slot_xprev[old_head - 1] = idx + 1u;
-    ram->xhead[pg] = idx + 1u;
-    m->nxchained++;
-}
+void hv_slot_tlist_insert(HvMachine *m, uint32_t sseg, uint32_t tseg, uint32_t idx);
+void hv_slot_xlist_insert(HvMachine *m, uint32_t sseg, HvRam *ram, uint64_t pg, uint32_t idx);
 
 _Static_assert(HV_MAX_RAM <= 15, "HvRam index fits in 4 bits of slot_xpa");
 
@@ -536,28 +521,10 @@ static inline uint32_t hv_xpa_enc(const HvMachine *m, const HvRam *ram, uint64_t
     return ((ridx + 1u) << 28) | (((uint32_t)pg & 0x01ffffffu) << 3) | slice;
 }
 
-static inline void hv_slot_xlist_unlink(HvMachine *m, uint32_t idx) {
-    uint32_t enc = m->slot_xpa[idx];
-    if (!enc) return;
-    uint32_t ridx = (enc >> 28) - 1u;
-    if (ridx < (uint32_t)m->nram) {
-        HvRam *ram = &m->ram[ridx];
-        uint64_t pg = (uint64_t)((enc >> 3) & 0x01ffffffu);
-        uint32_t prev = m->slot_xprev[idx], next = m->slot_xnext[idx];
-        if (prev) m->slot_xnext[prev - 1] = next;
-        else if (pg < ram->npages && ram->xhead[pg] == idx + 1u) ram->xhead[pg] = next;
-        if (next) m->slot_xprev[next - 1] = prev;
-        m->nxchained--;
-    }
-    m->slot_xpa[idx] = 0;
-    m->slot_xnext[idx] = 0;
-    m->slot_xprev[idx] = 0;
-}
-
 static inline void hv_slot_trash_push(HvMachine *m, uint32_t idx) {
     uint32_t h = __atomic_load_n(&m->slot_trash_head, __ATOMIC_RELAXED);
     do {
-        m->slot_xnext[idx] = h;
+        m->slot_xpa[idx] = h;
     } while (!__atomic_compare_exchange_n(&m->slot_trash_head, &h, idx + 1u, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
 }
 
