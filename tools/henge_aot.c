@@ -1802,15 +1802,13 @@ static void aot_translate_branch_reg(Compiler *c, uint32_t insn, uint64_t pc) {
     int rn = (int)((insn >> 5) & 0x1fu);
     if (opc == 2u && ((insn >> 11) & 0x1fu) == 1u) rn = 30; /* RETAA / RETAB */
 
-    /* RET x30: check exit_req, probe ret_tab -> hardware RSB `ret x13`, miss -> IJC/aot_dispatch. */
+    /* RET x30: probe ret_tab -> hardware RSB `ret x15`, miss -> IJC/aot_dispatch.
+       Backward branches and indirect calls already check exit_req, so omitting the
+       exit_req load on RET saves 2 hot words + 1 cache-line load per return. */
     if (opc == 2u && rn == 30) {
         uint32_t flags = c->cur->flags;
         uint32_t tab = HV_CPU_RET_TAB + (flags & (HV_IJC_TABLES - 1u)) * HV_RET_TAB_BYTES;
         uint32_t salt_off = HV_CPU_RET_SALT(flags & HV_BLOCK_EL1);
-
-        emit(c, LDR_W(HV_SCR0, HV_HOST_CPU, HV_CPU_EXIT_REQ));
-        uint32_t to_exit = cur_pos(c);
-        emit(c, CBNZ_W(HV_SCR0));
 
         emit(c, LDR_X(HV_SCR2, HV_HOST_CPU, salt_off));
         emit(c, 0x91400000u | ((tab >> 12) << 10) | (HV_HOST_CPU << 5) | HV_SCR1);
@@ -1831,18 +1829,11 @@ static void aot_translate_branch_reg(Compiler *c, uint32_t insn, uint64_t pc) {
 
         int prev = c->in_cold;
         c->in_cold = 1;
-        uint32_t ex_at = cur_pos(c);
-        emit(c, MOV_X(HV_SCR2, 30));
-        uint32_t b_ex = cur_pos(c);
-        emit(c, B_OP);
-        add_fixup(c, b_ex, 1, FIX_ISLAND, 0, 0, ISLAND_OFF_EXIT);
-
         uint32_t miss_at = cur_pos(c);
         emit(c, MOV_X(HV_SCR2, 30));
         emit_ijc_dispatch(c, 0);
         c->in_cold = prev;
 
-        add_fixup(c, to_exit, 0, FIX_LOCAL_COLD, 0, ex_at, 0);
         add_fixup(c, to_miss, 0, FIX_LOCAL_COLD, 0, miss_at, 0);
         return;
     }
