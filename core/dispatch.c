@@ -1494,13 +1494,17 @@ static void print_stats(HvCpu *cpu, int force) {
         uint64_t dm = as.misses - last_aot.misses;
         fprintf(stderr,
                 "  aot: lookups %.1fK/s (hit %.1f%%, hits %.1fK/s, misses %.1fK/s), hash_checks %llu (mismatch %llu), "
-                "dispatch %.1fK/s (hits %.1fK/s), slow_mem %.1fK/s (refill %.1fK/s emul %.1fK/s), helper %.1fK/s, win_faults %.1fK/s\n",
+                "dispatch %.1fK/s (hits %.1fK/s: el1=%.1fK pic=%.1fK sc=%.1fK ffail=%.1fK), slow_mem %.1fK/s (refill %.1fK/s emul %.1fK/s), helper %.1fK/s, win_faults %.1fK/s\n",
                 (double)dl / dt / 1e3, dl ? 100.0 * (double)dh / (double)dl : 0.0,
                 (double)dh / dt / 1e3, (double)dm / dt / 1e3,
                 (unsigned long long)(as.hash_checks - last_aot.hash_checks),
                 (unsigned long long)(as.hash_mismatches - last_aot.hash_mismatches),
                 (double)(as.dispatch_calls - last_aot.dispatch_calls) / dt / 1e3,
                 (double)(as.dispatch_hits - last_aot.dispatch_hits) / dt / 1e3,
+                (double)(as.dispatch_el1 - last_aot.dispatch_el1) / dt / 1e3,
+                (double)(as.dispatch_pic - last_aot.dispatch_pic) / dt / 1e3,
+                (double)(as.dispatch_sc - last_aot.dispatch_sc) / dt / 1e3,
+                (double)(as.dispatch_fill_fail - last_aot.dispatch_fill_fail) / dt / 1e3,
                 (double)(as.slow_mem_calls - last_aot.slow_mem_calls) / dt / 1e3,
                 (double)(as.slow_mem_refills - last_aot.slow_mem_refills) / dt / 1e3,
                 (double)(as.slow_mem_emulates - last_aot.slow_mem_emulates) / dt / 1e3,

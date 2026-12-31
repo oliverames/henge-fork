@@ -177,6 +177,10 @@ typedef struct HvAotStats {
     uint64_t hash_mismatches;
     uint64_t dispatch_calls;
     uint64_t dispatch_hits;
+    uint64_t dispatch_el1;
+    uint64_t dispatch_pic;
+    uint64_t dispatch_sc;
+    uint64_t dispatch_fill_fail;
     uint64_t slow_mem_calls;
     uint64_t slow_mem_refills;
     uint64_t slow_mem_emulates;

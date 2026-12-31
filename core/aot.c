@@ -1013,6 +1013,9 @@ HV_PRESERVE_MOST uint64_t hv_aot_dispatch_fast(HvCpu *cpu, const HvAotImports *i
     __atomic_fetch_add(&rt->stats.hits, 1u, __ATOMIC_RELAXED);
     __atomic_fetch_add(&rt->stats.dispatch_calls, 1u, __ATOMIC_RELAXED);
     __atomic_fetch_add(&rt->stats.dispatch_hits, 1u, __ATOMIC_RELAXED);
+    if (flags & HV_BLOCK_EL1) __atomic_fetch_add(&rt->stats.dispatch_el1, 1u, __ATOMIC_RELAXED);
+    else if (is_pic) __atomic_fetch_add(&rt->stats.dispatch_pic, 1u, __ATOMIC_RELAXED);
+    else __atomic_fetch_add(&rt->stats.dispatch_sc, 1u, __ATOMIC_RELAXED);
 
     if (!is_pic && cpu->pc_state && cpu->pc_state->ijc) {
         HvBlock tb = {
@@ -1025,7 +1028,8 @@ HV_PRESERVE_MOST uint64_t hv_aot_dispatch_fast(HvCpu *cpu, const HvAotImports *i
             .pg = pg,
             .code = (uint32_t *)entry,
         };
-        hv_ijc_fill_checked(cpu, &tb);
+        if (!hv_ijc_fill_checked(cpu, &tb))
+            __atomic_fetch_add(&rt->stats.dispatch_fill_fail, 1u, __ATOMIC_RELAXED);
     }
     return (uint64_t)(uintptr_t)entry;
 }
