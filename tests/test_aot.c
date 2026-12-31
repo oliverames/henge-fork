@@ -685,7 +685,8 @@ int main(void) {
 
     char *cmd_win1[] = {
         "./build/henge_aot", "--input", (char *)bin_path, "--va", "0x100000000",
-        "--flags", "el0", "--mem=win1", "--win-bits", "36", "--out-dylib", (char *)win1_path, "--stats", NULL
+        "--flags", "el0", "--mem=win1", "--win-bits", "36", "--win2-shift", "36",
+        "--out-dylib", (char *)win1_path, "--stats", NULL
     };
     if (run_tool(cmd_win1) != 0) { printf("FAIL: henge_aot --mem=win1 failed\n"); return 1; }
 
@@ -803,6 +804,43 @@ int main(void) {
         printf("  %-20s SIGBUS->cold_stub fallback (fallbacks=%" PRIu64 "): %s\n",
                "win1_detached_fb", rt_win1.stats.win_fallbacks - fb_before, ok ? "ok" : "FAIL");
         if (!ok) failed++;
+    }
+
+    /* 4c. Verify cold WIN2 hardware window hit AND cold WIN2 SIGBUS fallback on HI_RAM_BASE (>= 64 GB) */
+    {
+        static HvCpu init, cpu_ref, cpu_w2, cpu_w2fb;
+        memset(&init, 0, sizeof init);
+        seed_state(&init, 777u);
+        seed_ram(ref_data, DATA_SIZE, ref_hi, HI_RAM_SIZE);
+        setup_el0_cpu(&cpu_ref, &m_jit, &init, ep.mem_torture);
+        int r_ref = hv_run(&cpu_ref);
+
+        seed_ram(aot_data, DATA_SIZE, aot_hi, HI_RAM_SIZE);
+        setup_el0_cpu(&cpu_w2, &m_win1, &init, ep.mem_torture);
+        hv_aot_window_attach_cpu(&rt_win1, &cpu_w2);
+        cpu_w2.win2_tag = HI_RAM_BASE >> 36;
+        cpu_w2.win2_base = (uint64_t)(uintptr_t)aot_hi - HI_RAM_BASE;
+        uint64_t sm_before = rt_win1.stats.slow_mem_calls;
+        int r_w2 = hv_aot_run(&rt_win1, &cpu_w2);
+        int diff_w2 = (r_ref != HV_EXIT_HALT || r_w2 != HV_EXIT_HALT) ? 1 :
+            compare_state("WIN2-HIT", &cpu_ref, &cpu_w2, ref_data, aot_data, DATA_SIZE, ref_hi, aot_hi, HI_RAM_SIZE);
+        printf("  %-20s cold WIN2 direct hit (slow_mem=%" PRIu64 "): %s\n",
+               "win2_direct_hit", rt_win1.stats.slow_mem_calls - sm_before, diff_w2 ? "FAIL" : "ok");
+        if (diff_w2) failed++;
+
+        uint64_t fb_before = rt_win1.stats.win_fallbacks;
+        seed_ram(aot_data, DATA_SIZE, aot_hi, HI_RAM_SIZE);
+        setup_el0_cpu(&cpu_w2fb, &m_win1, &init, ep.mem_torture);
+        hv_aot_window_attach_cpu(&rt_win1, &cpu_w2fb);
+        cpu_w2fb.win2_tag = HI_RAM_BASE >> 36;
+        cpu_w2fb.win2_base = 0x0080000000000000ull; /* forces cold WIN2 SIGBUS -> hv_aot_fault_fallback -> cold stub! */
+        int r_w2fb = hv_aot_run(&rt_win1, &cpu_w2fb);
+        int diff_w2fb = (r_ref != HV_EXIT_HALT || r_w2fb != HV_EXIT_HALT) ? 1 :
+            compare_state("WIN2-SIGBUS-FB", &cpu_ref, &cpu_w2fb, ref_data, aot_data, DATA_SIZE, ref_hi, aot_hi, HI_RAM_SIZE);
+        int ok_fb = (!diff_w2fb && rt_win1.stats.win_fallbacks > fb_before);
+        printf("  %-20s cold WIN2 SIGBUS->cold_stub (fallbacks=%" PRIu64 "): %s\n",
+               "win2_sigbus_fb", rt_win1.stats.win_fallbacks - fb_before, ok_fb ? "ok" : "FAIL");
+        if (!ok_fb) failed++;
     }
 
     /* 5. SMC / Hash-Mismatch Rejection & O(1) Verification Cache Test */

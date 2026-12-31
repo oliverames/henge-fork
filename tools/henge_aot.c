@@ -194,6 +194,7 @@ typedef struct Compiler {
 
     int mem_mode;     /* HV_AOT_MEM_SWTLB or HV_AOT_MEM_WIN1 */
     uint32_t win_bits;
+    uint32_t win2_shift; /* 0 = off, 30..36 = cold win2 hardware window shift */
     uint32_t kwin_shift;
     int el0_has_multi_hash;
     int no_el0_cross_page;
@@ -574,6 +575,7 @@ static void emit_ijc_dispatch(Compiler *c, int check_exit_req) {
     emit(c, EOR_X(HV_SCR1, HV_SCR1, HV_SCR2));
     uint32_t to_way1 = cur_pos(c);
     emit(c, CBNZ_X(HV_SCR1));
+    if (c->mem_mode == HV_AOT_MEM_WIN1 && !kernel) emit(c, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
     emit(c, BR_X(HV_SCR0));
 
     int prev = c->in_cold;
@@ -588,6 +590,7 @@ static void emit_ijc_dispatch(Compiler *c, int check_exit_req) {
     emit(c, EOR_X(HV_SCR1, HV_SCR1, HV_SCR2));
     uint32_t to_miss = cur_pos(c);
     emit(c, CBNZ_X(HV_SCR1));
+    if (c->mem_mode == HV_AOT_MEM_WIN1 && !kernel) emit(c, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
     emit(c, BR_X(HV_SCR0));
     patch_branch_word(&cur_buf(c)->data[to_miss], (int64_t)cur_pos(c) - (int64_t)to_miss);
     /* Recover raw target VA into x15 and branch to __aot_dispatch. */
@@ -952,7 +955,6 @@ static void aot_translate_mem(Compiler *c, uint32_t insn, uint64_t pc) {
         if (rt2_stolen) rt2 = HV_SCR2;
         int plain_load = op.load && !rmw;
         int can_cold_swtlb = !proved && win_use_el0 && !can_imm_on_host && !vec_kind && !rmw &&
-                             (op.rn != 31) &&
                              (op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_PAIR ||
                               op.kind == HV_MEM_LITERAL || op.kind == HV_MEM_LDRA ||
                               op.kind == HV_MEM_ORDERED);
@@ -1102,13 +1104,56 @@ static void aot_translate_mem(Compiler *c, uint32_t insn, uint64_t pc) {
         }
         uint32_t join_w = cur_pos(c);
 
-        /* Cold inline SW-TLB fast path for out-of-window EL0 accesses (e.g. [448-512 GB) Gigacage/heap).
-           Zero extra hot words; handles 99%+ of heap accesses without touching hv_mem_emulate! */
+        /* Cold win2 hardware window + inline SW-TLB fast path for out-of-window EL0 accesses
+           (e.g. [448-512 GB) Gigacage/heap). Zero extra hot words! */
         if (can_cold_swtlb && br_win_miss_at != ~0u) {
             int prev_c = c->in_cold;
             c->in_cold = 1;
             uint32_t swtlb_at = cur_pos(c);
             add_fixup(c, br_win_miss_at, 0, FIX_LOCAL_COLD, 0, swtlb_at, 0);
+
+            if (c->win2_shift) {
+                emit(c, LDP_X(HV_SCR2, HV_SCR1, HV_HOST_CPU, HV_CPU_WIN2_TAG)); /* x15=tag, x13=win2_base */
+                emit(c, EOR_LSR(HV_SCR2, HV_SCR2, addr, c->win2_shift));
+                uint32_t to_w2_hit = ~0u;
+                uint32_t to_w2_miss = ~0u;
+                if (c->win2_shift <= 35u) {
+                    to_w2_hit = cur_pos(c);
+                    emit(c, CBZ_X(HV_SCR2));
+                    emit(c, LDP_X(HV_SCR2, HV_SCR1, HV_HOST_CPU, HV_CPU_WIN2B_TAG));
+                    emit(c, EOR_LSR(HV_SCR2, HV_SCR2, addr, c->win2_shift));
+                    to_w2_miss = cur_pos(c);
+                    emit(c, CBNZ_X(HV_SCR2));
+                    patch_branch_word(&cur_buf(c)->data[to_w2_hit], (int64_t)cur_pos(c) - (int64_t)to_w2_hit);
+                } else {
+                    to_w2_miss = cur_pos(c);
+                    emit(c, CBNZ_X(HV_SCR2));
+                }
+                if (!reg_offset) {
+                    emit(c, ADD_LSL(HV_SCR0, addr, HV_SCR1, 0));
+                }
+                if (rt_stolen && !plain_load) emit(c, LDR_X(rt, HV_HOST_CPU, slot_of(op.rt)));
+                if (rt2_stolen && !plain_load && op.rt2 != op.rt) emit(c, LDR_X(rt2, HV_HOST_CPU, slot_of(op.rt2)));
+                emit(c, out);
+                if (op.load && !rmw) {
+                    if (rt_stolen) emit(c, STR_X(rt, HV_HOST_CPU, slot_of(op.rt)));
+                    if (rt2_stolen) emit(c, STR_X(rt2, HV_HOST_CPU, slot_of(op.rt2)));
+                }
+                if (op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST) {
+                    if (base_stolen && !sp_base) {
+                        emit(c, LDR_X(HV_SCR2, HV_HOST_CPU, slot_of(op.rn)));
+                        emit_add_imm(c, HV_SCR2, HV_SCR2, op.imm);
+                        emit(c, STR_X(HV_SCR2, HV_HOST_CPU, slot_of(op.rn)));
+                    } else {
+                        emit_add_imm(c, op.rn, op.rn, op.imm);
+                    }
+                }
+                emit(c, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
+                uint32_t b_w2_join = cur_pos(c);
+                emit(c, B_OP);
+                add_fixup(c, b_w2_join, 1, FIX_LOCAL_HOT, 0, join_w, 0);
+                patch_branch_word(&cur_buf(c)->data[to_w2_miss], (int64_t)cur_pos(c) - (int64_t)to_w2_miss);
+            }
 
             if (addr != (int)HV_SCR0) emit(c, MOV_X(HV_SCR0, addr));
             int32_t tlb = emit_tlb_slot(c, HV_SCR1, HV_SCR2, HV_SCR0, 0);
@@ -1188,7 +1233,7 @@ static void aot_translate_mem(Compiler *c, uint32_t insn, uint64_t pc) {
            safely take the cold inline SW-TLB fast path with ZERO HV_AOT_SLOW_EXIT_AFTER exits! */
         int kills_rn = (op.load && !op.vec && (op.rt == op.rn || (pair && op.rt2 == op.rn))) ||
                        (rmw && (op.rs == op.rn || op.rt == op.rn));
-        int allow_prove = win_use_el1 || (op.rn == 31);
+        int allow_prove = win_use_el1;
         if (!proved && allow_prove && !literal && !vec_kind && !kills_rn &&
             (op.mode == HV_ADDR_BASE || op.mode == HV_ADDR_OFFSET || op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST)) {
             int64_t poff = (op.mode == HV_ADDR_PRE) ? 0 : (op.mode == HV_ADDR_POST) ? op.imm : -op.imm;
@@ -1207,6 +1252,8 @@ static void aot_translate_mem(Compiler *c, uint32_t insn, uint64_t pc) {
             } else {
                 c->win_ok_mask &= ~(1u << op.rn);
             }
+        } else if (!proved && (op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST)) {
+            c->win_ok_mask &= ~(1u << op.rn);
         }
         if ((op.load || rmw) && !op.vec) {
             if (op.rt < 31) c->win_ok_mask &= ~(1u << op.rt);
@@ -1648,7 +1695,13 @@ static void aot_translate_branch_reg(Compiler *c, uint32_t insn, uint64_t pc) {
         emit(c, EOR_X(HV_SCR0, HV_SCR0, HV_SCR2));
         uint32_t to_miss = cur_pos(c);
         emit(c, CBNZ_X(HV_SCR0));
-        emit(c, RET_X(HV_SCR1));
+        if (c->mem_mode == HV_AOT_MEM_WIN1 && !(flags & HV_BLOCK_EL1)) {
+            emit(c, MOV_X(HV_SCR2, HV_SCR1));
+            emit(c, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
+            emit(c, RET_X(HV_SCR2));
+        } else {
+            emit(c, RET_X(HV_SCR1));
+        }
 
         int prev = c->in_cold;
         c->in_cold = 1;
@@ -2134,6 +2187,10 @@ static void pass1_scan_targets(Compiler *c) {
             uint32_t insn = p->guest[i];
             uint64_t pc = p->guest_va + 4ull * i;
             HvInsnKind kind = hv_classify(insn);
+            if (insn == 0xd503237fu || insn == 0xd503233fu || (insn & 0xffffff3fu) == 0xd503241fu) {
+                /* PACIBSP / PACIASP / BTI: function/jump-table entry point must always be clean! */
+                p->is_target[i] = 1;
+            }
             if (kind == HV_INSN_BRANCH) {
                 uint64_t target;
                 if ((insn & 0x7c000000u) == 0x14000000u)
@@ -2150,7 +2207,8 @@ static void pass1_scan_targets(Compiler *c) {
                 if (i + 1u < p->ninsns) p->is_target[i + 1u] = 1;
             } else if (kind == HV_INSN_BRANCH_REG || kind == HV_INSN_EXCEPTION ||
                        kind == HV_INSN_ERET || kind == HV_INSN_WAIT ||
-                       kind == HV_INSN_SYS || kind == HV_INSN_SYSREG) {
+                       kind == HV_INSN_SYS || kind == HV_INSN_SYSREG ||
+                       kind == HV_INSN_UNDEFINED) {
                 if (kind == HV_INSN_SYSREG && (p->flags & HV_BLOCK_EL1) && (((insn >> 19) & 3u) == 0u)) {
                     uint32_t field = (((insn >> 16) & 7u) << 3) | ((insn >> 5) & 7u);
                     if (field == 005u || field == 004u) {
@@ -2182,7 +2240,8 @@ static void pass2_translate_pages(Compiler *c) {
             c->cur_pc = p->guest_va + 4ull * i;
             if (p->is_target[i]) reset_win_state(c);
             p->hot_off[i] = cur_pos(c);
-            p->insn_clean[i] = (uint8_t)(c->pin_win == 0 && c->win_ok_mask == 0);
+            int el0_win1 = (c->mem_mode == HV_AOT_MEM_WIN1) && !(p->flags & HV_BLOCK_EL1);
+            p->insn_clean[i] = (uint8_t)(el0_win1 ? (c->win_ok_mask == 0) : (c->pin_win == 0 && c->win_ok_mask == 0));
 
             /* Swing 3: verified leaf bulk-memory HLE hook (only if exact content hash matches). */
             if (c->nhle_rules && !(p->flags & HV_BLOCK_EL1)) {
@@ -2627,6 +2686,7 @@ static void usage(void) {
         "  --manifest <path>     Multi-segment manifest (<va> <flags> <bin> [off] [len])\n"
         "  --mem <swtlb|win1>    Memory lowering mode (default: swtlb)\n"
         "  --win-bits <N>        EL0 window bit width for win1 (default: 36)\n"
+        "  --win2-shift <N>      EL0 cold win2 heap window shift (0=off, 30..36; default: 0)\n"
         "  --kwin-shift <N>      EL1 window shift for win1 (default: 34)\n"
         "  --out-asm <path>      Write ARM64 assembly (.S)\n"
         "  --out-dylib <path>    Compile & ad-hoc codesign Mach-O .dylib\n"
@@ -2694,6 +2754,8 @@ int main(int argc, char **argv) {
             else { fprintf(stderr, "henge_aot: unknown --mem=%s\n", m); return 1; }
         } else if (!strcmp(argv[i], "--win-bits") && i + 1 < argc) {
             c.win_bits = (uint32_t)atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--win2-shift") && i + 1 < argc) {
+            c.win2_shift = (uint32_t)atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--kwin-shift") && i + 1 < argc) {
             c.kwin_shift = (uint32_t)atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--out-asm") && i + 1 < argc) {
@@ -2790,20 +2852,23 @@ int main(int argc, char **argv) {
     }
 
     if (print_stats) {
-        uint64_t tinsns = 0, thot = 0, tcold = 0, tsm = 0, thlp = 0;
+        uint64_t tinsns = 0, thot = 0, tcold = 0, tsm = 0, thlp = 0, tnoent = 0;
         for (uint32_t pi = 0; pi < c.npages; pi++) {
             tinsns += c.pages[pi].ninsns;
             thot += c.pages[pi].hot.len;
             tcold += c.pages[pi].cold.len;
             tsm += c.pages[pi].nsm;
             thlp += c.pages[pi].nhlp;
+            for (uint32_t j = 0; j < c.pages[pi].ninsns; j++)
+                if (!c.pages[pi].insn_clean[j]) tnoent++;
         }
         printf("henge_aot: mode=%s pages=%u insns=%" PRIu64 " hot_words=%" PRIu64 " (%.2f w/i) "
-               "cold_words=%" PRIu64 " (%.2f w/i) total_words=%u (%.2f w/i) slow_mem=%" PRIu64 " helpers=%" PRIu64 " hle_hooks=%u\n",
+               "cold_words=%" PRIu64 " (%.2f w/i) total_words=%u (%.2f w/i) no_entry=%" PRIu64 " (%.1f%%) slow_mem=%" PRIu64 " helpers=%" PRIu64 " hle_hooks=%u\n",
                c.mem_mode == HV_AOT_MEM_WIN1 ? "win1" : "swtlb",
                c.npages, tinsns, thot, tinsns ? (double)thot / (double)tinsns : 0.0,
                tcold, tinsns ? (double)tcold / (double)tinsns : 0.0,
-               total_words, tinsns ? (double)total_words / (double)tinsns : 0.0, tsm, thlp, c.hle_hooks);
+               total_words, tinsns ? (double)total_words / (double)tinsns : 0.0,
+               tnoent, tinsns ? 100.0 * (double)tnoent / (double)tinsns : 0.0, tsm, thlp, c.hle_hooks);
     }
 
     for (uint32_t pi = 0; pi < c.npages; pi++) {

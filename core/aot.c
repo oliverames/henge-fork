@@ -237,6 +237,7 @@ __asm__(
     "    mov x15, x0\n"
     "    AOT_LOAD_FAST_NO_X0\n"
     "    cbz x15, Laot_do_exit\n"
+    "    ldr x13, [x14, #0x190]\n"
     "    ldr x0, [x14, #0]\n"
     "    br x15\n"
 
@@ -901,7 +902,11 @@ uint64_t hv_aot_helper_c(HvCpu *cpu, const HvAotImports *imp, uintptr_t stub_ret
     cpu->helper_ret = 0;
     uint32_t leave = hv_helper(cpu, &info);
     if (leave) return 0;
-    if (cpu->helper_ret) return cpu->helper_ret & ~1ull;
+    if (cpu->helper_ret) {
+        uint64_t r = cpu->helper_ret & ~1ull;
+        if (!cpu->el) r |= HV_AOT_RES_RELOAD_WIN;
+        return r;
+    }
 
     if (d->flags & HV_AOT_HLP_EXIT_AFTER) {
         cpu->pc = gpc + 4u;
@@ -1098,7 +1103,9 @@ uint64_t hv_aot_dispatch_c(HvCpu *cpu, const HvAotImports *imp, uint64_t target_
     }
 
     rt->stats.dispatch_hits++;
-    return (uint64_t)(uintptr_t)entry;
+    uint64_t res = (uint64_t)(uintptr_t)entry;
+    if (!cpu->el) res |= HV_AOT_RES_RELOAD_WIN;
+    return res;
 }
 
 int hv_aot_run(HvAotRuntime *rt, HvCpu *cpu) {
@@ -1214,6 +1221,21 @@ int hv_aot_fault_fallback(const HvAotRuntime *rt, uint64_t host_pc, uint64_t *ou
         if (host_pc >= base && host_pc - base < cand->text_size) {
             uint32_t fault_off = (uint32_t)(host_pc - base);
             const HvAotSlowMemDesc *d = find_slow_mem_by_fault(cand, fault_off);
+            if (!d && cand->nslow_mem_descs > 0) {
+                /* Check cold win2 load/store right after stub_ret_off (stub_ret_off is strictly ascending). */
+                uint32_t lo = 0, hi = cand->nslow_mem_descs;
+                while (lo < hi) {
+                    uint32_t mid = lo + ((hi - lo) >> 1);
+                    if (cand->slow_mem_descs[mid].stub_ret_off <= fault_off) lo = mid + 1u;
+                    else hi = mid;
+                }
+                if (lo > 0) {
+                    const HvAotSlowMemDesc *cd = &cand->slow_mem_descs[lo - 1u];
+                    if ((cd->rflags & HV_AOT_SLOW_WIN_CHECK) && fault_off - cd->stub_ret_off <= 40u) {
+                        d = cd;
+                    }
+                }
+            }
             if (!d) return 0;
             *out_stub = base + (uint64_t)(d->stub_ret_off - 8u);
             return 1;
@@ -1242,9 +1264,38 @@ int hv_aot_window_signal(HvAotRuntime *rt, HvMachine *m, siginfo_t *info, void *
 
     uint32_t fault_off = (uint32_t)(pc - (uint64_t)(uintptr_t)mod->text_base);
     const HvAotSlowMemDesc *d = find_slow_mem_by_fault(mod, fault_off);
+    if (!d && mod->nslow_mem_descs > 0) {
+        uint32_t lo = 0, hi = mod->nslow_mem_descs;
+        while (lo < hi) {
+            uint32_t mid = lo + ((hi - lo) >> 1);
+            if (mod->slow_mem_descs[mid].stub_ret_off <= fault_off) lo = mid + 1u;
+            else hi = mid;
+        }
+        if (lo > 0) {
+            const HvAotSlowMemDesc *cd = &mod->slow_mem_descs[lo - 1u];
+            if ((cd->rflags & HV_AOT_SLOW_WIN_CHECK) && fault_off - cd->stub_ret_off <= 40u) d = cd;
+        }
+    }
     if (!d) return 0;
 
     rt->stats.win_faults++;
+    {
+        static int wdbg = -1;
+        static int wcnt;
+        if (wdbg < 0) wdbg = getenv("HV_AOT_DEBUG") != NULL;
+        if (wdbg && wcnt < 10) {
+            wcnt++;
+            uint64_t c_reg = uc->uc_mcontext->__ss.__x[14];
+            HvCpu *cc = (c_reg >= HV_CPU_BASE && ((c_reg - HV_CPU_BASE) & 127u) == 0)
+                        ? (HvCpu *)(uintptr_t)(c_reg - HV_CPU_BASE) : NULL;
+            fprintf(stderr, "HV_AOT_DEBUG win_fault #%d: gpc=%#llx insn=%#010x rfl=%#x faddr=%#llx x13=%#llx win_base=%#llx sp=%#llx\n",
+                    wcnt, (unsigned long long)d->guest_pc, d->guest_insn, d->rflags,
+                    (unsigned long long)(uintptr_t)info->si_addr,
+                    (unsigned long long)uc->uc_mcontext->__ss.__x[13],
+                    cc ? (unsigned long long)cc->win_base : 0ull,
+                    (unsigned long long)uc->uc_mcontext->__ss.__sp);
+        }
+    }
 
     /* Check if we can demand-map this 16 KB guest RAM page into rt->win and retry directly. */
     uint64_t esr = uc->uc_mcontext->__es.__esr;

@@ -45,6 +45,7 @@
 #define CPU_JOIN 0x5b8
 #define CPU_SLOT_INFO 0x5c0
 #define CPU_SLOTS 0x5c8
+#define CPU_WIN_BASE 0x190
 
     .text
     .p2align 2
@@ -260,6 +261,7 @@ _hv_enter:
     ldr x0, [x14, #CPU_SP]
     mov sp, x0
     ldr x0, [x14, #0]
+    ldr x13, [x14, #CPU_WIN_BASE]
     // Only run ISB when entering a block published by another CPU since our last ISB (bit 0 set by dispatcher).
     tbz x15, #0, 1f
     bic x15, x15, #1
@@ -311,6 +313,7 @@ Lcall_hv_helper:
     // Back into the block, or (after an SVC or ERET) to the start of the next
     // one; fast_resume sets bit 0 only when another CPU published new JIT code.
     ldr x15, [x14, #CPU_HELPER_RET]
+    ldr x13, [x14, #CPU_WIN_BASE]
     ldr x0, [x14]
     tbz x15, #0, 1f
     bic x15, x15, #1
