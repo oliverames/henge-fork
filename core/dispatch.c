@@ -1477,6 +1477,16 @@ static void print_stats(HvCpu *cpu, int force) {
 #undef RATE
     if (m->aot) {
         static HvAotStats last_aot;
+        extern uint64_t hv_aot_run_ns, hv_interp_run_ns, hv_interp_run_insns, hv_interp_run_calls;
+        static uint64_t last_ans, last_ins, last_iinsns, last_icalls;
+        uint64_t cur_ans = __atomic_load_n(&hv_aot_run_ns, __ATOMIC_RELAXED);
+        uint64_t cur_ins = __atomic_load_n(&hv_interp_run_ns, __ATOMIC_RELAXED);
+        uint64_t cur_iinsns = __atomic_load_n(&hv_interp_run_insns, __ATOMIC_RELAXED);
+        uint64_t cur_icalls = __atomic_load_n(&hv_interp_run_calls, __ATOMIC_RELAXED);
+        uint64_t dans = cur_ans - last_ans, dins = cur_ins - last_ins;
+        uint64_t diinsns = cur_iinsns - last_iinsns, dicalls = cur_icalls - last_icalls;
+        last_ans = cur_ans; last_ins = cur_ins; last_iinsns = cur_iinsns; last_icalls = cur_icalls;
+        uint64_t dtot = dans + dins;
         HvAotStats as = m->aot->stats;
         uint64_t dl = as.lookups - last_aot.lookups;
         uint64_t dh = as.hits - last_aot.hits;
@@ -1495,6 +1505,14 @@ static void print_stats(HvCpu *cpu, int force) {
                 (double)(as.slow_mem_emulates - last_aot.slow_mem_emulates) / dt / 1e3,
                 (double)(as.helper_calls - last_aot.helper_calls) / dt / 1e3,
                 (double)(as.win_faults - last_aot.win_faults) / dt / 1e3);
+        if (dtot > 0) {
+            fprintf(stderr,
+                    "  aot_vs_interp: aot_time %.1f%% (%.2fs/s), interp_time %.1f%% (%.2fs/s), interp %.2fM insns/s (%.1fK calls/s, %.1f insns/call)\n",
+                    100.0 * (double)dans / (double)dtot, (double)dans / dt / 1e9,
+                    100.0 * (double)dins / (double)dtot, (double)dins / dt / 1e9,
+                    (double)diinsns / dt / 1e6, (double)dicalls / dt / 1e3,
+                    dicalls ? (double)diinsns / (double)dicalls : 0.0);
+        }
         {
             HvHleStats hs;
             hv_hle_get_stats(&hs);
@@ -1706,6 +1724,8 @@ static int host_pointer_check(HvCpu *cpu, uint64_t prev_pc) {
 
 static __thread uint64_t aot_interp_skip_page = ~0ull;
 
+uint64_t hv_aot_run_ns, hv_interp_run_ns, hv_interp_run_insns, hv_interp_run_calls;
+
 static int aot_interp_stop(HvCpu *c, uint64_t pc) {
     uint64_t pva = pc & ~((uint64_t)HV_AOT_PAGE_SIZE - 1ull);
     if (pva == aot_interp_skip_page) return 0;
@@ -1804,7 +1824,9 @@ static int run_loop(HvCpu *cpu, int one) {
                 cpu->icount++;
                 if (cpu->pc_state) cpu->pc_state->blocks++;
                 if (m->stats_interval && cpu->index == 0 && (cpu->pc_state->blocks & 0xffff) == 0) print_stats(cpu, 0);
+                uint64_t aot_t0 = (m->no_jit && m->stats_interval) ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
                 hv_aot_enter(cpu, aot_entry);
+                if (aot_t0) __atomic_add_fetch(&hv_aot_run_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - aot_t0, __ATOMIC_RELAXED);
                 last_reason = cpu->exit_reason;
                 if (cpu->halted) return HV_EXIT_HALT;
                 if (cpu->exit_reason == HV_EXIT_WFI) {
@@ -1824,7 +1846,13 @@ static int run_loop(HvCpu *cpu, int one) {
             aot_interp_skip_page = cpu->pc & ~((uint64_t)HV_AOT_PAGE_SIZE - 1ull);
             cpu->exit_reason = HV_EXIT_BRANCH;
             hv_fp_leave(cpu);
+            uint64_t it0 = m->stats_interval ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
             uint64_t ran = hv_interp_run(cpu, one ? 1 : 4096, m->aot ? aot_interp_stop : NULL);
+            if (it0) {
+                __atomic_add_fetch(&hv_interp_run_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - it0, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&hv_interp_run_insns, ran, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&hv_interp_run_calls, 1, __ATOMIC_RELAXED);
+            }
             hv_fp_enter(cpu);
             cpu->icount += ran;
             if (cpu->pc_state) cpu->pc_state->blocks += ran ? ran : 1;
