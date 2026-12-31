@@ -49,6 +49,7 @@ uint64_t hv_aot_dispatch_c(HvCpu *cpu, const HvAotImports *imp, uint64_t target_
 #define STR(x)  STR1(x)
 
 __asm__(
+    ".arch_extension fp\n"
     ".text\n"
     ".p2align 2\n"
     ".globl _hv_aot_slow_mem_thunk\n"
@@ -1544,7 +1545,7 @@ void hv_aot_capture_close(void) {
     free(g_cap_ht);
     g_cap_ht = NULL;
     g_cap_ht_cap = 0;
-    fprintf(stderr, "hengevm: HV_AOT_CAPTURE closed (%u unique pages captured, %.1f MB)\n",
-            g_cap_count, g_cap_count * 16.0 / 1024.0);
+    fprintf(stderr, "hengevm: HV_AOT_CAPTURE closed (%u unique pages captured, %u.%u MB)\n",
+            g_cap_count, g_cap_count / 64u, ((g_cap_count & 63u) * 10u) / 64u);
     pthread_mutex_unlock(&g_cap_mu);
 }
