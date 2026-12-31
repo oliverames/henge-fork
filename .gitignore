@@ -5,3 +5,24 @@ build/
 
 # Device and guest log captures. Never commit.
 /logs/
+
+# Guest snapshots, disk images, extracted Apple code, AOT bundles, and manifests. Never commit.
+*.hsnap
+*.snap
+*.img
+*.aotpages
+*.dylib
+*.ips
+*.manifest
+*.log
+hle_rules*.txt
+hot_sample_pages.json
+sp3_*.json
+HengeAOT*.framework/
+/captured*/
+/aot-*/
+/ios-aot-*/
+/vm-*/
+
+__pycache__/
+*.pyc

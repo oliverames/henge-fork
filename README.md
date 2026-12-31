@@ -1,3 +1,5 @@
+> **Note:** This branch (`exp/new-core-swing1`) is Oliver Ames's personal signed-AOT execution engine for Henge. It is not proposed upstream to `Leviidev/Henge`, and macOS (including Apple binaries, disk images, snapshots, and generated AOT bundles) is not included. See [docs/new-engine-setup.md](docs/new-engine-setup.md) to prepare your own macOS install.
+
 <p align="center">
   <img src="docs/icon.png" width="120" height="120" alt="Henge">
 </p>

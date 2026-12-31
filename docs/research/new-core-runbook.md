@@ -2,9 +2,9 @@
 
 > **Living runbook** — re-read this file after any context compaction so the goal, architecture, invariants, and dated progress log stay intact across a long build.
 
-## 0. Final Summary (2026-12-31 07:28 ET, branch `exp/new-core-swing1`)
+## 0. Final Summary (2026-12-31 07:40 ET, branch `exp/new-core-swing1`)
 
-> **Repository rule:** New-engine work pushes to `private` (`https://github.com/oliverames/henge-private`, `main`) only, never to public `origin` (`oliverames/henge-fork`) or `upstream` (`Leviidev/Henge`).
+> **Repository rule:** New-engine work lives on `origin` (`oliverames/henge-fork`, branch `exp/new-core-swing1`) only. Never merge into `main`, and never push, PR, or open issues to `upstream` (`Leviidev/Henge`); `upstream` push URL is set to `DISABLED`. macOS binaries, snapshots, disk images, and generated AOT bundles stay local and off GitHub.
 
 ### Results Table (Speedometer 3.0, 4 vCPUs, 8 GB RAM)
 
