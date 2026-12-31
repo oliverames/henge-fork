@@ -1,6 +1,9 @@
 #include "hle.h"
 
 #include <string.h>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 
 #include "machine.h"
 #include "mmu.h"
@@ -289,8 +292,127 @@ static int hle_strlen_impl(HvCpu *cpu, uint64_t s) {
     return 0;
 }
 
+static int hle_bzero_phys_impl(HvCpu *cpu, uint64_t dst, uint64_t n) {
+    if (n == 0 || (dst & 63ull) || (n & 63ull) || n > (16ull << 20)) return 0;
+    if (!hle_memset_impl(cpu, dst, 0, n, 0)) return 0;
+    cpu->x[0] = dst + n;
+    cpu->x[1] = 0;
+    cpu->nzcv = 0x60000000ull; /* Z=1, C=1 from subs x1, #0x40 reaching 0 */
+    return 1;
+}
+
+static int hle_fill_page_impl(HvCpu *cpu, uint64_t dst, uint64_t n, uint32_t pat) {
+    if (n == 0 || (dst & 15ull) || (n & 127ull) || n > (16ull << 20)) return 0;
+    uint8_t *ptrs_stack[HLE_STACK_CHUNKS];
+    uint32_t lens_stack[HLE_STACK_CHUNKS];
+    uint32_t nchunks = 0;
+    uint64_t cur = dst, rem = n;
+    while (rem > 0) {
+        uint64_t chunk = HLE_PAGE_SZ - (cur & HLE_PAGE_MASK);
+        if (chunk > rem) chunk = rem;
+        uint8_t *h = resolve_ram_page(cpu, cur, 1);
+        if (!h) return 0;
+        if (nchunks > 0 && ptrs_stack[nchunks - 1] + lens_stack[nchunks - 1] == h &&
+            lens_stack[nchunks - 1] <= (UINT32_MAX - (uint32_t)chunk)) {
+            lens_stack[nchunks - 1] += (uint32_t)chunk;
+        } else if (nchunks < HLE_STACK_CHUNKS) {
+            ptrs_stack[nchunks] = h;
+            lens_stack[nchunks] = (uint32_t)chunk;
+            nchunks++;
+        } else {
+            return 0;
+        }
+        cur += chunk;
+        rem -= chunk;
+    }
+    for (uint32_t i = 0; i < nchunks; i++) {
+#ifdef __APPLE__
+        memset_pattern4(ptrs_stack[i], &pat, lens_stack[i]);
+#else
+        uint32_t *p = (uint32_t *)ptrs_stack[i];
+        uint32_t cnt = lens_stack[i] >> 2;
+        for (uint32_t k = 0; k < cnt; k++) p[k] = pat;
+#endif
+    }
+    uint64_t p64 = ((uint64_t)pat << 32) | pat;
+    cpu->v[0] = ((__uint128_t)p64 << 64) | p64;
+    cpu->x[0] = dst + n;
+    cpu->x[1] = 0;
+    cpu->nzcv = 0x60000000ull;
+    g_stats.bytes_moved += n;
+    return 1;
+}
+
+static int scan_nonzero_bytes(const uint8_t *p, uint32_t len) {
+#ifdef __aarch64__
+    while (len >= 64u) {
+        uint8x16_t v0 = vld1q_u8(p);
+        uint8x16_t v1 = vld1q_u8(p + 16);
+        uint8x16_t v2 = vld1q_u8(p + 32);
+        uint8x16_t v3 = vld1q_u8(p + 48);
+        uint8x16_t acc = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+        if (vmaxvq_u8(acc) != 0) return 1;
+        p += 64;
+        len -= 64u;
+    }
+#endif
+    while (len >= 8u) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        if (w != 0) return 1;
+        p += 8;
+        len -= 8u;
+    }
+    while (len > 0) {
+        if (*p++ != 0) return 1;
+        len--;
+    }
+    return 0;
+}
+
+static int hle_memcmp_zero_impl(HvCpu *cpu, uint64_t ptr, uint64_t n) {
+    if (n == 0) {
+        cpu->x[0] = 0;
+        return 1;
+    }
+    if ((n < 64 && (n & 7ull) != 0) || n > (16ull << 20)) return 0;
+    uint8_t *ptrs_stack[HLE_STACK_CHUNKS];
+    uint32_t lens_stack[HLE_STACK_CHUNKS];
+    uint32_t nchunks = 0;
+    uint64_t cur = ptr, rem = n;
+    /* Pre-validate every page so fault behavior matches XNU's full-range scan. */
+    while (rem > 0) {
+        uint64_t chunk = HLE_PAGE_SZ - (cur & HLE_PAGE_MASK);
+        if (chunk > rem) chunk = rem;
+        uint8_t *h = resolve_ram_page(cpu, cur, 0);
+        if (!h) return 0;
+        if (nchunks > 0 && ptrs_stack[nchunks - 1] + lens_stack[nchunks - 1] == h &&
+            lens_stack[nchunks - 1] <= (UINT32_MAX - (uint32_t)chunk)) {
+            lens_stack[nchunks - 1] += (uint32_t)chunk;
+        } else if (nchunks < HLE_STACK_CHUNKS) {
+            ptrs_stack[nchunks] = h;
+            lens_stack[nchunks] = (uint32_t)chunk;
+            nchunks++;
+        } else {
+            return 0;
+        }
+        cur += chunk;
+        rem -= chunk;
+    }
+    int nz = 0;
+    for (uint32_t i = 0; i < nchunks; i++) {
+        if (scan_nonzero_bytes(ptrs_stack[i], lens_stack[i])) {
+            nz = 1;
+            break;
+        }
+    }
+    cpu->x[0] = (uint64_t)nz;
+    g_stats.bytes_moved += n;
+    return 1;
+}
+
 int hv_hle_exec(HvCpu *cpu, HvHleKind kind) {
-    if (!cpu || kind == HV_HLE_NONE) return 0;
+    if (!cpu || kind == HV_HLE_NONE || (unsigned)kind >= 16u) return 0;
     int ok = 0;
     switch (kind) {
     case HV_HLE_MEMSET:
@@ -308,6 +430,15 @@ int hv_hle_exec(HvCpu *cpu, HvHleKind kind) {
         break;
     case HV_HLE_STRLEN:
         ok = hle_strlen_impl(cpu, cpu->x[0]);
+        break;
+    case HV_HLE_BZERO_PHYS:
+        ok = hle_bzero_phys_impl(cpu, cpu->x[0], cpu->x[1]);
+        break;
+    case HV_HLE_FILL_PAGE:
+        ok = hle_fill_page_impl(cpu, cpu->x[0], cpu->x[1], (uint32_t)cpu->x[2]);
+        break;
+    case HV_HLE_MEMCMP_ZERO:
+        ok = hle_memcmp_zero_impl(cpu, cpu->x[0], cpu->x[1]);
         break;
     default:
         ok = 0;

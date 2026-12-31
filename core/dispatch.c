@@ -1526,12 +1526,15 @@ static void print_stats(HvCpu *cpu, int force) {
             HvHleStats hs;
             hv_hle_get_stats(&hs);
             uint64_t htot = 0, hfb = 0;
-            for (int k = 0; k < 10; k++) { htot += hs.hits[k]; hfb += hs.fallbacks[k]; }
+            for (int k = 0; k < HV_HLE_KIND_COUNT; k++) { htot += hs.hits[k]; hfb += hs.fallbacks[k]; }
             if (htot || hfb)
-                fprintf(stderr, "  hle: total_hits %llu (memmove %llu memset %llu bzero %llu memcmp %llu), fallbacks %llu, moved %.1f MB\n",
+                fprintf(stderr, "  hle: total_hits %llu (memmove %llu memset %llu bzero %llu memcmp %llu | el1: bzero_phys %llu fill_page %llu cmp_zero %llu), fallbacks %llu, moved %.1f MB\n",
                         (unsigned long long)htot, (unsigned long long)hs.hits[HV_HLE_MEMMOVE],
                         (unsigned long long)hs.hits[HV_HLE_MEMSET], (unsigned long long)hs.hits[HV_HLE_BZERO],
-                        (unsigned long long)hs.hits[HV_HLE_MEMCMP], (unsigned long long)hfb,
+                        (unsigned long long)hs.hits[HV_HLE_MEMCMP],
+                        (unsigned long long)hs.hits[HV_HLE_BZERO_PHYS],
+                        (unsigned long long)hs.hits[HV_HLE_FILL_PAGE],
+                        (unsigned long long)hs.hits[HV_HLE_MEMCMP_ZERO], (unsigned long long)hfb,
                         (double)hs.bytes_moved / (1024.0 * 1024.0));
         }
         last_aot = as;

@@ -98,7 +98,43 @@ int main(void) {
     assert(ram[0x5fff0] == 0x55 && ram[0x60000] == 0x77); /* zero partial mutation */
     assert(cpu->pc == 0x42424242ull);
 
-    /* 6. Hash registration & exact byte matching */
+    /* 6. EL1 kernel HLE: bzero_phys, fillPage, memcmp_zero_ptr_aligned */
+    cpu->el = 1;
+    hv_tlb_flush(cpu);
+    memset(ram + 0x70000, 0xCC, 0x8000);
+    cpu->x[0] = base + 0x70000;
+    cpu->x[1] = 0x8000;
+    cpu->x[30] = 0xfffffe0011223344ull;
+    assert(hv_hle_exec(cpu, HV_HLE_BZERO_PHYS) == 1);
+    assert(cpu->x[0] == base + 0x78000 && cpu->x[1] == 0 && cpu->nzcv == 0x60000000ull);
+    assert(cpu->pc == 0xfffffe0011223344ull);
+    for (size_t i = 0; i < 0x8000; i++) assert(ram[0x70000 + i] == 0);
+
+    /* memcmp_zero_ptr_aligned: all-zero vs 1 non-zero byte at end of 2nd page */
+    cpu->x[0] = base + 0x70000;
+    cpu->x[1] = 0x8000;
+    assert(hv_hle_exec(cpu, HV_HLE_MEMCMP_ZERO) == 1);
+    assert(cpu->x[0] == 0);
+    ram[0x77fff] = 0x01;
+    cpu->x[0] = base + 0x70000;
+    cpu->x[1] = 0x8000;
+    assert(hv_hle_exec(cpu, HV_HLE_MEMCMP_ZERO) == 1);
+    assert(cpu->x[0] == 1);
+
+    /* fillPage: 32-bit pattern across 2 pages */
+    cpu->x[0] = base + 0x70000;
+    cpu->x[1] = 0x8000;
+    cpu->x[2] = 0xdeadbeefu;
+    assert(hv_hle_exec(cpu, HV_HLE_FILL_PAGE) == 1);
+    assert(cpu->x[0] == base + 0x78000 && cpu->x[1] == 0);
+    for (size_t i = 0; i < 0x8000; i += 4) {
+        uint32_t w;
+        memcpy(&w, ram + 0x70000 + i, 4);
+        assert(w == 0xdeadbeefu);
+    }
+    cpu->el = 0;
+
+    /* 7. Hash registration & exact byte matching */
     hv_hle_reset();
     uint32_t sample_fn[16] = {0xd503201f, 0xaa0003e3, 0xb40000a2, 0x38001461};
     uint64_t h = hv_hle_hash64(sample_fn, sizeof sample_fn);

@@ -2385,15 +2385,18 @@ static void pass2_translate_pages(Compiler *c) {
             p->insn_clean[i] = (uint8_t)(el0_win1 ? (c->win_ok_mask == 0) : (c->pin_win == 0 && c->win_ok_mask == 0));
 
             /* Swing 3: verified leaf bulk-memory HLE hook (only if exact content hash matches). */
-            if (c->nhle_rules && !(p->flags & HV_BLOCK_EL1)) {
+            if (c->nhle_rules) {
+                int is_el1 = (p->flags & HV_BLOCK_EL1) != 0;
                 size_t avail_b = (size_t)(p->ninsns - i) * 4u;
                 for (uint32_t r = 0; r < c->nhle_rules; r++) {
+                    HvHleKind hk = c->hle_rules[r].kind;
+                    int rule_el1 = (hk == HV_HLE_BZERO_PHYS || hk == HV_HLE_FILL_PAGE || hk == HV_HLE_MEMCMP_ZERO);
+                    if (rule_el1 != is_el1) continue;
                     if (c->hle_rules[r].va_hint && c->hle_rules[r].va_hint != c->cur_pc) continue;
                     uint32_t sb = c->hle_rules[r].sig_bytes;
                     if (sb <= avail_b && hv_hle_hash64(&p->guest[i], sb) == c->hle_rules[r].hash64) {
                         reset_win_state(c);
                         p->insn_clean[i] = 1;
-                        HvHleKind hk = c->hle_rules[r].kind;
                         if (hk == HV_HLE_MEMSET || hk == HV_HLE_MEMMOVE || hk == HV_HLE_MEMCPY || hk == HV_HLE_MEMCMP) {
                             emit(c, 0xf102005fu); /* cmp x2, #128 */
                             uint32_t bhs_at = cur_pos(c);
@@ -2402,8 +2405,9 @@ static void pass2_translate_pages(Compiler *c) {
                             uint32_t h_at = emit_cold_helper_stub(c, join_w, c->cur_pc, p->guest[i], HV_AOT_OP_HLE, (uint32_t)hk);
                             add_fixup(c, bhs_at, 0, FIX_LOCAL_COLD, 0, h_at, 0);
                             c->hle_hooks++;
-                        } else if (hk == HV_HLE_BZERO) {
-                            emit(c, 0xf102003fu); /* cmp x1, #128 */
+                        } else if (hk == HV_HLE_BZERO || hk == HV_HLE_BZERO_PHYS || hk == HV_HLE_FILL_PAGE || hk == HV_HLE_MEMCMP_ZERO) {
+                            uint32_t cmp_imm = rule_el1 ? 0xf104003fu : 0xf102003fu; /* cmp x1, #256 (EL1) or #128 (EL0) */
+                            emit(c, cmp_imm);
                             uint32_t bhs_at = cur_pos(c);
                             emit(c, 0x54000002u); /* b.hs cold_hle_stub */
                             uint32_t join_w = cur_pos(c);
@@ -2849,6 +2853,9 @@ static void load_hle_rules(Compiler *c, const char *path) {
         else if (!strcmp(kind_s, "memcpy")) k = HV_HLE_MEMCPY;
         else if (!strcmp(kind_s, "memcmp")) k = HV_HLE_MEMCMP;
         else if (!strcmp(kind_s, "strlen")) k = HV_HLE_STRLEN;
+        else if (!strcmp(kind_s, "bzero_phys")) k = HV_HLE_BZERO_PHYS;
+        else if (!strcmp(kind_s, "fill_page")) k = HV_HLE_FILL_PAGE;
+        else if (!strcmp(kind_s, "memcmp_zero")) k = HV_HLE_MEMCMP_ZERO;
         if (k == HV_HLE_NONE || c->nhle_rules >= 32) continue;
         c->hle_rules[c->nhle_rules].kind = k;
         c->hle_rules[c->nhle_rules].hash64 = strtoull(hash_s, NULL, 0);

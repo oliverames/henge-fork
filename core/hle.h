@@ -23,6 +23,10 @@ typedef enum HvHleKind {
     HV_HLE_STRLEN,        /* size_t strlen(const char *s) */
     HV_HLE_PMAP_ZERO_PAGE,/* void pmap_zero_page(ppnum_t pn) or bzero_phys(pa, 16384) */
     HV_HLE_PMAP_COPY_PAGE,/* void pmap_copy_page(ppnum_t src, ppnum_t dst) */
+    HV_HLE_BZERO_PHYS,    /* void bzero_phys(void *dst, size_t n) (XNU 64B dc zva loop) */
+    HV_HLE_FILL_PAGE,     /* void fillPage(void *dst, size_t n, uint32_t pat) (XNU 128B stnp loop) */
+    HV_HLE_MEMCMP_ZERO,   /* int memcmp_zero_ptr_aligned(const void *ptr, size_t n) (0=zero, 1=nonzero) */
+    HV_HLE_KIND_COUNT
 } HvHleKind;
 
 typedef struct HvHleSig {
@@ -52,8 +56,8 @@ int hv_hle_exec(HvCpu *cpu, HvHleKind kind);
 
 /* Statistics counters for verification. */
 typedef struct HvHleStats {
-    uint64_t hits[10];
-    uint64_t fallbacks[10];
+    uint64_t hits[16];
+    uint64_t fallbacks[16];
     uint64_t bytes_moved;
 } HvHleStats;
 
