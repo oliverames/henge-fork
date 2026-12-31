@@ -4,6 +4,20 @@ This guide walks through preparing your own macOS VM image for the signed-AOT en
 
 No macOS binaries, disk images, snapshots, or compiled AOT frameworks are included in this repository. Keep all VM images, snapshots, extracted pages, manifests, and generated `HengeAOT*.framework` bundles outside git (`.gitignore` excludes them).
 
+## Goal (Next Architecture Milestone)
+
+Reach the same download, install, prepare, and launch path Henge already provides, on the new engine, without needing a pre-configured golden snapshot:
+
+- **On the phone:** download the macOS IPSW and install as today (using JIT or the interpreter, since nothing is prepared yet).
+- **On a Mac, once:** run a single command that takes the same IPSW, extracts the kernel and dyld shared cache from it, builds position-independent signed bundles (`--pic`, so no golden snapshot or fixed KASLR/dyld slides are required), and embeds them in the app.
+- **In the repository:** store only the per-macOS-build hot-page address lists (addresses only; Apple's code and built bundles never go into git).
+- **Open questions to test before building:**
+  1. Whether iOS will `dlopen` a signed framework stored outside the app bundle (which would avoid reinstalling the app).
+  2. How slow macOS installation is in the interpreter with no JIT.
+  3. How much `--pic` costs in runtime performance compared to fixed-slide bundles.
+
+The steps below document the current working golden-snapshot workflow until that IPSW/`--pic` path is built.
+
 ## Prerequisites
 
 - Apple Silicon Mac with Xcode installed and a working Henge checkout on `exp/new-core-swing1`.

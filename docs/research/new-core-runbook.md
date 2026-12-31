@@ -73,12 +73,17 @@ AOT_LIST=$(ls ~/Claude/henge-mac-work/aot-win1-x28/*.dylib | paste -sd: -)
 "$SCRATCH/run_mac_sp3.sh" tap_x28b_sp3 1 360 HV_IPHONE_RULES=1 HV_AOT="$AOT_LIST" HV_EL0_WINDOW=34 HV_SHARED_KEEP=1 HV_QOS=ui HV_THERMAL_GOVERNOR=0
 ```
 
-### Next Five Steps (In Order)
-1. **Fix `run_chickadee_arm.sh` proxy delivery** (copy `sp3_proxy.py` + `~/.sp3_cache` directly into Chickadee's guest `/tmp/` so Safari hits local `127.0.0.1:8765` with zero `ssh -R` Tailscale stall, and drop the TCC-blocked container `defaults write` lines).
-2. **Finish building `ios-aot-fw-g5`** (`19,945` Swing A1 pages matched to `SC_SHIFT=-0x1ea8000`, `KERN_SHIFT=-0x168000`, dedicated `HengeAOTLLInt.framework`), embed into `Henge.app` (`e144c70`), and install in place on Chickadee (preserving `golden5` `resume.hsnap`).
-3. **Run the settled, Hot 3-way on Chickadee from `golden5`** (Reference JIT `win0`, Boost, Tap and go with verified `0` JS JIT regions) and record exact JSON scores, Sync/Async, thermal state, `ri_energy_nj`/W, IPC, window pool hit rate, `SIGBUS`/`vm_remap` rates, kernel `s%`, and AOT/JIT/interp split. Also check `/Users/oliverames/Claude/2026-12-30-henge-steering/inbox.md` after each run.
-4. **Close the Mac-to-phone gap using those measurements** (e.g., if `HV_EL0_WINDOW=8` still thrashes `5 x 8 GB` windows with high `s%`, test `HV_EL0_WINDOW=2` / `swin` or `HV_EL0_WINDOW=4` + AOT coverage gaps; test unplugged zero-debugger Tap-and-go icon launch).
-5. **Run the system-scale corruption soak test** (large file-tree SHA-256, C compile, Python test suite diffed between Reference JIT and Tap-and-go/Boost) before landing further fast paths (strict `n_unmapped == 0` L2 cross-page `B`/`BL`, EL1 kernel `kwin`/HLE).
+### Next Steps (In Order)
+1. **IPSW-based position-independent (`--pic`) workflow (do not build yet; target UX):** Deliver the same download, install, prepare, and launch flow Henge already has, on the new engine, with no pre-configured golden snapshot:
+   - On the phone: download the macOS IPSW and install as today (JIT or interpreter, since nothing is prepared yet).
+   - On a Mac, once: one command takes the same IPSW, extracts the kernel and dyld shared cache from it, builds position-independent signed bundles (`--pic`, so no golden snapshot or fixed slides are needed), and embeds them in the app.
+   - The hot-page list per macOS build is addresses only, so it can live in the repository; Apple's code and built bundles stay local and off GitHub.
+   - Open questions to test first: whether iOS will `dlopen` a signed framework from outside the app bundle (avoiding reinstalling the app), how slow macOS install is in the interpreter with zero JIT, and how much `--pic` costs compared to fixed slides.
+2. **Fix `run_chickadee_arm.sh` / `run_ios_arm.sh` proxy delivery** (copy `sp3_proxy.py` + `~/.sp3_cache` directly into Chickadee's guest `/tmp/` so Safari hits local `127.0.0.1:8765` with zero `ssh -R` Tailscale stall, and drop the TCC-blocked container `defaults write` lines). *(Sanitized `tools/aot-pipeline/run_ios_arm.sh` already uses local guest proxy.)*
+3. **Finish building `ios-aot-fw-g5`** (`19,945` Swing A1 pages matched to `SC_SHIFT=-0x1ea8000`, `KERN_SHIFT=-0x168000`, dedicated `HengeAOTLLInt.framework`), embed into `Henge.app` (`e144c70`), and install in place on Chickadee (preserving `golden5` `resume.hsnap`).
+4. **Run the settled, Hot 3-way on Chickadee from `golden5`** (Reference JIT `win0`, Boost, Tap and go with verified `0` JS JIT regions) and record exact JSON scores, Sync/Async, thermal state, `ri_energy_nj`/W, IPC, window pool hit rate, `SIGBUS`/`vm_remap` rates, kernel `s%`, and AOT/JIT/interp split. Also check `/Users/oliverames/Claude/2026-12-30-henge-steering/inbox.md` after each run.
+5. **Close the Mac-to-phone gap using those measurements** (e.g., if `HV_EL0_WINDOW=8` still thrashes `5 x 8 GB` windows with high `s%`, test `HV_EL0_WINDOW=2` / `swin` or `HV_EL0_WINDOW=4` + AOT coverage gaps; test unplugged zero-debugger Tap-and-go icon launch).
+6. **Run the system-scale corruption soak test** (large file-tree SHA-256, C compile, Python test suite diffed between Reference JIT and Tap-and-go/Boost) before landing further fast paths (strict `n_unmapped == 0` L2 cross-page `B`/`BL`, EL1 kernel `kwin`/HLE).
 
 ### Inventory of `~/Claude/henge-mac-work` (644 GB logical / APFS clones — nothing deleted)
 - **KEEP (needed to continue):**
