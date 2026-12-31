@@ -3327,16 +3327,18 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                 if (map_run_locked(m, w, run_va, run_host, run, rw) == 0) {
                     done = 1;
                     mapped_pages = run;
-                    /* Bounded 512 KB (32-page) L3 neighbor prefault with contiguous physical run coalescing:
-                       on A20 Pro / M2 Pro a 32-page vm_remap takes ~0.85 us (same as 1 page) vs ~3.14 us per SIGBUS! */
-                    if (l3_host && run < 32u && w->n + 40u < MAXPAGES) {
-                        uint64_t cl_lo = va & ~(32ull * WPAGE - 1);
-                        uint64_t cl_hi = cl_lo + 32ull * WPAGE;
+                    /* Bounded L3 neighbor prefault: cap extra non-contiguous vm_remap syscalls to 2 per SIGBUS
+                       (within a 64 KB cluster) so iOS XNU's global vm_map lock isn't hammered by 10+ fragmented
+                       remaps per fault while preserving full 512 KB coalescing for contiguous physical runs. */
+                    if (l3_host && run < 4u && w->n + 16u < MAXPAGES) {
+                        uint64_t cl_lo = va & ~(4ull * WPAGE - 1);
+                        uint64_t cl_hi = cl_lo + 4ull * WPAGE;
                         if (cl_lo < run_lo_lim) cl_lo = run_lo_lim;
                         if (cl_hi > run_lim) cl_hi = run_lim;
                         uint64_t run_end = run_va + (uint64_t)run * WPAGE;
                         uint64_t va_k = cl_lo;
-                        while (va_k < cl_hi) {
+                        uint32_t extra_remaps = 0;
+                        while (va_k < cl_hi && extra_remaps < 2u) {
                             if (va_k >= run_va && va_k < run_end) { va_k = run_end; continue; }
                             if (find(w, va_k) >= 0) { va_k += WPAGE; continue; }
                             uint32_t idx_k = (uint32_t)((va_k >> HV_TLB_PAGE_BITS) & 2047u);
@@ -3369,8 +3371,10 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                                 if (rwn != rw_k) break;
                                 sub_run++;
                             }
-                            if (map_run_locked(m, w, va_k, h_start, sub_run, rw_k) == 0)
+                            if (map_run_locked(m, w, va_k, h_start, sub_run, rw_k) == 0) {
                                 mapped_pages += sub_run;
+                                extra_remaps++;
+                            }
                             va_k += (uint64_t)sub_run * WPAGE;
                         }
                     }

@@ -1527,10 +1527,14 @@ static void put_return(Emit *e) {
     put(e, 0xca000000u | HV_SCR2 << 16 | HV_SCR0 << 5 | HV_SCR0);                  /* eor x12, x12, x15 */
     uint32_t to_miss = e->n;
     put(e, CBNZ_X(HV_SCR0));
-    if (e->m && e->m->aot && !(e->flags & HV_BLOCK_EL1) && hv_window_enabled()) {
+    if (e->m && e->m->aot && !(e->flags & HV_BLOCK_EL1)) {
         put(e, MOV_X(HV_SCR0, HV_SCR1));
-        put(e, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
-        put(e, 0xd65f0000u | HV_SCR0 << 5);                                        /* ret x12 */
+        put(e, SBFM_X(HV_SCR2, HV_SCR0, 48, 63));              /* asr x15, x12, #48 */
+        put(e, UBFM_X(HV_SCR2, HV_SCR2, 50, 49));              /* lsl x15, x15, #14 */
+        put(e, STR_X(HV_SCR2, HV_HOST_CPU, HV_CPU_AOT_SLIDE)); /* cpu->aot_slide = slide */
+        put(e, UBFM_X(HV_SCR0, HV_SCR0, 0, 47));               /* x12 &= 0xffffffffffff */
+        if (hv_window_enabled()) put(e, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
+        put(e, 0xd65f0000u | HV_SCR0 << 5);                    /* ret x12 */
     } else {
         put(e, 0xd65f0000u | HV_SCR1 << 5);                                        /* ret x13 */
     }
