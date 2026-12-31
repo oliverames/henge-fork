@@ -178,7 +178,8 @@ typedef struct HvCpu {
        Tags are VA ^ ret_salt[bank].v; empty entries hold {0, 0}. */
     uint64_t swin_mask[4]; /* 0x800..0x81f: 256-bit mask of active pure-RO confirmed shared-dyld [6,14GB) chunks */
     uint64_t mem_va2g[2];  /* 0x820..0x82f: HV_MEM_RANGE_STATS dynamic 2 GB VA bucket counters [0]=EL0, [1]=EL1 */
-    char ret_pad[HV_CPU_PIC_TAB - 0x830];
+    uint64_t aot_slide;    /* 0x830..0x837: runtime_pva - compiled_pva for --pic AOT modules */
+    char ret_pad[HV_CPU_PIC_TAB - 0x838];
     uint64_t pic_tab[HV_PIC_TOTAL_ENTRIES][2];
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from x28, as the
@@ -330,6 +331,7 @@ typedef struct HvCpu {
 #define HV_CPU_SWIN_MASK   0x800
 #define HV_CPU_MEM_VA2G0   0x820
 #define HV_CPU_MEM_VA2G1   0x828
+#define HV_CPU_AOT_SLIDE   0x830
 #define HV_CPU_RET_SALT(b) ((b) ? HV_CPU_RET_SALT1 : HV_CPU_RET_SALT0)
 
 /* Indirect-branch cache: one table per block-flags value, 64K entries of 16 bytes,
@@ -424,6 +426,7 @@ _Static_assert(offsetof(HvCpu, ijc_thunk) - HV_CPU_BASE == HV_CPU_IJC_THUNK, "Hv
 _Static_assert(offsetof(HvCpu, spsel) - HV_CPU_BASE == HV_CPU_SPSEL, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, sp_el1) - HV_CPU_BASE == HV_CPU_SP_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ijc_tab) - HV_CPU_BASE == HV_CPU_IJC_TAB, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, aot_slide) - HV_CPU_BASE == HV_CPU_AOT_SLIDE, "HvCpu layout");
 _Static_assert(offsetof(HvTlbEntry, tag) == 0 && offsetof(HvTlbEntry, addend) == 8, "HvTlbEntry layout");
 _Static_assert(HV_IJC_TABLES == 16, "ijc_tab has one pointer per table");
 _Static_assert(sizeof(HvTlbEntry) == 16, "TLB entries are indexed with lsl #4");

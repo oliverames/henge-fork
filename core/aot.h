@@ -28,6 +28,7 @@ enum HvAotMemMode {
     HV_AOT_MEM_SWTLB = 0, /* Inline software-TLB fast path + 2-word shared cold stub */
     HV_AOT_MEM_WIN1  = 1, /* Swing 1 direct hardware-window 1-2 word hot path + 2-word cold stub */
 };
+#define HV_AOT_MOD_PIC 0x100u /* bit in HvAotModule.mem_mode: ASLR-independent PIC module keyed by (hash64, flags) */
 
 /* Extra flags carried in HvAotSlowMemDesc.rflags above bit 15. */
 #define HV_AOT_SLOW_REFILL_MASK 0x07ffu /* bits 10..0: passed to hv_tlb_refill */
@@ -43,6 +44,7 @@ enum HvAotMemMode {
 #define HV_AOT_HLP_EXIT_AFTER   (1u << 0)  /* always exit with pc = guest_pc + 4 after helper returns 0 */
 #define HV_AOT_HLP_RELOAD_WIN   (1u << 1)
 #define HV_AOT_HLP_RELOAD_KWIN  (1u << 2)
+#define HV_AOT_OP_HLE           0x100u     /* Swing 3: verified leaf bulk-memory HLE (d->flags = HvHleKind) */
 
 /* Resume target bit flags returned by internal C thunks to assembly trampolines. */
 #define HV_AOT_RES_RELOAD_WIN   1ull
@@ -184,6 +186,14 @@ typedef struct HvAotStats {
     uint64_t win_fallbacks;
 } HvAotStats;
 
+typedef struct HvAotPicSlot {
+    uint64_t content_hash64;
+    uint32_t flags;
+    uint32_t mod_idx;        /* 1-based into runtime->modules[], 0 = empty */
+    uint32_t page_idx;
+    uint32_t pad;
+} HvAotPicSlot;
+
 typedef struct HvAotRuntime {
     const HvAotModule *modules[HV_AOT_MAX_MODULES];
     void *dl_handles[HV_AOT_MAX_MODULES];
@@ -192,6 +202,10 @@ typedef struct HvAotRuntime {
     HvAotHashSlot *ht;
     uint32_t ht_cap;         /* power of 2 */
     uint32_t ht_count;
+
+    HvAotPicSlot *pic_ht;    /* content-hash-indexed lookup for --pic ASLR-independent modules */
+    uint32_t pic_ht_cap;
+    uint32_t pic_ht_count;
 
     /* Per-HvRam page verification caches (indexed by ram - m->ram). */
     HvAotPageVerify *ram_cache[HV_MAX_RAM];
@@ -285,6 +299,7 @@ void *hv_aot_lookup(HvAotRuntime *rt, HvMachine *m, uint64_t va, uint64_t pa, ui
 
 /* Same as hv_aot_lookup, also protecting the verified page in guest TLBs so future writes trap. */
 void *hv_aot_lookup_for_cpu(HvAotRuntime *rt, HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags);
+void *hv_aot_lookup_for_cpu_ex(HvAotRuntime *rt, HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, int *out_is_pic);
 
 /* Force re-verification of a guest RAM page on next lookup (e.g., after external RAM edit). */
 void hv_aot_invalidate_page(HvAotRuntime *rt, HvMachine *m, uint64_t pa);
@@ -310,5 +325,11 @@ int hv_aot_fault_fallback(const HvAotRuntime *rt, uint64_t host_pc, uint64_t *ou
 /* Install a process-wide SIGBUS/SIGSEGV handler forwarding AOT window faults to hv_aot_window_signal. */
 int hv_aot_install_signal_handler(HvAotRuntime *rt, HvMachine *m);
 void hv_aot_uninstall_signal_handler(void);
+
+/* Hypervisor-level page capture (HV_AOT_CAPTURE=<dir>): captures every executed 16 KB
+   guest page (va, flags, exact RAM bytes) deduplicated by (va, flags, content_hash64). */
+int hv_aot_capture_open(const char *dir);
+void hv_aot_capture_record(HvMachine *m, uint64_t va, uint64_t pa, uint32_t flags);
+void hv_aot_capture_close(void);
 
 #endif

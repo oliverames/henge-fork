@@ -522,6 +522,7 @@ retry_translate:
     uint32_t s0 = (uint32_t)((pa & ((1u << HV_TLB_PAGE_BITS) - 1u)) >> 11);
     uint32_t tgen = sgen[s0] ^ (pgen * 2654435761u);
     /* Translate without the lock, into this thread's buffer... */
+    hv_aot_capture_record(m, va, pa, flags);
     HvBlock nb = {.va = va, .pa = pa, .flags = flags, .maker = (uint8_t)(cpu->index + 1), .sub_idx = (uint8_t)s0,
                   .gen = sgen[s0], .ram = ram, .pg = pg, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_ACQUIRE)};
     uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
@@ -1494,6 +1495,18 @@ static void print_stats(HvCpu *cpu, int force) {
                 (double)(as.slow_mem_emulates - last_aot.slow_mem_emulates) / dt / 1e3,
                 (double)(as.helper_calls - last_aot.helper_calls) / dt / 1e3,
                 (double)(as.win_faults - last_aot.win_faults) / dt / 1e3);
+        {
+            HvHleStats hs;
+            hv_hle_get_stats(&hs);
+            uint64_t htot = 0, hfb = 0;
+            for (int k = 0; k < 10; k++) { htot += hs.hits[k]; hfb += hs.fallbacks[k]; }
+            if (htot || hfb)
+                fprintf(stderr, "  hle: total_hits %llu (memmove %llu memset %llu bzero %llu memcmp %llu), fallbacks %llu, moved %.1f MB\n",
+                        (unsigned long long)htot, (unsigned long long)hs.hits[HV_HLE_MEMMOVE],
+                        (unsigned long long)hs.hits[HV_HLE_MEMSET], (unsigned long long)hs.hits[HV_HLE_BZERO],
+                        (unsigned long long)hs.hits[HV_HLE_MEMCMP], (unsigned long long)hfb,
+                        (double)hs.bytes_moved / (1024.0 * 1024.0));
+        }
         last_aot = as;
     }
     if (m->prof) print_profile(m);
@@ -1770,9 +1783,10 @@ static int run_loop(HvCpu *cpu, int one) {
             }
             last_fault = ~0ull;
             uint32_t aflags = block_flags(cpu);
-            void *aot_entry = hv_aot_lookup_for_cpu(m->aot, cpu, cpu->pc, apa, aflags);
+            int aot_is_pic = 0;
+            void *aot_entry = hv_aot_lookup_for_cpu_ex(m->aot, cpu, cpu->pc, apa, aflags, &aot_is_pic);
             if (aot_entry) {
-                if (cpu->pc_state && cpu->pc_state->ijc && cpu->pc != m->stop_pc && cpu->pc != m->stop_pc2) {
+                if (!aot_is_pic && cpu->pc_state && cpu->pc_state->ijc && cpu->pc != m->stop_pc && cpu->pc != m->stop_pc2) {
                     HvRam *aram = hv_ram_lookup(m, apa);
                     if (aram) {
                         uint64_t apg = (apa - aram->pa) >> HV_AOT_PAGE_SHIFT;
@@ -1795,6 +1809,8 @@ static int run_loop(HvCpu *cpu, int one) {
                 if (cpu->halted) return HV_EXIT_HALT;
                 if (cpu->exit_reason == HV_EXIT_WFI) {
                     if (wait_for_interrupt(cpu) != 0) return HV_EXIT_WFI;
+                } else if (cpu->exit_reason == HV_EXIT_NOGROUP) {
+                    want_nogroup = 1;
                 } else if (cpu->exit_reason != HV_EXIT_BRANCH && cpu->exit_reason != HV_EXIT_EXCEPTION &&
                            cpu->exit_reason != HV_EXIT_SYSREG && cpu->exit_reason != HV_EXIT_FLUSH) {
                     return (int)cpu->exit_reason;

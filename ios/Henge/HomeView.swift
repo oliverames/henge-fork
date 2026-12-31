@@ -162,7 +162,19 @@ private struct MacHero: View {
     let jitNote: String?
     @AppStorage("henge.cpus") private var cpus = 4
 
+    /// True when signed AOT frameworks are bundled in the app, enabling Zero-JIT launch with no debugger.
+    static var hasBundledAOT: Bool {
+        if let fwURL = Bundle.main.privateFrameworksURL,
+           let items = try? FileManager.default.contentsOfDirectory(atPath: fwURL.path) {
+            if items.contains(where: { $0.hasPrefix("HengeAOT") && $0.hasSuffix(".framework") }) { return true }
+        }
+        return ProcessInfo.processInfo.environment["HV_AOT"] != nil
+            || ProcessInfo.processInfo.environment["HV_NO_JIT"] != nil
+    }
+
     var body: some View {
+        let aotReady = Self.hasBundledAOT
+        let canStart = jitReady || aotReady
         VStack(spacing: 0) {
             NavigationLink(value: mac) {
                 VStack(spacing: 0) {
@@ -170,12 +182,12 @@ private struct MacHero: View {
                     HStack {
                         Text(mac.name).font(.system(size: 24, weight: .bold)).foregroundStyle(Desk.text).lineLimit(1)
                         Spacer()
-                        Text(jitReady ? "JIT on" : "JIT off")
+                        Text(jitReady ? "JIT on" : (aotReady ? "AOT" : "JIT off"))
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(jitReady ? Desk.good : Desk.warn)
+                            .foregroundStyle(canStart ? Desk.good : Desk.warn)
                             .padding(.horizontal, 11)
                             .padding(.vertical, 5)
-                            .background((jitReady ? Desk.good : Desk.warn).opacity(0.13), in: Capsule())
+                            .background((canStart ? Desk.good : Desk.warn).opacity(0.13), in: Capsule())
                         Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Desk.faint)
                     }
                     .padding(.top, 15)
@@ -189,7 +201,7 @@ private struct MacHero: View {
                 }
             }
             .buttonStyle(.plain)
-            if jitReady {
+            if canStart {
                 Button(action: start) {
                     if InstantResume.enabled && InstantResume.hasSave(for: mac) {
                         Label("Resume", systemImage: "play.fill")

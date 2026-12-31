@@ -849,6 +849,66 @@ int main(void) {
         if (!rest_ok) failed++;
     }
 
+    /* 5b. ASLR-Independent --pic Verification (compiled at CODE_BASE, executed at CODE_BASE + 0x200000!) */
+    {
+        printf("\n=== ASLR-Independent --pic Verification (slide +0x200000) ===\n");
+        const char *pic_dylib = "build/test_aot_pic.dylib";
+        char *pic_argv[] = {
+            "./build/henge_aot", "--input", "build/test_aot_guest.bin",
+            "--va", "0x100000000", "--flags", "el0", "--mem", "swtlb", "--pic",
+            "--out-dylib", (char *)pic_dylib, "--stats", NULL
+        };
+        if (run_tool(pic_argv) != 0) { fprintf(stderr, "henge_aot --pic failed\n"); return 1; }
+
+        const uint64_t SLIDE = 0x200000ull;
+        const uint64_t SLID_BASE = CODE_BASE + SLIDE;
+        static HvMachine m_pjit, m_ppic;
+        hv_machine_init(&m_pjit, 4u << 20);
+        hv_machine_add_ram(&m_pjit, SLID_BASE, CODE_BYTES, guest_code, 0);
+        hv_machine_add_ram(&m_pjit, DATA_BASE, DATA_SIZE, ref_data, 0);
+        hv_machine_add_ram(&m_pjit, HI_RAM_BASE, HI_RAM_SIZE, ref_hi, 0);
+        m_pjit.stop_pc = STOP_PC;
+
+        hv_aot_machine_init_no_jit(&m_ppic);
+        hv_machine_add_ram(&m_ppic, SLID_BASE, CODE_BYTES, guest_code, 0);
+        hv_machine_add_ram(&m_ppic, DATA_BASE, DATA_SIZE, aot_data, 0);
+        hv_machine_add_ram(&m_ppic, HI_RAM_BASE, HI_RAM_SIZE, aot_hi, 0);
+        m_ppic.stop_pc = STOP_PC;
+
+        HvAotRuntime rt_pic;
+        hv_aot_init(&rt_pic);
+        if (hv_aot_load_dylib(&rt_pic, pic_dylib) < 0) {
+            fprintf(stderr, "hv_aot_load_dylib(%s) failed\n", pic_dylib);
+            return 1;
+        }
+
+        struct { const char *name; uint64_t pc; } pic_cases[] = {
+            { "pic_arith_slid",     ep.arith_stolen_loop + SLIDE },
+            { "pic_cross_page_bl",  ep.cross_page_calls  + SLIDE },
+            { "pic_mem_torture",    ep.mem_torture       + SLIDE },
+            { "pic_simd_fp",        ep.simd_fp           + SLIDE },
+        };
+        for (size_t i = 0; i < sizeof pic_cases / sizeof pic_cases[0]; i++) {
+            static HvCpu init, c_j, c_p;
+            memset(&init, 0, sizeof init);
+            seed_state(&init, 500u + i);
+            seed_ram(ref_data, DATA_SIZE, ref_hi, HI_RAM_SIZE);
+            setup_el0_cpu(&c_j, &m_pjit, &init, pic_cases[i].pc);
+            int rj = hv_run(&c_j);
+            seed_ram(aot_data, DATA_SIZE, aot_hi, HI_RAM_SIZE);
+            setup_el0_cpu(&c_p, &m_ppic, &init, pic_cases[i].pc);
+            int rp = hv_aot_run(&rt_pic, &c_p);
+            int ok = (rj == HV_EXIT_HALT && rp == HV_EXIT_HALT &&
+                      compare_state(pic_cases[i].name, &c_j, &c_p, ref_data, aot_data, DATA_SIZE, ref_hi, aot_hi, HI_RAM_SIZE) == 0);
+            printf("  %-20s SLID +0x200000: %s (rc=%d, hits=%" PRIu64 ")\n",
+                   pic_cases[i].name, ok ? "ok" : "FAIL", rp, rt_pic.stats.hits);
+            if (!ok) failed++;
+        }
+        hv_aot_free(&rt_pic);
+        hv_aot_machine_free_no_jit(&m_ppic);
+        hv_machine_free(&m_pjit);
+    }
+
     /* 6. Code Expansion Ratio & Execution Speed vs Reference JIT */
     printf("\n=== Code Expansion Ratio (Hot / Cold / Total Words per Real Guest Insn) ===\n");
     uint32_t real_insns = 0;

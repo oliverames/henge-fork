@@ -69,8 +69,15 @@ enum Autopilot {
         let arg = parts.count > 1 ? parts[1] : ""
         switch parts[0] {
         case "mac":
-            for _ in 0..<240 where !JITBootstrap.ready { try? await Task.sleep(nanoseconds: 500_000_000) }
-            guard JITBootstrap.ready else { HengeLog.log("autopilot", "JIT is not on; not starting a Mac"); return }
+            let zeroJitAllowed = ProcessInfo.processInfo.environment["HV_NO_JIT"] != nil
+                || ProcessInfo.processInfo.environment["HV_AOT"] != nil
+                || ProcessInfo.processInfo.environment["HV_IPHONE_RULES"] != nil
+                || ((Bundle.main.privateFrameworksURL.flatMap { try? FileManager.default.contentsOfDirectory(atPath: $0.path) })?
+                    .contains(where: { $0.hasPrefix("HengeAOT") && $0.hasSuffix(".framework") }) ?? false)
+            if !zeroJitAllowed {
+                for _ in 0..<240 where !JITBootstrap.ready { try? await Task.sleep(nanoseconds: 500_000_000) }
+                guard JITBootstrap.ready else { HengeLog.log("autopilot", "JIT is not on; not starting a Mac"); return }
+            }
             let all: [VirtualMac] = Machines.shared.all
             var mac: VirtualMac?
             if arg.isEmpty {

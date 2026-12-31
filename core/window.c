@@ -3063,8 +3063,10 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
     uint64_t rx = (uint64_t)(uintptr_t)m->jit.base;
     uint64_t tlb_path = 0;
     int found_fault = 0;
+    int is_aot_fault = 0;
     if (m->aot && hv_aot_fault_fallback(m->aot, pc, &tlb_path)) {
         found_fault = 1;
+        is_aot_fault = 1;
     } else if (!m->jit.base || pc - rx >= (uint64_t)m->jit.capacity * 4) {
         return 0;
     }
@@ -3109,18 +3111,26 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
        BUS_ADRALN: Darwin delivers PROT_NONE SIGBUS with si_code=1. */
     if ((uc->uc_mcontext->__es.__esr & 0x3fu) == 0x21u) {
         if (m->stats_interval) { m->stats.win_misses++; m->stats.win_miss_why[1]++; }
+        if (is_aot_fault) uc->uc_mcontext->__ss.__x[12] = 0;
         uc->uc_mcontext->__ss.__pc = tlb_path;
         return 1;
     }
 
     uint64_t addr = (uint64_t)(uintptr_t)info->si_addr;
-    if (m->kwin && addr - (uint64_t)(uintptr_t)(m->kwin->base - WGUARD) < m->kwin->size + 2 * WGUARD)
-        return kwin_signal(m, cpu, m->kwin, addr, uc, tlb_path);
-    if (m->swin && addr - (uint64_t)(uintptr_t)(m->swin->base - WGUARD) < m->swin->size + 2 * WGUARD)
-        return swin_signal(m, cpu, m->swin, addr, uc, tlb_path);
+    if (m->kwin && addr - (uint64_t)(uintptr_t)(m->kwin->base - WGUARD) < m->kwin->size + 2 * WGUARD) {
+        int r = kwin_signal(m, cpu, m->kwin, addr, uc, tlb_path);
+        if (r && is_aot_fault && uc->uc_mcontext->__ss.__pc == tlb_path) uc->uc_mcontext->__ss.__x[12] = 0;
+        return r;
+    }
+    if (m->swin && addr - (uint64_t)(uintptr_t)(m->swin->base - WGUARD) < m->swin->size + 2 * WGUARD) {
+        int r = swin_signal(m, cpu, m->swin, addr, uc, tlb_path);
+        if (r && is_aot_fault && uc->uc_mcontext->__ss.__pc == tlb_path) uc->uc_mcontext->__ss.__x[12] = 0;
+        return r;
+    }
     if (m->swin && __atomic_load_n(&cpu->swin_base, __ATOMIC_RELAXED) == HV_WINDOW_DUMMY_BASE &&
         addr >= HV_WINDOW_DUMMY_BASE && addr - HV_WINDOW_DUMMY_BASE < (1ull << 48)) {
         if (m->stats_interval) m->stats.swin_misses++;
+        if (is_aot_fault) uc->uc_mcontext->__ss.__x[12] = 0;
         uc->uc_mcontext->__ss.__pc = tlb_path;
         return 1;
     }
@@ -3130,6 +3140,7 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
     if (!w) {
         if (cpu->win_base != HV_WINDOW_DUMMY_BASE) return 0;
         if (m->stats_interval) { m->stats.win_misses++; m->stats.win_miss_why[0]++; }
+        if (is_aot_fault) uc->uc_mcontext->__ss.__x[12] = 0;
         uc->uc_mcontext->__ss.__pc = tlb_path;
         return 1;
     }
@@ -3138,8 +3149,11 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
     if (wcheck >= w->size + 2 * WGUARD) {
         for (int k = 0; k < 2; k++) {
             HvWin2Slab *s = __atomic_load_n(&w->win2[k], __ATOMIC_ACQUIRE);
-            if (s && addr - (uint64_t)(uintptr_t)(s->base - WGUARD) < s->size + 2 * WGUARD)
-                return slab_signal(m, cpu, w, s, addr, uc, tlb_path);
+            if (s && addr - (uint64_t)(uintptr_t)(s->base - WGUARD) < s->size + 2 * WGUARD) {
+                int r = slab_signal(m, cpu, w, s, addr, uc, tlb_path);
+                if (r && is_aot_fault && uc->uc_mcontext->__ss.__pc == tlb_path) uc->uc_mcontext->__ss.__x[12] = 0;
+                return r;
+            }
         }
         return 0;
     }
@@ -3318,6 +3332,9 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
             m->stats.win_miss_why[(write ? w_ok : r_ok) ? 3 : 2]++;
         }
     }
-    if (!done) uc->uc_mcontext->__ss.__pc = tlb_path;
+    if (!done) {
+        if (is_aot_fault) uc->uc_mcontext->__ss.__x[12] = 0;
+        uc->uc_mcontext->__ss.__pc = tlb_path;
+    }
     return 1;
 }

@@ -101,36 +101,61 @@ static uint8_t *resolve_ram_page(HvCpu *cpu, uint64_t va, int write) {
     if (write) {
         if (r->readonly) return NULL;
         uint64_t pg = (uint64_t)(host - r->host) >> HV_TLB_PAGE_BITS;
-        if (__atomic_load_n(&r->code_pages[pg], __ATOMIC_SEQ_CST)) return NULL;
+        if (__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) return NULL;
     }
     return host;
 }
+
+/* Single-pass page resolution with contiguous host-RAM coalescing for native DRAM speed. */
+#define HLE_STACK_CHUNKS 512
 
 static int hle_memset_impl(HvCpu *cpu, uint64_t dst, int c, uint64_t n, int ret_dst) {
     if (n == 0) {
         if (ret_dst) cpu->x[0] = dst;
         return 1;
     }
-    if (n > (16ull << 20)) return 0; /* cap single HLE call so interrupts/watchdogs aren't delayed */
-    /* Pre-check every page before mutating any byte so partial faults never leak state. */
+    if (n > (128ull << 20)) return 0; /* cap single HLE call so interrupts/watchdogs aren't delayed */
+    uint8_t *ptrs_stack[HLE_STACK_CHUNKS];
+    uint32_t lens_stack[HLE_STACK_CHUNKS];
+    uint32_t nchunks = 0;
     uint64_t cur = dst, rem = n;
-    while (rem > 0) {
-        uint64_t chunk = HLE_PAGE_SZ - (cur & HLE_PAGE_MASK);
-        if (chunk > rem) chunk = rem;
-        if (!resolve_ram_page(cpu, cur, 1)) return 0;
-        cur += chunk;
-        rem -= chunk;
-    }
-    cur = dst;
-    rem = n;
+    int overflow = 0;
+    /* Pre-check every page once, coalescing physically contiguous host runs into ptrs_stack. */
     while (rem > 0) {
         uint64_t chunk = HLE_PAGE_SZ - (cur & HLE_PAGE_MASK);
         if (chunk > rem) chunk = rem;
         uint8_t *h = resolve_ram_page(cpu, cur, 1);
         if (!h) return 0;
-        memset(h, c & 0xff, (size_t)chunk);
+        if (!overflow) {
+            if (nchunks > 0 && ptrs_stack[nchunks - 1] + lens_stack[nchunks - 1] == h &&
+                lens_stack[nchunks - 1] <= (UINT32_MAX - (uint32_t)chunk)) {
+                lens_stack[nchunks - 1] += (uint32_t)chunk;
+            } else if (nchunks < HLE_STACK_CHUNKS) {
+                ptrs_stack[nchunks] = h;
+                lens_stack[nchunks] = (uint32_t)chunk;
+                nchunks++;
+            } else {
+                overflow = 1;
+            }
+        }
         cur += chunk;
         rem -= chunk;
+    }
+    if (!overflow) {
+        for (uint32_t i = 0; i < nchunks; i++)
+            memset(ptrs_stack[i], c & 0xff, lens_stack[i]);
+    } else {
+        cur = dst;
+        rem = n;
+        while (rem > 0) {
+            uint64_t chunk = HLE_PAGE_SZ - (cur & HLE_PAGE_MASK);
+            if (chunk > rem) chunk = rem;
+            uint8_t *h = resolve_ram_page(cpu, cur, 1);
+            if (!h) return 0;
+            memset(h, c & 0xff, (size_t)chunk);
+            cur += chunk;
+            rem -= chunk;
+        }
     }
     if (ret_dst) cpu->x[0] = dst;
     g_stats.bytes_moved += n;
@@ -142,19 +167,48 @@ static int hle_memmove_impl(HvCpu *cpu, uint64_t dst, uint64_t src, uint64_t n) 
         cpu->x[0] = dst;
         return 1;
     }
-    if (n > (16ull << 20)) return 0;
-    /* Pre-validate all source and destination pages so any fault falls back cleanly with zero mutation. */
+    if (n > (128ull << 20)) return 0;
+    int backwards = (dst > src && dst - src < n);
+    uint8_t *src_stack[HLE_STACK_CHUNKS];
+    uint8_t *dst_stack[HLE_STACK_CHUNKS];
+    uint32_t len_stack[HLE_STACK_CHUNKS];
+    uint32_t nchunks = 0;
+    int overflow = 0;
+    /* Pre-validate all source and destination pages once, caching & coalescing contiguous host runs. */
     for (uint64_t off = 0; off < n; ) {
         uint64_t s_rem = HLE_PAGE_SZ - ((src + off) & HLE_PAGE_MASK);
         uint64_t d_rem = HLE_PAGE_SZ - ((dst + off) & HLE_PAGE_MASK);
         uint64_t step = s_rem < d_rem ? s_rem : d_rem;
         if (step > n - off) step = n - off;
-        if (!resolve_ram_page(cpu, src + off, 0)) return 0;
-        if (!resolve_ram_page(cpu, dst + off, 1)) return 0;
+        uint8_t *hs = resolve_ram_page(cpu, src + off, 0);
+        uint8_t *hd = resolve_ram_page(cpu, dst + off, 1);
+        if (!hs || !hd) return 0;
+        if (!overflow) {
+            if (nchunks > 0 &&
+                src_stack[nchunks - 1] + len_stack[nchunks - 1] == hs &&
+                dst_stack[nchunks - 1] + len_stack[nchunks - 1] == hd &&
+                len_stack[nchunks - 1] <= (UINT32_MAX - (uint32_t)step)) {
+                len_stack[nchunks - 1] += (uint32_t)step;
+            } else if (nchunks < HLE_STACK_CHUNKS) {
+                src_stack[nchunks] = hs;
+                dst_stack[nchunks] = hd;
+                len_stack[nchunks] = (uint32_t)step;
+                nchunks++;
+            } else {
+                overflow = 1;
+            }
+        }
         off += step;
     }
-    int backwards = (dst > src && dst - src < n);
-    if (!backwards) {
+    if (!overflow) {
+        if (!backwards) {
+            for (uint32_t i = 0; i < nchunks; i++)
+                memmove(dst_stack[i], src_stack[i], len_stack[i]);
+        } else {
+            for (uint32_t i = nchunks; i > 0; i--)
+                memmove(dst_stack[i - 1], src_stack[i - 1], len_stack[i - 1]);
+        }
+    } else if (!backwards) {
         uint64_t off = 0;
         while (off < n) {
             uint64_t s_rem = HLE_PAGE_SZ - ((src + off) & HLE_PAGE_MASK);
@@ -193,7 +247,7 @@ static int hle_memcmp_impl(HvCpu *cpu, uint64_t a, uint64_t b, uint64_t n) {
         cpu->x[0] = 0;
         return 1;
     }
-    if (n > (16ull << 20)) return 0;
+    if (n > (128ull << 20)) return 0;
     uint64_t off = 0;
     while (off < n) {
         uint64_t a_rem = HLE_PAGE_SZ - ((a + off) & HLE_PAGE_MASK);

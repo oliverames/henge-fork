@@ -189,8 +189,8 @@ static void walk_level(const RamMap *rm, uint64_t table_pa, int level, int first
             if (!raw || page_is_zero(raw)) continue;
             /* Canonicalize kernel TTBR1 high bits */
             if (is_el1) pva |= ~((1ull << inputsize) - 1);
-            /* For kernel pages, record EL1|SPX|PAN (flags=13 = 0xd, the dominant XNU runtime flags). */
-            pl_add(out, pva, ppa, is_el1 ? 13u : 0u);
+            /* For kernel pages, record EL1|PAN (flags=9: XNU runs with SPSel=0 after vector entry). */
+            pl_add(out, pva, ppa, is_el1 ? 9u : 0u);
         }
     }
 }
@@ -380,12 +380,14 @@ int main(int argc, char **argv) {
         if (mf && rf) {
             fwrite(raw, PAGE, 1, rf);
             if (pl.ent[i].flags & 1) {
-                fprintf(mf, "0x%llx el1+spx+pan %s 0x%llx 0x4000\n",
+                fprintf(mf, "0x%llx el1+pan %s 0x%llx 0x4000\n",
                         (unsigned long long)pl.ent[i].va, raw_bin_path, (unsigned long long)raw_off);
                 if (el1_all_variants) {
-                    fprintf(mf, "0x%llx el1+spx %s 0x%llx 0x4000\n",
+                    fprintf(mf, "0x%llx el1+spx+pan %s 0x%llx 0x4000\n",
                             (unsigned long long)pl.ent[i].va, raw_bin_path, (unsigned long long)raw_off);
-                    fprintf(mf, "0x%llx el1+spx+pan+fpoff %s 0x%llx 0x4000\n",
+                    fprintf(mf, "0x%llx el1 %s 0x%llx 0x4000\n",
+                            (unsigned long long)pl.ent[i].va, raw_bin_path, (unsigned long long)raw_off);
+                    fprintf(mf, "0x%llx el1+spx %s 0x%llx 0x4000\n",
                             (unsigned long long)pl.ent[i].va, raw_bin_path, (unsigned long long)raw_off);
                 }
             } else {

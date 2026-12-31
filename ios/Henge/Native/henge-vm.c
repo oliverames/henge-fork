@@ -20,7 +20,9 @@
 #include "install.h"
 #include "snapshot.h"
 
+#include <dirent.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <unistd.h>
 
 HENGE_EXPORT HengeDualMapping *henge_ios_jit_get_mapping(void);
@@ -219,16 +221,66 @@ int henge_vm_continue(void) {
     return r;
 }
 
+/* Discover embedded signed AOT frameworks under <AppBundle>/Frameworks/HengeAOT*.framework
+   and populate HV_AOT if not already configured via environment. Returns count discovered. */
+static int discover_bundled_aot(void) {
+    const char *existing = getenv("HV_AOT");
+    if (existing && existing[0]) return 1;
+    char exe[1024];
+    uint32_t sz = sizeof exe;
+    if (_NSGetExecutablePath(exe, &sz) != 0) return 0;
+    char *slash = strrchr(exe, '/');
+    if (!slash) return 0;
+    *slash = '\0';
+    char fw_dir[1100];
+    snprintf(fw_dir, sizeof fw_dir, "%s/Frameworks", exe);
+    DIR *d = opendir(fw_dir);
+    if (!d) return 0;
+    char joined[16384];
+    size_t pos = 0;
+    int count = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        size_t nl = strlen(de->d_name);
+        if (nl <= 18 || strncmp(de->d_name, "HengeAOT", 8) != 0 ||
+            strcmp(de->d_name + nl - 10, ".framework") != 0)
+            continue;
+        char base[256];
+        size_t bl = nl - 10;
+        if (bl >= sizeof base) continue;
+        memcpy(base, de->d_name, bl);
+        base[bl] = '\0';
+        char full[1400];
+        int n = snprintf(full, sizeof full, "%s/%s/%s", fw_dir, de->d_name, base);
+        if (n <= 0 || (size_t)n >= sizeof full || access(full, R_OK) != 0) continue;
+        if (pos + (size_t)n + 2 >= sizeof joined) break;
+        if (count > 0) joined[pos++] = ':';
+        memcpy(joined + pos, full, (size_t)n);
+        pos += (size_t)n;
+        joined[pos] = '\0';
+        count++;
+    }
+    closedir(d);
+    if (count > 0) {
+        setenv("HV_AOT", joined, 1);
+        fprintf(stderr, "henge: auto-discovered %d signed AOT framework(s) in bundle\n", count);
+    }
+    return count;
+}
+
 static int boot_or_resume(const char *rom, const char *disk, const char *aux, uint64_t ecid, uint64_t seed, uint64_t ram_mb,
                           int cpus, const char *resume, const char *ident, char *err, size_t errlen) {
     henge_ios_release_high_hold(); /* free the 60 GB translation-layer hold for the Mac VM's RAM and EL0 windows */
     { extern void hv_prof_ios_start(void), hv_fault_bench(void), hv_log_va_range(void); hv_log_va_range(); hv_fault_bench(); hv_prof_ios_start(); }
     if (begin_start(err, errlen)) return -1;
+    int aot_ready = discover_bundled_aot() > 0;
     HengeDualMapping *jit = henge_ios_jit_get_mapping();
-    if (!jit || !jit->rw_addr) {
-        snprintf(err, errlen, "Henge has no JIT region. Turn on JIT first.");
+    int use_jit = (jit && jit->rw_addr && !getenv("HV_NO_JIT") && !getenv("HV_IPHONE_RULES"));
+    if (!use_jit && !aot_ready && !getenv("HV_NO_JIT") && !getenv("HV_IPHONE_RULES")) {
+        snprintf(err, errlen, "Henge has no JIT region or signed AOT bundle. Turn on JIT first.");
         return failed_start();
     }
+    if (!use_jit) setenv("HV_IPHONE_RULES", "1", 1);
     HvVmConfig c = {.rom = rom, .disk = disk, .aux = aux, .ecid = ecid, .seed = seed, .ram_mb = ram_mb, .ncpus = cpus, .log = 1,
                     .account_compat = account_compat,
                     .soc_name = identity_soc[0] ? identity_soc : NULL,
@@ -237,10 +289,16 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
                     .serial = identity_serial[0] ? identity_serial : NULL,
                     .mlb = identity_mlb[0] ? identity_mlb : NULL,
                     .has_mac_en0 = identity_has_mac,
-                    .jit_rx = jit->rx_addr, .jit_rw = jit->rw_addr, .jit_bytes = jit->size};
+                    .jit_rx = use_jit ? jit->rx_addr : NULL,
+                    .jit_rw = use_jit ? jit->rw_addr : NULL,
+                    .jit_bytes = use_jit ? jit->size : 0};
     if (identity_has_mac) memcpy(c.mac_en0, identity_mac, 6);
-    fprintf(stderr, "henge: booting with %d CPUs, %llu MB RAM, a %zu MB JIT region\n", cpus, (unsigned long long)ram_mb,
-            jit->size >> 20);
+    if (use_jit)
+        fprintf(stderr, "henge: booting with %d CPUs, %llu MB RAM, a %zu MB JIT region\n", cpus, (unsigned long long)ram_mb,
+                jit->size >> 20);
+    else
+        fprintf(stderr, "henge: booting Zero-JIT Signed-AOT mode with %d CPUs, %llu MB RAM (0 MB JIT)\n", cpus,
+                (unsigned long long)ram_mb);
     if (hv_vm_create(&c, err, errlen) != 0) return failed_start();
     if (resume) {
         int restored = hv_snapshot_restore(resume, ident, err, errlen);

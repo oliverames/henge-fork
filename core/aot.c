@@ -11,6 +11,7 @@
 
 #include "dispatch.h"
 #include "exception.h"
+#include "hle.h"
 #include "memop.h"
 #include "mmu.h"
 #include "translate.h"
@@ -183,6 +184,30 @@ static inline uint32_t aot_page_hash(uint64_t page_va, uint32_t flags) {
     return (uint32_t)(h ^ (h >> 32));
 }
 
+static inline uint32_t aot_pic_hash(uint64_t chash, uint32_t flags) {
+    uint64_t h = chash ^ ((uint64_t)flags * 0xc2b2ae3d27d4eb4full);
+    return (uint32_t)(h ^ (h >> 32));
+}
+
+static int aot_pic_ht_grow(HvAotRuntime *rt, uint32_t need) {
+    uint32_t cap = rt->pic_ht_cap ? rt->pic_ht_cap : 256u;
+    while (cap < need * 2u) cap <<= 1;
+    if (cap == rt->pic_ht_cap && rt->pic_ht) return 0;
+    HvAotPicSlot *nh = calloc(cap, sizeof *nh);
+    if (!nh) return -1;
+    uint32_t mask = cap - 1u;
+    for (uint32_t i = 0; i < rt->pic_ht_cap; i++) {
+        if (!rt->pic_ht[i].mod_idx) continue;
+        uint32_t slot = aot_pic_hash(rt->pic_ht[i].content_hash64, rt->pic_ht[i].flags) & mask;
+        while (nh[slot].mod_idx) slot = (slot + 1u) & mask;
+        nh[slot] = rt->pic_ht[i];
+    }
+    free(rt->pic_ht);
+    rt->pic_ht = nh;
+    rt->pic_ht_cap = cap;
+    return 0;
+}
+
 static int aot_ht_grow(HvAotRuntime *rt, uint32_t need) {
     uint32_t cap = rt->ht_cap ? rt->ht_cap : 256u;
     while (cap < need * 2u) cap <<= 1;
@@ -217,6 +242,9 @@ void hv_aot_free(HvAotRuntime *rt) {
     free(rt->ht);
     rt->ht = NULL;
     rt->ht_cap = rt->ht_count = 0;
+    free(rt->pic_ht);
+    rt->pic_ht = NULL;
+    rt->pic_ht_cap = rt->pic_ht_count = 0;
     for (uint32_t i = 0; i < rt->nmodules; i++) {
         if (rt->dl_handles[i]) {
             dlclose(rt->dl_handles[i]);
@@ -280,18 +308,46 @@ int hv_aot_register_module(HvAotRuntime *rt, const HvAotModule *mod) {
     imp->aot_ctx        = rt;
     imp->module         = mod;
 
-    if (aot_ht_grow(rt, rt->ht_count + mod->npages + 1u) != 0) return -1;
+    int is_pic = (mod->mem_mode & HV_AOT_MOD_PIC) != 0u;
+    if (is_pic) {
+        if (aot_pic_ht_grow(rt, rt->pic_ht_count + mod->npages + 1u) != 0) return -1;
+    } else {
+        if (aot_ht_grow(rt, rt->ht_count + mod->npages + 1u) != 0) return -1;
+    }
 
     uint32_t midx = rt->nmodules++;
     rt->modules[midx] = mod;
+
+    if (is_pic) {
+        uint32_t mask = rt->pic_ht_cap - 1u;
+        for (uint32_t p = 0; p < mod->npages; p++) {
+            uint64_t chash = mod->pages[p].content_hash64;
+            uint32_t fl = mod->pages[p].flags;
+            uint32_t slot = aot_pic_hash(chash, fl) & mask;
+            while (rt->pic_ht[slot].mod_idx) {
+                if (rt->pic_ht[slot].content_hash64 == chash && rt->pic_ht[slot].flags == fl) break;
+                slot = (slot + 1u) & mask;
+            }
+            if (!rt->pic_ht[slot].mod_idx) rt->pic_ht_count++;
+            rt->pic_ht[slot].content_hash64 = chash;
+            rt->pic_ht[slot].flags = fl;
+            rt->pic_ht[slot].mod_idx = midx + 1u;
+            rt->pic_ht[slot].page_idx = p;
+        }
+        return (int)midx;
+    }
 
     uint32_t mask = rt->ht_cap - 1u;
     for (uint32_t p = 0; p < mod->npages; p++) {
         uint64_t pva = mod->pages[p].guest_va & ~((uint64_t)HV_AOT_PAGE_SIZE - 1ull);
         uint32_t fl = mod->pages[p].flags;
+        uint64_t chash = mod->pages[p].content_hash64;
         uint32_t slot = aot_page_hash(pva, fl) & mask;
         while (rt->ht[slot].mod_idx) {
-            if (rt->ht[slot].page_va == pva && rt->ht[slot].flags == fl) break;
+            if (rt->ht[slot].page_va == pva && rt->ht[slot].flags == fl) {
+                const HvAotModule *em = rt->modules[rt->ht[slot].mod_idx - 1u];
+                if (em->pages[rt->ht[slot].page_idx].content_hash64 == chash) break;
+            }
             slot = (slot + 1u) & mask;
         }
         if (!rt->ht[slot].mod_idx) rt->ht_count++;
@@ -329,17 +385,24 @@ int hv_aot_load_dylib(HvAotRuntime *rt, const char *path) {
 static HvAotPageVerify *aot_ram_verify_slot(HvAotRuntime *rt, HvMachine *m, HvRam *ram, uint64_t pg) {
     uint32_t ridx = (uint32_t)(ram - m->ram);
     if (ridx >= HV_MAX_RAM || pg >= ram->npages) return NULL;
-    if (rt->ram_cache_npages[ridx] < ram->npages) {
-        HvAotPageVerify *nc = calloc(ram->npages, sizeof *nc);
-        if (!nc) return NULL;
-        if (rt->ram_cache[ridx]) {
-            memcpy(nc, rt->ram_cache[ridx], rt->ram_cache_npages[ridx] * sizeof *nc);
-            free(rt->ram_cache[ridx]);
+    HvAotPageVerify *arr = __atomic_load_n(&rt->ram_cache[ridx], __ATOMIC_ACQUIRE);
+    if (!arr || __atomic_load_n(&rt->ram_cache_npages[ridx], __ATOMIC_ACQUIRE) < ram->npages) {
+        pthread_mutex_lock(&m->tr_mu);
+        arr = rt->ram_cache[ridx];
+        if (!arr || rt->ram_cache_npages[ridx] < ram->npages) {
+            HvAotPageVerify *nc = calloc(ram->npages, sizeof *nc);
+            if (nc) {
+                if (arr) {
+                    memcpy(nc, arr, rt->ram_cache_npages[ridx] * sizeof *nc);
+                }
+                __atomic_store_n(&rt->ram_cache[ridx], nc, __ATOMIC_RELEASE);
+                __atomic_store_n(&rt->ram_cache_npages[ridx], ram->npages, __ATOMIC_RELEASE);
+                arr = nc;
+            }
         }
-        rt->ram_cache[ridx] = nc;
-        rt->ram_cache_npages[ridx] = ram->npages;
+        pthread_mutex_unlock(&m->tr_mu);
     }
-    return &rt->ram_cache[ridx][pg];
+    return arr ? &arr[pg] : NULL;
 }
 
 void hv_aot_invalidate_page(HvAotRuntime *rt, HvMachine *m, uint64_t pa) {
@@ -366,37 +429,29 @@ int hv_aot_has_page(const HvAotRuntime *rt, uint64_t va, uint32_t flags) {
     }
 }
 
-static void *aot_lookup_impl(HvAotRuntime *rt, HvMachine *m, HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags) {
-    if (!rt || !m || !rt->ht_cap || (va & 3u)) return NULL;
+static void *aot_lookup_impl(HvAotRuntime *rt, HvMachine *m, HvCpu *cpu, uint64_t va, uint64_t pa,
+                             uint32_t flags, int *out_is_pic) {
+    if (out_is_pic) *out_is_pic = 0;
+    if (!rt || !m || (!rt->ht_cap && !rt->pic_ht_cap) || (va & 3u)) return NULL;
     rt->stats.lookups++;
 
     uint64_t pva = va & ~((uint64_t)HV_AOT_PAGE_SIZE - 1ull);
-    uint32_t mask = rt->ht_cap - 1u;
-    uint32_t slot = aot_page_hash(pva, flags) & mask;
-    const HvAotHashSlot *found = NULL;
-    for (;;) {
-        const HvAotHashSlot *s = &rt->ht[slot];
-        if (!s->mod_idx) break;
-        if (s->page_va == pva && s->flags == flags) {
-            found = s;
-            break;
+    const HvAotHashSlot *first_match = NULL;
+    uint32_t probe = 0;
+    uint32_t mask = rt->ht_cap ? (rt->ht_cap - 1u) : 0u;
+    if (rt->ht_cap) {
+        probe = aot_page_hash(pva, flags) & mask;
+        for (;;) {
+            const HvAotHashSlot *s = &rt->ht[probe];
+            if (!s->mod_idx) break;
+            if (s->page_va == pva && s->flags == flags) {
+                first_match = s;
+                break;
+            }
+            probe = (probe + 1u) & mask;
         }
-        slot = (slot + 1u) & mask;
     }
-    if (!found) {
-        rt->stats.misses++;
-        return NULL;
-    }
-
-    const HvAotModule *mod = rt->modules[found->mod_idx - 1u];
-    const HvAotPageDesc *pd = &mod->pages[found->page_idx];
-    uint32_t insn_idx = (uint32_t)((va & (HV_AOT_PAGE_SIZE - 1u)) >> 2);
-    if (insn_idx >= pd->ninsns) {
-        rt->stats.misses++;
-        return NULL;
-    }
-    uint32_t rel_off = mod->pc_map[pd->map_off + insn_idx];
-    if (rel_off == HV_AOT_NO_ENTRY) {
+    if (!first_match && !rt->pic_ht_cap) {
         rt->stats.misses++;
         return NULL;
     }
@@ -462,22 +517,91 @@ static void *aot_lookup_impl(HvAotRuntime *rt, HvMachine *m, HvCpu *cpu, uint64_
         }
     }
 
-    if (actual_hash != pd->content_hash64) {
-        rt->stats.hash_mismatches++;
+    /* 1. Try fixed-VA table by (page_va, flags, actual_hash). */
+    const HvAotModule *mod = NULL;
+    const HvAotPageDesc *pd = NULL;
+    int is_pic = 0;
+    if (first_match) {
+        for (;;) {
+            const HvAotHashSlot *s = &rt->ht[probe];
+            if (!s->mod_idx) break;
+            if (s->page_va == pva && s->flags == flags) {
+                const HvAotModule *cm = rt->modules[s->mod_idx - 1u];
+                const HvAotPageDesc *cp = &cm->pages[s->page_idx];
+                if (cp->content_hash64 == actual_hash) {
+                    mod = cm;
+                    pd = cp;
+                    break;
+                }
+            }
+            probe = (probe + 1u) & mask;
+        }
+    }
+    /* 2. Fall back to ASLR-independent PIC table keyed by (actual_hash, flags). */
+    if ((!mod || !pd) && rt->pic_ht_cap) {
+        uint32_t pmask = rt->pic_ht_cap - 1u;
+        uint32_t ps = aot_pic_hash(actual_hash, flags) & pmask;
+        for (;;) {
+            const HvAotPicSlot *s = &rt->pic_ht[ps];
+            if (!s->mod_idx) break;
+            if (s->content_hash64 == actual_hash && s->flags == flags) {
+                mod = rt->modules[s->mod_idx - 1u];
+                pd = &mod->pages[s->page_idx];
+                is_pic = 1;
+                break;
+            }
+            ps = (ps + 1u) & pmask;
+        }
+    }
+    if (!mod || !pd) {
+        if (first_match) rt->stats.hash_mismatches++;
+        rt->stats.misses++;
+        static int dbg = -1;
+        if (dbg < 0) dbg = getenv("HV_AOT_DEBUG") != NULL;
+        if (dbg && first_match) {
+            static uint64_t seen[16];
+            static int nseen;
+            int found_s = 0;
+            for (int i = 0; i < nseen; i++) if (seen[i] == pva) { found_s = 1; break; }
+            if (!found_s && nseen < 16) {
+                seen[nseen++] = pva;
+                const HvAotModule *fm = rt->modules[first_match->mod_idx - 1u];
+                fprintf(stderr, "HV_AOT_DEBUG mismatch #%d: va=%#llx pa=%#llx fl=%#x actual=%#llx expected=%#llx\n",
+                        nseen, (unsigned long long)pva, (unsigned long long)pa, flags,
+                        (unsigned long long)actual_hash,
+                        (unsigned long long)fm->pages[first_match->page_idx].content_hash64);
+            }
+        }
+        return NULL;
+    }
+
+    uint32_t insn_idx = (uint32_t)((va & (HV_AOT_PAGE_SIZE - 1u)) >> 2);
+    if (insn_idx >= pd->ninsns) {
+        rt->stats.misses++;
+        return NULL;
+    }
+    uint32_t rel_off = mod->pc_map[pd->map_off + insn_idx];
+    if (rel_off == HV_AOT_NO_ENTRY) {
         rt->stats.misses++;
         return NULL;
     }
 
+    if (cpu) cpu->aot_slide = is_pic ? (pva - pd->guest_va) : 0ull;
+    if (out_is_pic) *out_is_pic = is_pic;
     rt->stats.hits++;
     return (void *)((const uint8_t *)mod->text_base + pd->entry_off_base + rel_off);
 }
 
 void *hv_aot_lookup(HvAotRuntime *rt, HvMachine *m, uint64_t va, uint64_t pa, uint32_t flags) {
-    return aot_lookup_impl(rt, m, NULL, va, pa, flags);
+    return aot_lookup_impl(rt, m, NULL, va, pa, flags, NULL);
 }
 
 void *hv_aot_lookup_for_cpu(HvAotRuntime *rt, HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags) {
-    return aot_lookup_impl(rt, cpu ? cpu->m : NULL, cpu, va, pa, flags);
+    return aot_lookup_impl(rt, cpu ? cpu->m : NULL, cpu, va, pa, flags, NULL);
+}
+
+void *hv_aot_lookup_for_cpu_ex(HvAotRuntime *rt, HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, int *out_is_pic) {
+    return aot_lookup_impl(rt, cpu ? cpu->m : NULL, cpu, va, pa, flags, out_is_pic);
 }
 
 void hv_aot_enter(HvCpu *cpu, void *aot_entry) {
@@ -538,15 +662,27 @@ uint64_t hv_aot_slow_mem_c(HvCpu *cpu, const HvAotImports *imp, uintptr_t stub_r
     rt->stats.slow_mem_calls++;
 
     if (d->rflags & HV_AOT_SLOW_CAN_REFILL) {
-        int rr = hv_tlb_refill(cpu, va, d->rflags & HV_AOT_SLOW_REFILL_MASK);
-        if (rr == 0) {
-            rt->stats.slow_mem_refills++;
-            return (uint64_t)((uintptr_t)mod->text_base + d->hot_retry_off);
+        int allow_refill = 1;
+        if (d->rflags & HV_AOT_SLOW_WIN_CHECK) {
+            /* Only refill+retry for out-of-window accesses handled by cold_swtlb;
+               in-window SIGBUSes (detached window, code-page writes) must emulate directly. */
+            allow_refill = (cpu->el == 0) && mod->win_bits < 64u && ((va >> mod->win_bits) != 0ull);
+        }
+        if (allow_refill) {
+            int rr = hv_tlb_refill(cpu, va, d->rflags & HV_AOT_SLOW_REFILL_MASK);
+            if (rr == 0) {
+                rt->stats.slow_mem_refills++;
+                uint64_t rres = (uint64_t)((uintptr_t)mod->text_base + d->hot_retry_off);
+                if (d->rflags & HV_AOT_SLOW_RELOAD_WIN) rres |= HV_AOT_RES_RELOAD_WIN;
+                if (d->rflags & HV_AOT_SLOW_RELOAD_KWIN) rres |= HV_AOT_RES_RELOAD_KWIN;
+                return rres;
+            }
         }
     }
 
+    uint64_t slide = (mod->mem_mode & HV_AOT_MOD_PIC) ? cpu->aot_slide : 0ull;
     rt->stats.slow_mem_emulates++;
-    int aborted = hv_mem_emulate(cpu, d->guest_insn, d->guest_pc);
+    int aborted = hv_mem_emulate(cpu, d->guest_insn, d->guest_pc + slide);
     if (aborted) return 0;
 
     const HvAotSlowMemDesc *d0 = d;
@@ -557,7 +693,7 @@ uint64_t hv_aot_slow_mem_c(HvCpu *cpu, const HvAotImports *imp, uintptr_t stub_r
                (d[1].rflags & HV_AOT_SLOW_PROVED)) {
             d++;
             rt->stats.slow_mem_emulates++;
-            if (hv_mem_emulate(cpu, d->guest_insn, d->guest_pc)) return 0;
+            if (hv_mem_emulate(cpu, d->guest_insn, d->guest_pc + slide)) return 0;
         }
     }
 
@@ -571,7 +707,7 @@ uint64_t hv_aot_slow_mem_c(HvCpu *cpu, const HvAotImports *imp, uintptr_t stub_r
             ? (mod->win_bits >= 64u || (base_va >> mod->win_bits) == 0ull)
             : (mod->kwin_shift > 0u && mod->kwin_shift < 64u && (base_va >> mod->kwin_shift) == cpu->kwin_tag);
         if (!in_win) {
-            cpu->pc = d->guest_pc + 4u;
+            cpu->pc = d->guest_pc + slide + 4u;
             cpu->exit_reason = HV_EXIT_BRANCH;
             return 0;
         }
@@ -598,14 +734,22 @@ uint64_t hv_aot_helper_c(HvCpu *cpu, const HvAotImports *imp, uintptr_t stub_ret
     }
     rt->stats.helper_calls++;
 
-    HvHelperInfo info = { .pc = d->guest_pc, .insn = d->guest_insn, .op = d->op };
+    if (d->op == HV_AOT_OP_HLE) {
+        if (hv_hle_exec(cpu, (HvHleKind)d->flags)) {
+            return hv_aot_dispatch_c(cpu, imp, cpu->pc);
+        }
+        return (uint64_t)((uintptr_t)mod->text_base + d->hot_join_off);
+    }
+
+    uint64_t gpc = d->guest_pc + ((mod->mem_mode & HV_AOT_MOD_PIC) ? cpu->aot_slide : 0ull);
+    HvHelperInfo info = { .pc = gpc, .insn = d->guest_insn, .op = d->op };
     cpu->helper_ret = 0;
     uint32_t leave = hv_helper(cpu, &info);
     if (leave) return 0;
     if (cpu->helper_ret) return cpu->helper_ret & ~1ull;
 
     if (d->flags & HV_AOT_HLP_EXIT_AFTER) {
-        cpu->pc = d->guest_pc + 4u;
+        cpu->pc = gpc + 4u;
         cpu->exit_reason = HV_EXIT_BRANCH;
         return 0;
     }
@@ -640,15 +784,38 @@ uint64_t hv_aot_dispatch_c(HvCpu *cpu, const HvAotImports *imp, uint64_t target_
     if (!code) return 0; /* instruction abort raised */
 
     uint32_t flags = aot_block_flags(cpu);
-    void *entry = hv_aot_lookup_for_cpu(rt, cpu, target_va, pa, flags);
+    int is_pic = 0;
+    void *entry = hv_aot_lookup_for_cpu_ex(rt, cpu, target_va, pa, flags, &is_pic);
     if (!entry) {
+        static int ddbg = -1;
+        if (ddbg < 0) ddbg = getenv("HV_AOT_DEBUG") != NULL;
+        if (ddbg) {
+            static struct { uint64_t pva; uint32_t fl; uint64_t cnt; } mtab[256];
+            static uint64_t mtot;
+            uint64_t mp = target_va & ~((uint64_t)HV_AOT_PAGE_SIZE - 1ull);
+            uint32_t s = (uint32_t)((mp >> 14) ^ (flags * 2654435761u)) & 255u;
+            if (mtab[s].pva == mp && mtab[s].fl == flags) mtab[s].cnt++;
+            else if (mtab[s].cnt < 4u) { mtab[s].pva = mp; mtab[s].fl = flags; mtab[s].cnt = 1u; }
+            else mtab[s].cnt--;
+            if ((__atomic_add_fetch(&mtot, 1, __ATOMIC_RELAXED) & 0x7ffffu) == 0) {
+                fprintf(stderr, "HV_AOT_DEBUG top dispatch misses (tot=%llu):", (unsigned long long)mtot);
+                for (int k = 0; k < 8; k++) {
+                    int bi = -1; uint64_t bc = 0;
+                    for (int i = 0; i < 256; i++) if (mtab[i].cnt > bc) { bc = mtab[i].cnt; bi = i; }
+                    if (bi < 0 || bc == 0) break;
+                    fprintf(stderr, " %#llx(f%u:%llu)", (unsigned long long)mtab[bi].pva, mtab[bi].fl, (unsigned long long)bc);
+                    mtab[bi].cnt = 0;
+                }
+                fprintf(stderr, "\n");
+            }
+        }
         cpu->pc = target_va;
         cpu->exit_reason = HV_EXIT_BRANCH;
         return 0;
     }
 
-    /* Populate HvCpu's 2-way IJC data table with full TLBI filter coherence (zero code patching!). */
-    if (cpu->pc_state && cpu->pc_state->ijc) {
+    /* Populate HvCpu's 2-way IJC data table for fixed-VA modules (PIC pages enter via dispatch so aot_slide stays exact). */
+    if (!is_pic && cpu->pc_state && cpu->pc_state->ijc) {
         HvRam *ram = hv_ram_lookup(m, pa);
         if (ram) {
             uint64_t pg = (pa - ram->pa) >> HV_AOT_PAGE_SHIFT;
@@ -849,8 +1016,10 @@ int hv_aot_window_signal(HvAotRuntime *rt, HvMachine *m, siginfo_t *info, void *
         }
     }
 
-    /* Fall back to the 2-word cold stub: str x30, [x14, #240]; bl __aot_slow_mem. */
+    /* Fall back to the 2-word cold stub: str x30, [x14, #240]; bl __aot_slow_mem.
+       Zero x12 so hv_aot_slow_mem_c knows this came from an in-window SIGBUS (never refill+retry). */
     rt->stats.win_fallbacks++;
+    uc->uc_mcontext->__ss.__x[12] = 0;
     uc->uc_mcontext->__ss.__pc = (uint64_t)(uintptr_t)mod->text_base + (uint64_t)(d->stub_ret_off - 8u);
     return 1;
 #else
@@ -916,4 +1085,151 @@ void hv_aot_uninstall_signal_handler(void) {
     g_sig_installed = 0;
     g_sig_rt = NULL;
     g_sig_m = NULL;
+}
+
+/* ---- Hypervisor-level executed-page capture (HV_AOT_CAPTURE=<dir>) ---- */
+
+typedef struct {
+    uint64_t pva;
+    uint64_t hash64;
+    uint64_t hits;
+    uint64_t bin_off;
+    uint32_t flags;
+    uint32_t used;
+} AotCapSlot;
+
+static pthread_mutex_t g_cap_mu = PTHREAD_MUTEX_INITIALIZER;
+static FILE *g_cap_bin;
+static FILE *g_cap_mf;
+static char g_cap_dir[512];
+static char g_cap_bin_path[512];
+static uint64_t g_cap_off;
+static uint32_t g_cap_count;
+static AotCapSlot *g_cap_ht;
+static uint32_t g_cap_ht_cap;
+static int g_cap_active;
+
+int hv_aot_capture_open(const char *dir) {
+    if (!dir || !*dir) return -1;
+    pthread_mutex_lock(&g_cap_mu);
+    if (g_cap_active) { pthread_mutex_unlock(&g_cap_mu); return 0; }
+    char mf_path[512];
+    snprintf(g_cap_dir, sizeof g_cap_dir, "%s", dir);
+    snprintf(g_cap_bin_path, sizeof g_cap_bin_path, "%s/capture.bin", dir);
+    snprintf(mf_path, sizeof mf_path, "%s/capture.manifest", dir);
+    g_cap_bin = fopen(g_cap_bin_path, "wb");
+    g_cap_mf = fopen(mf_path, "w");
+    if (!g_cap_bin || !g_cap_mf) {
+        if (g_cap_bin) fclose(g_cap_bin);
+        if (g_cap_mf) fclose(g_cap_mf);
+        g_cap_bin = g_cap_mf = NULL;
+        pthread_mutex_unlock(&g_cap_mu);
+        return -1;
+    }
+    g_cap_ht_cap = 65536u;
+    g_cap_ht = calloc(g_cap_ht_cap, sizeof *g_cap_ht);
+    g_cap_off = 0;
+    g_cap_count = 0;
+    __atomic_store_n(&g_cap_active, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_cap_mu);
+    fprintf(stderr, "hengevm: HV_AOT_CAPTURE active -> %s\n", dir);
+    return 0;
+}
+
+static const char *cap_flags_str(uint32_t fl, char buf[64]) {
+    if (!(fl & HV_BLOCK_EL1)) return (fl & HV_BLOCK_FPOFF) ? "fpoff" : "el0";
+    snprintf(buf, 64, "el1%s%s%s",
+             (fl & HV_BLOCK_SPX) ? "+spx" : "",
+             (fl & HV_BLOCK_PAN) ? "+pan" : "",
+             (fl & HV_BLOCK_FPOFF) ? "+fpoff" : "");
+    return buf;
+}
+
+void hv_aot_capture_record(HvMachine *m, uint64_t va, uint64_t pa, uint32_t flags) {
+    if (!__atomic_load_n(&g_cap_active, __ATOMIC_ACQUIRE)) return;
+    if (!m || (flags & HV_BLOCK_NOGROUP)) return;
+    uint64_t pva = va & ~((uint64_t)HV_AOT_PAGE_SIZE - 1ull);
+    uint32_t cfl = flags & (HV_BLOCK_EL1 | HV_BLOCK_SPX | HV_BLOCK_PAN | HV_BLOCK_FPOFF);
+    HvRam *ram = hv_ram_lookup(m, pa);
+    if (!ram) return;
+    uint64_t pg = (pa - ram->pa) >> HV_AOT_PAGE_SHIFT;
+    if (pg >= ram->npages) return;
+    /* Skip pages actively written (JSC JIT / SMC), except immutable EL1 kernel and
+       [6-14 GB) dyld shared-cache pages whose physical RAM pages may be recycled by XNU. */
+    int is_ro_region = ((cfl & HV_BLOCK_EL1) != 0) || (pva >= 0x180000000ull && pva < 0x380000000ull);
+    if (!is_ro_region && __atomic_load_n(&ram->write_seq[pg], __ATOMIC_RELAXED) > 0) return;
+
+    const uint8_t *raw = ram->host + (pg << HV_AOT_PAGE_SHIFT);
+    uint64_t h = hv_aot_hash_page(raw, HV_AOT_PAGE_SIZE);
+
+    /* Fast lock-free pre-check under mutex (capture is only called on cold block lookup!). */
+    pthread_mutex_lock(&g_cap_mu);
+    if (!g_cap_active || !g_cap_ht) { pthread_mutex_unlock(&g_cap_mu); return; }
+    if ((g_cap_count + 1u) * 2u >= g_cap_ht_cap) {
+        uint32_t ncap = g_cap_ht_cap * 2u;
+        AotCapSlot *nh = calloc(ncap, sizeof *nh);
+        if (nh) {
+            uint32_t nm = ncap - 1u;
+            for (uint32_t i = 0; i < g_cap_ht_cap; i++) {
+                if (!g_cap_ht[i].used) continue;
+                uint32_t s = (uint32_t)((g_cap_ht[i].pva >> 14) ^ g_cap_ht[i].hash64 ^ (g_cap_ht[i].flags * 2654435761u)) & nm;
+                while (nh[s].used) s = (s + 1u) & nm;
+                nh[s] = g_cap_ht[i];
+            }
+            free(g_cap_ht);
+            g_cap_ht = nh;
+            g_cap_ht_cap = ncap;
+        }
+    }
+    uint32_t mask = g_cap_ht_cap - 1u;
+    uint32_t s = (uint32_t)((pva >> 14) ^ h ^ (cfl * 2654435761u)) & mask;
+    while (g_cap_ht[s].used) {
+        if (g_cap_ht[s].pva == pva && g_cap_ht[s].flags == cfl && g_cap_ht[s].hash64 == h) {
+            g_cap_ht[s].hits++;
+            pthread_mutex_unlock(&g_cap_mu);
+            return;
+        }
+        s = (s + 1u) & mask;
+    }
+    g_cap_ht[s] = (AotCapSlot){ .pva = pva, .hash64 = h, .hits = 1u, .bin_off = g_cap_off, .flags = cfl, .used = 1u };
+    g_cap_count++;
+    fwrite(raw, HV_AOT_PAGE_SIZE, 1, g_cap_bin);
+    char flbuf[64];
+    fprintf(g_cap_mf, "0x%llx %s %s 0x%llx 0x4000\n",
+            (unsigned long long)pva, cap_flags_str(cfl, flbuf), g_cap_bin_path, (unsigned long long)g_cap_off);
+    g_cap_off += HV_AOT_PAGE_SIZE;
+    if ((g_cap_count & 31u) == 0) { fflush(g_cap_bin); fflush(g_cap_mf); }
+    pthread_mutex_unlock(&g_cap_mu);
+}
+
+void hv_aot_capture_close(void) {
+    pthread_mutex_lock(&g_cap_mu);
+    if (!g_cap_active) { pthread_mutex_unlock(&g_cap_mu); return; }
+    __atomic_store_n(&g_cap_active, 0, __ATOMIC_RELEASE);
+    if (g_cap_bin) { fflush(g_cap_bin); fclose(g_cap_bin); g_cap_bin = NULL; }
+    if (g_cap_mf) { fflush(g_cap_mf); fclose(g_cap_mf); g_cap_mf = NULL; }
+    if (g_cap_ht && g_cap_dir[0]) {
+        char hp[512];
+        snprintf(hp, sizeof hp, "%s/capture.hits", g_cap_dir);
+        FILE *hf = fopen(hp, "w");
+        if (hf) {
+            char flbuf[64];
+            for (uint32_t i = 0; i < g_cap_ht_cap; i++) {
+                if (!g_cap_ht[i].used) continue;
+                fprintf(hf, "%llu 0x%llx %s %s 0x%llx 0x4000\n",
+                        (unsigned long long)g_cap_ht[i].hits,
+                        (unsigned long long)g_cap_ht[i].pva,
+                        cap_flags_str(g_cap_ht[i].flags, flbuf),
+                        g_cap_bin_path,
+                        (unsigned long long)g_cap_ht[i].bin_off);
+            }
+            fclose(hf);
+        }
+    }
+    free(g_cap_ht);
+    g_cap_ht = NULL;
+    g_cap_ht_cap = 0;
+    fprintf(stderr, "hengevm: HV_AOT_CAPTURE closed (%u unique pages captured, %.1f MB)\n",
+            g_cap_count, g_cap_count * 16.0 / 1024.0);
+    pthread_mutex_unlock(&g_cap_mu);
 }

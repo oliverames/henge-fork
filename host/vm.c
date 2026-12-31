@@ -383,19 +383,25 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         char *saveptr = NULL;
         for (char *tok = strtok_r(copy, ",:", &saveptr); tok; tok = strtok_r(NULL, ",:", &saveptr)) {
             if (!*tok) continue;
-            if (hv_aot_load_dylib(m.aot, tok) != 0) {
+            if (hv_aot_load_dylib(m.aot, tok) < 0) {
                 fprintf(stderr, "hengevm: HV_AOT: failed to load %s\n", tok);
             } else {
                 const HvAotModule *mod = m.aot->modules[m.aot->nmodules - 1];
-                fprintf(stderr, "hengevm: HV_AOT: loaded %s (mode=%s pages=%u insns=%u hot_w=%u cold_w=%u)\n",
-                        tok, mod->mem_mode == HV_AOT_MEM_WIN1 ? "win1" : "swtlb",
+                fprintf(stderr, "hengevm: HV_AOT: loaded %s (mode=%s%s pages=%u insns=%u hot_w=%u cold_w=%u)\n",
+                        tok, (mod->mem_mode & 0xffu) == HV_AOT_MEM_WIN1 ? "win1" : "swtlb",
+                        (mod->mem_mode & HV_AOT_MOD_PIC) ? "+pic" : "",
                         mod->npages, mod->total_insns, mod->total_hot_words, mod->total_cold_words);
             }
         }
         free(copy);
+        /* AOT inline IJC probes cpu->ijc_salt[kernel]; disable separate shared_ijc_salt so 100% of
+           AOT IJC fills hit inline on the first probe. */
+        hv_knob[HV_K_SHAREDIJC] = 0;
         fprintf(stderr, "hengevm: HV_AOT: %u module(s) active, %u total pages indexed\n",
                 m.aot->nmodules, m.aot->ht_count);
     }
+    const char *cap_env = getenv("HV_AOT_CAPTURE");
+    if (cap_env && *cap_env) hv_aot_capture_open(cap_env);
     if (hv_vmapple_load_rom(&board, c->rom) != 0) return fail(err, errlen, "Cannot read the ROM (AVPBooter.vmapple2.bin).");
     hv_vmapple_reset_cpu(&board);
     int account_compat = c->account_compat && !c->installer;
@@ -431,6 +437,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
 }
 
 void hv_vm_destroy(void) {
+    hv_aot_capture_close();
     if (primary_started && !pthread_equal(primary_thread, pthread_self())) {
         pthread_join(primary_thread, NULL);
         primary_started = 0;
