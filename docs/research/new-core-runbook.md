@@ -39,7 +39,7 @@
 
 ```bash
 # 1. Build Mac host tools + unit/lockstep tests
-cd /Users/oliverames/Developer/Projects/henge/henge
+cd "$HENGE_REPO"   # your checkout of this repository
 make -j10 build/hengevm build/henge_aot build/test_aot build/test_hle build/test_lockstep build/test_exc
 ./build/test_aot && ./build/test_hle && ./build/test_lockstep && ./build/test_exc
 
@@ -51,10 +51,9 @@ python3 ~/Claude/henge-mac-work/make_chickadee_aot.py \
 
 # 3. Build iOS static libs + Henge.app with embedded signed AOT frameworks, and install in place on Chickadee
 make -j10 ios-lib
-SLOT=/Users/oliverames/Developer/Projects/personal-plugins/plugins/apple-development/skills/apple-dev/build-slots/scripts/slot-run.sh
-DEV=00008160-00100CA20260000A
+DEV="$DEVICE_UDID"   # your iPhone, from: xcrun devicectl list devices
 HV_EMBED_AOT_DIR=$HOME/Claude/henge-mac-work/ios-aot-fw-g5 \
-"$SLOT" henge-ios xcodebuild -project ios/Henge.xcodeproj -scheme Henge -configuration Release \
+xcodebuild -project ios/Henge.xcodeproj -scheme Henge -configuration Release \
   -destination "platform=iOS,id=$DEV" -derivedDataPath build/ios-dd \
   DEVELOPMENT_TEAM=84M4ZF255G CODE_SIGN_STYLE=Automatic "CODE_SIGN_IDENTITY=Apple Development" \
   HENGE_BUNDLE_IDENTIFIER=com.oliverames.henge HENGE_ENTITLEMENTS=Henge/Henge.dev.entitlements \
@@ -62,15 +61,15 @@ HV_EMBED_AOT_DIR=$HOME/Claude/henge-mac-work/ios-aot-fw-g5 \
 xcrun devicectl device install app --device "$DEV" build/ios-dd/Build/Products/Release-iphoneos/Henge.app
 
 # 4. Run Chickadee 3-way (fix sp3_proxy.py to run locally inside guest first!)
-SCRATCH=/Users/oliverames/.gemini/antigravity/brain/2ed59acc-672a-411f-9c71-337146bad174/scratch
-"$SCRATCH/run_chickadee_arm.sh" chk5_ref_win0 ref 0
-"$SCRATCH/run_chickadee_arm.sh" chk5_boost_g5 boost 0
-"$SCRATCH/run_chickadee_arm.sh" chk5_tap_g5 tap 1
+PIPE=tools/aot-pipeline
+DEVICE_UDID="$DEV" "$PIPE/run_ios_arm.sh" chk5_ref_win0 ref 0
+DEVICE_UDID="$DEV" "$PIPE/run_ios_arm.sh" chk5_boost_g5 boost 0
+DEVICE_UDID="$DEV" "$PIPE/run_ios_arm.sh" chk5_tap_g5 tap 1
 
 # 5. Rerun Mac Boost & Tap-and-go benchmarks on aot-win1-x28
 AOT_LIST=$(ls ~/Claude/henge-mac-work/aot-win1-x28/*.dylib | paste -sd: -)
-"$SCRATCH/run_mac_sp3.sh" boost_x28b_sp3 0 360 HV_AOT="$AOT_LIST" HV_EL0_WINDOW=34 HV_SHARED_KEEP=1 HV_QOS=ui HV_THERMAL_GOVERNOR=0
-"$SCRATCH/run_mac_sp3.sh" tap_x28b_sp3 1 360 HV_IPHONE_RULES=1 HV_AOT="$AOT_LIST" HV_EL0_WINDOW=34 HV_SHARED_KEEP=1 HV_QOS=ui HV_THERMAL_GOVERNOR=0
+"$PIPE/run_mac_sp3.sh" boost_x28b_sp3 0 360 HV_AOT="$AOT_LIST" HV_EL0_WINDOW=34 HV_SHARED_KEEP=1 HV_QOS=ui HV_THERMAL_GOVERNOR=0
+"$PIPE/run_mac_sp3.sh" tap_x28b_sp3 1 360 HV_IPHONE_RULES=1 HV_AOT="$AOT_LIST" HV_EL0_WINDOW=34 HV_SHARED_KEEP=1 HV_QOS=ui HV_THERMAL_GOVERNOR=0
 ```
 
 ### Next Steps (In Order)
@@ -81,7 +80,7 @@ AOT_LIST=$(ls ~/Claude/henge-mac-work/aot-win1-x28/*.dylib | paste -sd: -)
    - Open questions to test first: whether iOS will `dlopen` a signed framework from outside the app bundle (avoiding reinstalling the app), how slow macOS install is in the interpreter with zero JIT, and how much `--pic` costs compared to fixed slides.
 2. **Fix `run_chickadee_arm.sh` / `run_ios_arm.sh` proxy delivery** (copy `sp3_proxy.py` + `~/.sp3_cache` directly into Chickadee's guest `/tmp/` so Safari hits local `127.0.0.1:8765` with zero `ssh -R` Tailscale stall, and drop the TCC-blocked container `defaults write` lines). *(Sanitized `tools/aot-pipeline/run_ios_arm.sh` already uses local guest proxy.)*
 3. **Finish building `ios-aot-fw-g5`** (`19,945` Swing A1 pages matched to `SC_SHIFT=-0x1ea8000`, `KERN_SHIFT=-0x168000`, dedicated `HengeAOTLLInt.framework`), embed into `Henge.app` (`e144c70`), and install in place on Chickadee (preserving `golden5` `resume.hsnap`).
-4. **Run the settled, Hot 3-way on Chickadee from `golden5`** (Reference JIT `win0`, Boost, Tap and go with verified `0` JS JIT regions) and record exact JSON scores, Sync/Async, thermal state, `ri_energy_nj`/W, IPC, window pool hit rate, `SIGBUS`/`vm_remap` rates, kernel `s%`, and AOT/JIT/interp split. Also check `/Users/oliverames/Claude/2026-12-30-henge-steering/inbox.md` after each run.
+4. **Run the settled, Hot 3-way on Chickadee from `golden5`** (Reference JIT `win0`, Boost, Tap and go with verified `0` JS JIT regions) and record exact JSON scores, Sync/Async, thermal state, `ri_energy_nj`/W, IPC, window pool hit rate, `SIGBUS`/`vm_remap` rates, kernel `s%`, and AOT/JIT/interp split.
 5. **Close the Mac-to-phone gap using those measurements** (e.g., if `HV_EL0_WINDOW=8` still thrashes `5 x 8 GB` windows with high `s%`, test `HV_EL0_WINDOW=2` / `swin` or `HV_EL0_WINDOW=4` + AOT coverage gaps; test unplugged zero-debugger Tap-and-go icon launch).
 6. **Run the system-scale corruption soak test** (large file-tree SHA-256, C compile, Python test suite diffed between Reference JIT and Tap-and-go/Boost) before landing further fast paths (strict `n_unmapped == 0` L2 cross-page `B`/`BL`, EL1 kernel `kwin`/HLE).
 
