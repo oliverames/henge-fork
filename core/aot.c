@@ -1017,7 +1017,9 @@ HV_PRESERVE_MOST uint64_t hv_aot_dispatch_fast(HvCpu *cpu, const HvAotImports *i
     else if (is_pic) __atomic_fetch_add(&rt->stats.dispatch_pic, 1u, __ATOMIC_RELAXED);
     else __atomic_fetch_add(&rt->stats.dispatch_sc, 1u, __ATOMIC_RELAXED);
 
-    if (!is_pic && cpu->pc_state && cpu->pc_state->ijc) {
+    uint32_t *ijc_code = NULL;
+    if (cpu->pc_state && cpu->pc_state->ijc &&
+        hv_aot_pack_ijc_code(entry, cpu->aot_slide, is_pic, &ijc_code)) {
         HvBlock tb = {
             .va = target_va,
             .pa = pa,
@@ -1026,7 +1028,7 @@ HV_PRESERVE_MOST uint64_t hv_aot_dispatch_fast(HvCpu *cpu, const HvAotImports *i
             .gen = pgen,
             .ram = ram,
             .pg = pg,
-            .code = (uint32_t *)entry,
+            .code = ijc_code,
         };
         if (!hv_ijc_fill_checked(cpu, &tb))
             __atomic_fetch_add(&rt->stats.dispatch_fill_fail, 1u, __ATOMIC_RELAXED);
@@ -1088,8 +1090,10 @@ uint64_t hv_aot_dispatch_c(HvCpu *cpu, const HvAotImports *imp, uint64_t target_
         return 0;
     }
 
-    /* Populate HvCpu's 2-way IJC data table for fixed-VA modules (PIC pages enter via dispatch so aot_slide stays exact). */
-    if (!is_pic && cpu->pc_state && cpu->pc_state->ijc) {
+    /* Populate HvCpu's 2-way IJC data table (fixed-VA and packed-slide --pic modules). */
+    uint32_t *ijc_code = NULL;
+    if (cpu->pc_state && cpu->pc_state->ijc &&
+        hv_aot_pack_ijc_code(entry, cpu->aot_slide, is_pic, &ijc_code)) {
         HvRam *ram = hv_ram_lookup(m, pa);
         if (ram) {
             uint64_t pg = (pa - ram->pa) >> HV_AOT_PAGE_SHIFT;
@@ -1101,7 +1105,7 @@ uint64_t hv_aot_dispatch_c(HvCpu *cpu, const HvAotImports *imp, uint64_t target_
                 .gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE),
                 .ram = ram,
                 .pg = pg,
-                .code = (uint32_t *)entry,
+                .code = ijc_code,
             };
             hv_ijc_fill_checked(cpu, &tb);
         }

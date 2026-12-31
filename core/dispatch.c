@@ -859,6 +859,7 @@ static void *fast_resume(HvCpu *cpu) {
         uint64_t *ent = tab + (size_t)hv_ijc_index(tag) * 2;
         code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
     }
+    if (code && m->aot) code = hv_aot_unpack_ijc_code(cpu, code);
     if (!code && m->aot) {
         uint64_t fpa = 0;
         uint32_t favail = 0;
@@ -866,14 +867,15 @@ static void *fast_resume(HvCpu *cpu) {
         if (fcode) {
             int is_pic = 0;
             code = hv_aot_lookup_for_cpu_ex(m->aot, cpu, va, fpa, flags, &is_pic);
-            if (code && !is_pic) {
+            uint32_t *ijc_code = NULL;
+            if (code && hv_aot_pack_ijc_code(code, cpu->aot_slide, is_pic, &ijc_code)) {
                 HvRam *ram = hv_ram_lookup(m, fpa);
                 if (ram) {
                     uint64_t pg = (fpa - ram->pa) >> HV_AOT_PAGE_SHIFT;
                     HvBlock tb = {
                         .va = va, .pa = fpa, .flags = (uint16_t)flags, .sub_idx = 8u,
                         .gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE),
-                        .ram = ram, .pg = pg, .code = (uint32_t *)code,
+                        .ram = ram, .pg = pg, .code = ijc_code,
                     };
                     hv_ijc_fill_checked(cpu, &tb);
                 }
@@ -1811,14 +1813,16 @@ static int run_loop(HvCpu *cpu, int one) {
             int aot_is_pic = 0;
             void *aot_entry = hv_aot_lookup_for_cpu_ex(m->aot, cpu, cpu->pc, apa, aflags, &aot_is_pic);
             if (aot_entry) {
-                if (!aot_is_pic && cpu->pc_state && cpu->pc_state->ijc && cpu->pc != m->stop_pc && cpu->pc != m->stop_pc2) {
+                uint32_t *ijc_code = NULL;
+                if (cpu->pc_state && cpu->pc_state->ijc && cpu->pc != m->stop_pc && cpu->pc != m->stop_pc2 &&
+                    hv_aot_pack_ijc_code(aot_entry, cpu->aot_slide, aot_is_pic, &ijc_code)) {
                     HvRam *aram = hv_ram_lookup(m, apa);
                     if (aram) {
                         uint64_t apg = (apa - aram->pa) >> HV_AOT_PAGE_SHIFT;
                         HvBlock tb = {
                             .va = cpu->pc, .pa = apa, .flags = (uint16_t)aflags, .sub_idx = 8u,
                             .gen = __atomic_load_n(&aram->page_gen[apg], __ATOMIC_ACQUIRE),
-                            .ram = aram, .pg = apg, .code = (uint32_t *)aot_entry,
+                            .ram = aram, .pg = apg, .code = ijc_code,
                         };
                         hv_ijc_fill_checked(cpu, &tb);
                     }

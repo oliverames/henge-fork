@@ -2369,9 +2369,6 @@ int hv_fast_slow_mem(HvCpu *cpu) {
 /* Pick the IJC salt for filling a block at va: shared_ijc_salt for verified dyld shared chunks, else ijc_salt[kernel]. */
 static uint64_t ijc_fill_salt(HvCpu *cpu, uint64_t va, int kernel) {
     if (kernel) return cpu->ijc_salt[1];
-    /* AOT emit_ijc_dispatch probes per-ASID cpu->ijc_salt[0] directly; fill under ijc_salt[0]
-       when AOT is active so shared-cache targets hit IJC instead of missing 100% on ijc_shared_salt. */
-    if (cpu->m && cpu->m->aot) return cpu->ijc_salt[0];
     uint64_t ssalt = cpu->ijc_shared_salt;
     if (ssalt && cpu->pc_state) {
         uint64_t c = ((va & 0x00ffffffffffffffull) - SHARED_LO) >> 25;
@@ -3399,6 +3396,11 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
         uint64_t tag = va ^ cpu->ijc_salt[kernel];
         uint64_t *ent = tab + (size_t)hv_ijc_index(tag) * 2;
         code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
+    }
+    if (code && m->aot) {
+        uint64_t v = (uint64_t)(uintptr_t)code;
+        cpu->aot_slide = (uint64_t)(((int64_t)v >> 48) << HV_TLB_PAGE_BITS);
+        code = (void *)(uintptr_t)(v & 0x0000ffffffffffffull);
     }
     if (!code) {
         HvBlock *b = ijc_resolve_block(cpu, va, flags);

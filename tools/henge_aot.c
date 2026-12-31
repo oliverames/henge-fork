@@ -535,12 +535,29 @@ static uint32_t emit_cold_helper_stub(Compiler *c, uint32_t hot_join_word, uint6
     return at;
 }
 
+/* Emit jump to IJC hit target in HV_SCR0 (x12): unpacks 16-bit signed page slide for per-ASID
+   EL0 targets (so --pic hits inline!), reloads win_base for EL0 win1, and branches to x12. */
+static void emit_ijc_hit_jump(Compiler *c, int kernel, int unpack_slide) {
+    if (!kernel && unpack_slide) {
+        emit(c, SBFM_X(HV_SCR2, HV_SCR0, 48, 63));              /* asr x15, x12, #48 */
+        emit(c, UBFM_X(HV_SCR2, HV_SCR2, 50, 49));              /* lsl x15, x15, #14 */
+        emit(c, STR_X(HV_SCR2, HV_HOST_CPU, HV_CPU_AOT_SLIDE)); /* cpu->aot_slide = slide */
+        emit(c, UBFM_X(HV_SCR0, HV_SCR0, 0, 47));               /* x12 &= 0xffffffffffff */
+    }
+    if (c->mem_mode == HV_AOT_MEM_WIN1 && !kernel) emit(c, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
+    emit(c, BR_X(HV_SCR0));
+}
+
 /* Emit inline 2-way IJC lookup for target guest VA in HV_SCR2 (x15).
-   Checks exit_req first; on miss branches to __aot_dispatch (pure data table, zero code patching!). */
+   EL0 shared-cache pages probe ijc_shared_salt first (survives process switches and TLBI ASIDE1),
+   then fall back in cold code to per-ASID ijc_salt[0] (with packed --pic slide); EL0 --pic pages
+   probe per-ASID ijc_salt[0] first (so JSC LLInt BR hits inline!), then cold ijc_shared_salt. */
 static void emit_ijc_dispatch(Compiler *c, int check_exit_req) {
     uint32_t flags = c->cur->flags;
     int kernel = (flags & HV_BLOCK_EL1) != 0;
-    uint32_t salt_off = HV_CPU_IJC_SALT + 8u * (uint32_t)kernel;
+    int use_shared = !kernel && !c->pic_mode &&
+                     (((c->cur->guest_va & 0x00ffffffffffffffull) - 0x180000000ull) < (256ull << 25));
+    uint32_t salt_off = use_shared ? HV_CPU_IJC_SHARED_SALT : (HV_CPU_IJC_SALT + 8u * (uint32_t)kernel);
     uint32_t tab_off = HV_CPU_IJC_TAB + 8u * (flags & (HV_IJC_TABLES - 1u));
 
     if (check_exit_req) {
@@ -563,8 +580,13 @@ static void emit_ijc_dispatch(Compiler *c, int check_exit_req) {
         }
     }
 
-    /* Probe 2-way IJC in HvCpu using x15 = target VA. Keep VA recoverable on miss via tag ^ salt. */
+    /* Primary 2-way IJC probe in HvCpu using x15 = target VA. */
     emit(c, LDR_X(HV_SCR0, HV_HOST_CPU, salt_off));
+    uint32_t to_alt_zero = ~0u;
+    if (use_shared) {
+        to_alt_zero = cur_pos(c);
+        emit(c, CBZ_X(HV_SCR0));
+    }
     emit(c, EOR_LSR(HV_SCR1, HV_SCR2, HV_SCR2, 16));
     emit(c, EOR_X(HV_SCR2, HV_SCR2, HV_SCR0));                   /* x15 = tag = va ^ salt */
     emit(c, LDR_X(HV_SCR0, HV_HOST_CPU, tab_off));               /* x12 = tab */
@@ -575,8 +597,7 @@ static void emit_ijc_dispatch(Compiler *c, int check_exit_req) {
     emit(c, EOR_X(HV_SCR1, HV_SCR1, HV_SCR2));
     uint32_t to_way1 = cur_pos(c);
     emit(c, CBNZ_X(HV_SCR1));
-    if (c->mem_mode == HV_AOT_MEM_WIN1 && !kernel) emit(c, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
-    emit(c, BR_X(HV_SCR0));
+    emit_ijc_hit_jump(c, kernel, !use_shared);
 
     int prev = c->in_cold;
     c->in_cold = 1;
@@ -590,17 +611,53 @@ static void emit_ijc_dispatch(Compiler *c, int check_exit_req) {
     emit(c, EOR_X(HV_SCR1, HV_SCR1, HV_SCR2));
     uint32_t to_miss = cur_pos(c);
     emit(c, CBNZ_X(HV_SCR1));
-    if (c->mem_mode == HV_AOT_MEM_WIN1 && !kernel) emit(c, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
-    emit(c, BR_X(HV_SCR0));
+    emit_ijc_hit_jump(c, kernel, !use_shared);
     patch_branch_word(&cur_buf(c)->data[to_miss], (int64_t)cur_pos(c) - (int64_t)to_miss);
-    /* Recover raw target VA into x15 and branch to __aot_dispatch. */
+    /* Recover raw target VA into x15. */
     emit(c, LDR_X(HV_SCR0, HV_HOST_CPU, salt_off));
     emit(c, EOR_X(HV_SCR2, HV_SCR2, HV_SCR0));
+
+    uint32_t alt_at = cur_pos(c);
+    if (!kernel) {
+        /* Secondary cold 2-way probe under the complementary EL0 salt (shared <-> per-ASID). */
+        uint32_t alt_salt = use_shared ? HV_CPU_IJC_SALT : HV_CPU_IJC_SHARED_SALT;
+        emit(c, LDR_X(HV_SCR0, HV_HOST_CPU, alt_salt));
+        uint32_t to_disp_zero = cur_pos(c);
+        emit(c, CBZ_X(HV_SCR0));
+        emit(c, EOR_LSR(HV_SCR1, HV_SCR2, HV_SCR2, 16));
+        emit(c, EOR_X(HV_SCR2, HV_SCR2, HV_SCR0));
+        emit(c, LDR_X(HV_SCR0, HV_HOST_CPU, tab_off));
+        emit(c, EOR_LSR(HV_SCR1, HV_SCR1, HV_SCR2, 46));
+        emit(c, UBFM_X(HV_SCR1, HV_SCR1, 2, 2 + HV_IJC_BITS - 2));
+        emit(c, ADD_LSL(HV_SCR0, HV_SCR0, HV_SCR1, 5));
+        emit(c, LDP_X(HV_SCR1, HV_SCR0, HV_SCR0, 0));            /* alt way 0 */
+        emit(c, EOR_X(HV_SCR1, HV_SCR1, HV_SCR2));
+        uint32_t to_alt_w1 = cur_pos(c);
+        emit(c, CBNZ_X(HV_SCR1));
+        emit_ijc_hit_jump(c, 0, use_shared);
+        patch_branch_word(&cur_buf(c)->data[to_alt_w1], (int64_t)cur_pos(c) - (int64_t)to_alt_w1);
+        emit(c, EOR_LSR(HV_SCR1, HV_SCR2, HV_SCR2, 16));
+        emit(c, EOR_LSR(HV_SCR1, HV_SCR1, HV_SCR2, 46));
+        emit(c, UBFM_X(HV_SCR1, HV_SCR1, 2, 2 + HV_IJC_BITS - 2));
+        emit(c, LDR_X(HV_SCR0, HV_HOST_CPU, tab_off));
+        emit(c, ADD_LSL(HV_SCR0, HV_SCR0, HV_SCR1, 5));
+        emit(c, LDP_X(HV_SCR1, HV_SCR0, HV_SCR0, 16));           /* alt way 1 */
+        emit(c, EOR_X(HV_SCR1, HV_SCR1, HV_SCR2));
+        uint32_t to_alt_miss = cur_pos(c);
+        emit(c, CBNZ_X(HV_SCR1));
+        emit_ijc_hit_jump(c, 0, use_shared);
+        patch_branch_word(&cur_buf(c)->data[to_alt_miss], (int64_t)cur_pos(c) - (int64_t)to_alt_miss);
+        emit(c, LDR_X(HV_SCR0, HV_HOST_CPU, alt_salt));
+        emit(c, EOR_X(HV_SCR2, HV_SCR2, HV_SCR0));
+        patch_branch_word(&cur_buf(c)->data[to_disp_zero], (int64_t)cur_pos(c) - (int64_t)to_disp_zero);
+    }
+
     uint32_t b_disp = cur_pos(c);
     emit(c, B_OP);
     add_fixup(c, b_disp, 1, FIX_ISLAND, 0, 0, ISLAND_OFF_DISPATCH);
     c->in_cold = prev;
     add_fixup(c, to_way1, c->in_cold, FIX_LOCAL_COLD, 0, way1_at, 0);
+    if (to_alt_zero != ~0u) add_fixup(c, to_alt_zero, c->in_cold, FIX_LOCAL_COLD, 0, alt_at, 0);
 }
 
 /* ---- Instruction translators ---- */
