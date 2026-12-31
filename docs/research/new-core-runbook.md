@@ -4,6 +4,8 @@
 
 ## 0. Final Summary (2026-12-31 07:28 ET, branch `exp/new-core-swing1`)
 
+> **Repository rule:** New-engine work pushes to `private` (`https://github.com/oliverames/henge-private`, `main`) only, never to public `origin` (`oliverames/henge-fork`) or `upstream` (`Leviidev/Henge`).
+
 ### Results Table (Speedometer 3.0, 4 vCPUs, 8 GB RAM)
 
 | Platform / Mode | Build / Bundle | Speedometer 3.0 | Steady-State / Peak | Sync / Async | Exec Split (AOT / JIT / Interp) | Notes |
