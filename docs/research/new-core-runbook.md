@@ -2,6 +2,97 @@
 
 > **Living runbook** — re-read this file after any context compaction so the goal, architecture, invariants, and dated progress log stay intact across a long build.
 
+## 0. Final Summary (2026-12-31 07:28 ET, branch `exp/new-core-swing1`)
+
+### Results Table (Speedometer 3.0, 4 vCPUs, 8 GB RAM)
+
+| Platform / Mode | Build / Bundle | Speedometer 3.0 | Steady-State / Peak | Sync / Async | Exec Split (AOT / JIT / Interp) | Notes |
+|---|---|---|---|---|---|---|
+| **Mac — Reference JIT (`win0`, JSC JIT ON)** | `golden.snap`, `--no-pvg` | **`5.80 ± 0.75`** | — | `2,736.5 / 1,455.7 ms` | `0% / 100% / 0%` | `PRE_SPAWN_50 8.84 ms`, `COPY_320MB 41.50 ms` |
+| **Mac — Reference JIT (`win1=34`, JSC JIT ON)** | `golden.snap`, `--no-pvg` | **`6.47 ± 1.08`** | peak `7.96` | — | `0% / 100% / 0%` | `37` evictions (`1,007 ms`) |
+| **Mac — Reference JIT (`win0`, JSC JIT OFF)** | `golden.snap`, `--no-pvg` | **`2.89 ± 0.12`** | — | `8,462.2 / 2,268.0 ms` | `0% / 100% / 0%` | `0` JS JIT regions (`vmmap`), no-JIT cost `2.01x` |
+| **Mac — Boost (`win1=34`, JSC JIT ON)** | `ed7ec89` + `aot-win1-x28` (`59,405` pg) | **`7.66 ± 1.01`** | ss **`8.29`** (`8.35` iters 3–9) / peak **`8.71`** | `2,277.9 / 1,119.8 ms` (`x28`: `1,977.8 ms` Sync, peak `8.75`) | **`90.8–91.9% / 8.1–9.2% / 0.0%`** | `0` hash mismatches, `SVC/ERET 204K/s`, `SETTLED=0` (14h-old `golden.snap`) |
+| **Mac — Tap and go (Zero-JIT, `win1=34`, JSC JIT OFF)** | `ed7ec89` + `aot-win1-x28` (`59,405` pg, `HV_IPHONE_RULES=1`) | **`4.61 ± 0.20`** | ss **`4.72`** / peak **`4.96`** | `5,032.3 / 1,498.4 ms` | **`99.7% / 0.0% / 0.3%`** | `0` bytes JIT, `0` JS JIT regions, **`+59.5%`** over Ref JIT (JSC JIT OFF), `SETTLED=0` |
+| **Chickadee — Reference JIT (`win0`, Hot, settled)** | Wave 84/prior (`chk2_ref_win0`) | **`4.48`** (prior `4.40 ± 0.41`) | — | — | `0% / 100% / 0%` | `s% 15%`, `IPC 2.21`, `energy 1.53 W` |
+| **Chickadee — Boost (`win1=8`, Hot, old pre-`fca6362` build)** | `build 101` + `ios-aot-fw-g4` (`13,236` pg) | **`2.67`** | — | — | `65.5–68.7% / 31.3–34.5% / 0.0%` | Old 16-bit PIC slide bug (`pic 294K/s`), `pool 82–85%` (`36.7K/s` maps + `78.6K/s` `w1n` fallbacks, `s% 110%`), `16.5K` mismatches; `ed7ec89` not yet run on phone |
+| **Chickadee — Tap and go (Zero-JIT, Hot)** | `build 101` + `ios-aot-fw-g4` | **No score yet** | — | — | — | Timed out at `540 s` because `spotlightknowledged.updater` took `312–372%` CPU (`chk3_tap_clean`); `ed7ec89` + `golden5` not yet run |
+| **MacBook Neo reference** | Native | **`~48.6–50.4`** | — | — | Native | `SPAWN_50 ~1.7 ms`, `JSC_20M ~29 ms` |
+
+### What Works, What Is Broken, and Known Bugs
+- **What works:**
+  - Full Zero-JIT signed-AOT execution core (`core/aot.c`, `core/interp.c`, `core/hle.c`, `tools/henge_aot.c`), passing `test_aot` (`0` failures; `bench_mem_stream 0.21 ms` = `1.29x` Ref JIT), `test_hle`, `test_lockstep` (`43/43`), and `test_exc` (`275/275`). Zero NEON / zero libc verified via `objdump` on both macOS and iOS `aot.o`.
+  - Swing A1 same-base consecutive `win1` + `cold_swtlb` coalescing (`995116b`), Big Swing B1 Zero-NEON `_hv_aot_helper_thunk` + GPR-only HLE + Zero-NEON `Laot_sm_fast_mem` group drain + `_hv_exit_saved` (`ed7ec89`), 20-bit signed `--pic` slide (`fca6362`), and 15% unplugged low-battery auto-suspend guard (`ddc4f73`).
+  - InstantResume 8 GB save/restore works on both Mac (`1.1–1.2 s`) and Chickadee (`1.75–2.1 s`). Chickadee currently has a fresh `golden5` snapshot (`resume.hsnap`, `3.19 GB`, Spotlight/Siri disabled, exact slides `SC_SHIFT=-0x1ea8000`, `KERN_SHIFT=-0x168000` from `cpu0 vbar_el1=0xfffffe00221d8000` and `CHICK_MEMMOVE_VA=0x187f21d60`), and Henge is closed cleanly.
+- **Overnight Chickadee restart root cause (2026-12-31 03:35:48 AM):**
+  - **Battery exhaustion** (`LowBatteryLog-2026-12-31-033548.ips`, `Capacity: 1`, `Voltage: 3127 mV`, `Foreground: com.oliverames.henge`, `FBSystemApp-PreventIdleSleep heldFor: 04:57:56`). Zero kernel panics, zero thermal shutdowns, zero Jetsam kills of Henge. Guarded in `ddc4f73` (`SessionView.swift` auto-suspends when unplugged battery `<= 15%`) and `trap EXIT` stop in `run_chickadee_arm.sh`.
+- **What is broken / known bugs:**
+  1. **Phone 3-way on `e144c70` not yet completed:** `ios-aot-fw-g5` build was cancelled for wrap-up; `Henge.app` on Chickadee (`e144c70`) currently has no AOT frameworks embedded.
+  2. **`run_chickadee_arm.sh` reverse SSH proxy (`ssh -R 8765` over Tailscale):** Stalled Safari on `chk5_ref_win0` (`16%` CPU, SSH timeout after `148 s`). Fix: run `sp3_proxy.py` + `~/.sp3_cache` locally inside the guest (zero Tailscale tunnel) or use direct `browserbench.org` with Safari DOM/screenshot extraction.
+  3. **`defaults write .../com.apple.Safari` TCC error over SSH:** Fails with `Could not write domain` (harmless because `defaults write -g LDMGlobalEnabled -bool true` succeeds and disables JSC JIT; remove the container plist writes to keep logs clean).
+  4. **Mac-to-phone window pool gap (`HV_EL0_WINDOW=8`):** Fits only `5 x 8 GB [4, 12 GB)` windows on Chickadee (`61–85%` pool hit vs `99%` on Mac), driving `36K–82K` `vm_remap`/s and `110%` host kernel CPU on the old build. Needs measurement on `e144c70` (`win_rw_mask` + 20-bit PIC + Swing A1 + Zero-NEON helper) and comparison against `HV_EL0_WINDOW=2` / `swin` or `HV_EL0_WINDOW=0`.
+  5. **Swing A2 (`--el0-cross-page-l2`) parked (not committed):** Skipping `pte == 0` demand-paged shared-cache pages in `aot_verify_l2_chunk` risks jumping into unverified overlay pages; re-enable only with strict `n_unmapped == 0` verification and lock-free `l2_missing_idx` retry.
+  6. **System-scale corruption soak test not yet run** (checksum large tree + C build + Python test suite comparing Tap-and-go / Boost vs Reference JIT).
+
+### Exact Commands to Rebuild Signed Bundles and Rerun Benchmarks
+
+```bash
+# 1. Build Mac host tools + unit/lockstep tests
+cd /Users/oliverames/Developer/Projects/henge/henge
+make -j10 build/hengevm build/henge_aot build/test_aot build/test_hle build/test_lockstep build/test_exc
+./build/test_aot && ./build/test_hle && ./build/test_lockstep && ./build/test_exc
+
+# 2. Rebuild signed iOS AOT frameworks for Chickadee golden5 (exact slides: SC=-0x1ea8000, KERN=-0x168000)
+python3 ~/Claude/henge-mac-work/make_chickadee_aot.py \
+  --sdk iphoneos --sc-shift -0x1ea8000 --kern-shift -0x168000 \
+  --max-sc 16500 --max-pic 2400 --win-bits 8 \
+  --out-dir ~/Claude/henge-mac-work/ios-aot-fw-g5
+
+# 3. Build iOS static libs + Henge.app with embedded signed AOT frameworks, and install in place on Chickadee
+make -j10 ios-lib
+SLOT=/Users/oliverames/Developer/Projects/personal-plugins/plugins/apple-development/skills/apple-dev/build-slots/scripts/slot-run.sh
+DEV=00008160-00100CA20260000A
+HV_EMBED_AOT_DIR=$HOME/Claude/henge-mac-work/ios-aot-fw-g5 \
+"$SLOT" henge-ios xcodebuild -project ios/Henge.xcodeproj -scheme Henge -configuration Release \
+  -destination "platform=iOS,id=$DEV" -derivedDataPath build/ios-dd \
+  DEVELOPMENT_TEAM=84M4ZF255G CODE_SIGN_STYLE=Automatic "CODE_SIGN_IDENTITY=Apple Development" \
+  HENGE_BUNDLE_IDENTIFIER=com.oliverames.henge HENGE_ENTITLEMENTS=Henge/Henge.dev.entitlements \
+  -allowProvisioningUpdates build
+xcrun devicectl device install app --device "$DEV" build/ios-dd/Build/Products/Release-iphoneos/Henge.app
+
+# 4. Run Chickadee 3-way (fix sp3_proxy.py to run locally inside guest first!)
+SCRATCH=/Users/oliverames/.gemini/antigravity/brain/2ed59acc-672a-411f-9c71-337146bad174/scratch
+"$SCRATCH/run_chickadee_arm.sh" chk5_ref_win0 ref 0
+"$SCRATCH/run_chickadee_arm.sh" chk5_boost_g5 boost 0
+"$SCRATCH/run_chickadee_arm.sh" chk5_tap_g5 tap 1
+
+# 5. Rerun Mac Boost & Tap-and-go benchmarks on aot-win1-x28
+AOT_LIST=$(ls ~/Claude/henge-mac-work/aot-win1-x28/*.dylib | paste -sd: -)
+"$SCRATCH/run_mac_sp3.sh" boost_x28b_sp3 0 360 HV_AOT="$AOT_LIST" HV_EL0_WINDOW=34 HV_SHARED_KEEP=1 HV_QOS=ui HV_THERMAL_GOVERNOR=0
+"$SCRATCH/run_mac_sp3.sh" tap_x28b_sp3 1 360 HV_IPHONE_RULES=1 HV_AOT="$AOT_LIST" HV_EL0_WINDOW=34 HV_SHARED_KEEP=1 HV_QOS=ui HV_THERMAL_GOVERNOR=0
+```
+
+### Next Five Steps (In Order)
+1. **Fix `run_chickadee_arm.sh` proxy delivery** (copy `sp3_proxy.py` + `~/.sp3_cache` directly into Chickadee's guest `/tmp/` so Safari hits local `127.0.0.1:8765` with zero `ssh -R` Tailscale stall, and drop the TCC-blocked container `defaults write` lines).
+2. **Finish building `ios-aot-fw-g5`** (`19,945` Swing A1 pages matched to `SC_SHIFT=-0x1ea8000`, `KERN_SHIFT=-0x168000`, dedicated `HengeAOTLLInt.framework`), embed into `Henge.app` (`e144c70`), and install in place on Chickadee (preserving `golden5` `resume.hsnap`).
+3. **Run the settled, Hot 3-way on Chickadee from `golden5`** (Reference JIT `win0`, Boost, Tap and go with verified `0` JS JIT regions) and record exact JSON scores, Sync/Async, thermal state, `ri_energy_nj`/W, IPC, window pool hit rate, `SIGBUS`/`vm_remap` rates, kernel `s%`, and AOT/JIT/interp split. Also check `/Users/oliverames/Claude/2026-12-30-henge-steering/inbox.md` after each run.
+4. **Close the Mac-to-phone gap using those measurements** (e.g., if `HV_EL0_WINDOW=8` still thrashes `5 x 8 GB` windows with high `s%`, test `HV_EL0_WINDOW=2` / `swin` or `HV_EL0_WINDOW=4` + AOT coverage gaps; test unplugged zero-debugger Tap-and-go icon launch).
+5. **Run the system-scale corruption soak test** (large file-tree SHA-256, C compile, Python test suite diffed between Reference JIT and Tap-and-go/Boost) before landing further fast paths (strict `n_unmapped == 0` L2 cross-page `B`/`BL`, EL1 kernel `kwin`/HLE).
+
+### Inventory of `~/Claude/henge-mac-work` (644 GB logical / APFS clones — nothing deleted)
+- **KEEP (needed to continue):**
+  - `golden.snap` (`2.8 GB`) + `vm-pvg-frozen/` (`64 GB` APFS clone): Mac golden snapshot + matching disk template.
+  - `aot-win1-x28/` (`10 GB`): current best Mac Swing A1 dylib set (`7.66` Boost / `4.61` Tap-and-go).
+  - `captured_v3/` (`1.3 GB`), `captured_delta/` (`348 MB`), `aot-v5/` (`8.8 GB`, manifests `sc_v5_*.manifest`, `pic_v5_*.manifest`), `aot-v4/kern_v4.manifest`, `llint_11pg.manifest`, `hot_sample_pages.json`, `aot-build/hle_rules.txt`, `aot-build/hle_rules_kern.txt`: source binary captures, manifests, and HLE signatures needed by `make_chickadee_aot.py`.
+  - `make_chickadee_aot.py`: iOS signed AOT framework builder (updated for dedicated `HengeAOTLLInt` + multi-shard PIC).
+  - `sp3_boost_x28b_sp3.json`, `sp3_tap_x28b_sp3.json`, `sp3_ref_jit_on.json`, `sp3_ref_jit_off.json`, `prof_boost_x25_real.sample.txt`: verified Mac benchmark JSONs & 1,000 Hz profile.
+- **CAN DELETE (stale/intermediate — safe to remove when reclaiming space):**
+  - `vm-run-zerojit_win1_v7_sp3/`, `vm-run-mac_v6_tap/`, `vm-run-mac_v6_boost/`, `vm-run/`, `vm-pvg-frozen2/`, `vm-hvf/`, `vm-golden-frozen/`, `vm-golden/` (stale APFS VM clones).
+  - `aot-win1-x26/` (`11 GB`), `aot-win1/` (`11 GB`), `aot-win1-v7/` (`9.6 GB`), `aot-v5/*.dylib` (old pre-Swing-A1 Mac dylibs — keep `aot-v5/*.manifest`!), `aot-build/*.dylib` (`~2 GB` old Mac dylibs — keep `hle_rules*.txt`!).
+  - `ios-aot-fw/` (`1.3 GB`), `ios-aot-fw-v4/` (`2.2 GB`), `ios-aot-fw-g4/` (`2.2 GB`), `ios-aot-fw-g5/` (`3.6 GB`, partial cancelled build), `ios-aot-manifests/`, `aot-v7-manifests/`, `captured/` (`1.1 GB`, superseded by `captured_v3/`).
+  - Older `sp3_*.json`, `*.log`, `cmd_*.txt`, `aot_llint_*.dylib`.
+
+---
+
 ## 1. Product Goal & Bar
 - **Product:** A personal iOS app for Oliver's iPhone Duo (`Chickadee`, `iPhone19,4`, A20 Pro, iOS 27.4) that *is* his Mac (`macOS 27.2`, build `26B123`). Plug into any monitor + keyboard + mouse, tap the app, and macOS resumes from a saved state (or boots if none exists). Simple controls for sleep, hibernate, and shut down. Lives in **one signed `.ipa` + its disk/snapshot**.
 - **Zero-JIT Constraint:** **No pairing, no VPN, no debugger, no JIT region.** Every instruction executed on the phone is either **code-signed AOT ARM64 code** (compiled offline on MacBook Pro and embedded as signed frameworks/dylibs) or a **fast interpreter** for unknown/ephemeral code (or captured/pre-translated code).
