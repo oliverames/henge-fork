@@ -184,7 +184,7 @@ private struct MacHero: View {
                 setenv("HV_NO_JIT", "1", 1)
                 setenv("HV_IPHONE_RULES", "1", 1)
             }
-            if getenv("HV_EL0_WINDOW") == nil { setenv("HV_EL0_WINDOW", "34", 1) }
+            if getenv("HV_EL0_WINDOW") == nil { setenv("HV_EL0_WINDOW", "8", 1) }
             if getenv("HV_SHARED_KEEP") == nil { setenv("HV_SHARED_KEEP", "1", 1) }
         }
         /* Communicate mode to guest Safari helper via the shared folder (boost -> JSC JIT on, tap-and-go -> off). */

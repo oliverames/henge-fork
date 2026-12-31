@@ -745,6 +745,13 @@ static const HvAotHelperDesc *find_helper_by_ret(const HvAotModule *mod, uint32_
     return NULL;
 }
 
+static inline int aot_va_outside_el0_win(uint32_t win_bits, uint64_t va) {
+    if (win_bits == 8u) return va < (4ull << 30) || va >= (12ull << 30);
+    if (win_bits == 12u) return va >= (12ull << 30);
+    if (win_bits >= 30u && win_bits < 64u) return (va >> win_bits) != 0ull;
+    return 1;
+}
+
 HV_PRESERVE_MOST uint64_t hv_aot_slow_mem_fast(HvCpu *cpu, const HvAotImports *imp, uintptr_t stub_ret_addr, uint64_t va) {
     HvAotRuntime *rt = (HvAotRuntime *)imp->aot_ctx;
     const HvAotModule *mod = (const HvAotModule *)imp->module;
@@ -753,7 +760,7 @@ HV_PRESERVE_MOST uint64_t hv_aot_slow_mem_fast(HvCpu *cpu, const HvAotImports *i
     const HvAotSlowMemDesc *d = find_slow_mem_by_ret(mod, ret_off);
     if (!d || !(d->rflags & HV_AOT_SLOW_CAN_REFILL)) return HV_AOT_FAST_ESCALATE_FULL;
     if ((d->rflags & HV_AOT_SLOW_WIN_CHECK) &&
-        !((cpu->el == 0) && mod->win_bits < 64u && ((va >> mod->win_bits) != 0ull))) {
+        !((cpu->el == 0) && aot_va_outside_el0_win(mod->win_bits, va))) {
         return HV_AOT_FAST_ESCALATE_FULL;
     }
     int rr = hv_tlb_refill(cpu, va, d->rflags & HV_AOT_SLOW_REFILL_MASK);
@@ -800,7 +807,7 @@ uint64_t hv_aot_slow_mem_c(HvCpu *cpu, const HvAotImports *imp, uintptr_t stub_r
         if (d->rflags & HV_AOT_SLOW_WIN_CHECK) {
             /* Only refill+retry for out-of-window accesses handled by cold_swtlb;
                in-window SIGBUSes (detached window, code-page writes) must emulate directly. */
-            allow_refill = (cpu->el == 0) && mod->win_bits < 64u && ((va >> mod->win_bits) != 0ull);
+            allow_refill = (cpu->el == 0) && aot_va_outside_el0_win(mod->win_bits, va);
         }
         if (allow_refill) {
             int rr = hv_tlb_refill(cpu, va, d->rflags & HV_AOT_SLOW_REFILL_MASK);

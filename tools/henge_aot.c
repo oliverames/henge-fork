@@ -1129,7 +1129,15 @@ static void aot_translate_mem(Compiler *c, uint32_t insn, uint64_t pc) {
                     emit(c, CBNZ_X(HV_SCR2));
                     add_fixup(c, br_miss, 0, FIX_LOCAL_COLD, 0, cold_at, 0);
                 } else {
-                    emit(c, UBFM_X(HV_SCR2, addr, c->win_bits, 63));
+                    if (c->win_bits == 8u) {
+                        /* Flagless [4 GB, 12 GB) range check: ((addr >> 32) - 1) >> 1 == 0.
+                           Fits 6 x 8 GB = 48 GB on Chickadee (6 windows for 4 vCPUs -> 0 dum SIGBUSes!). */
+                        emit(c, UBFM_X(HV_SCR2, addr, 32, 63));
+                        emit(c, 0xd1000400u | (HV_SCR2 << 5) | HV_SCR2); /* sub x15, x15, #1 */
+                        emit(c, UBFM_X(HV_SCR2, HV_SCR2, 1, 63));        /* lsr x15, x15, #1 */
+                    } else {
+                        emit(c, UBFM_X(HV_SCR2, addr, c->win_bits, 63));
+                    }
                     uint32_t br_miss = cur_pos(c);
                     emit(c, CBNZ_X(HV_SCR2));
                     if (can_cold_swtlb) br_win_miss_at = br_miss;
@@ -2091,16 +2099,32 @@ static int aot_translate_sysreg_inline(Compiler *c, uint32_t insn) {
     case SR(3, 0, 2, 0, 2):  if (!el1 || !read) return 0; emit_load_cpu_field(c, rt, HV_CPU_TCR_EL1); return 1;
     case SR(3, 3, 14, 0, 2): /* CNTVCT_EL0 */
         if (!read) return 0;
-        if (!el1) {
-            /* EL0: check CNTKCTL_EL1.EL0VCTEN (bit 1); if clear, trap via HV_OP_MRS (±128MB safe TBNZ+B). */
-            emit(c, LDR_X(HV_SCR0, HV_HOST_CPU, HV_CPU_CNTKCTL_EL1));
-            emit(c, 0x37080040u | HV_SCR0); /* tbnz w12, #1, .+8 (skip trap branch) */
-            uint32_t trap_b = cur_pos(c);
-            emit(c, B_OP);
+        {
+            /* Portable flagless Darwin commpage timebase read supporting all 4 Apple Silicon types:
+               type 0 -> helper (mach_absolute_time), 1 -> ISB+CNTVCT_EL0, 2 -> CNTVCTSS_EL0, 3 -> S3_4_C15_C10_6. */
+            uint32_t trap_b1 = ~0u;
+            if (!el1) {
+                emit(c, LDR_X(HV_SCR0, HV_HOST_CPU, HV_CPU_CNTKCTL_EL1));
+                emit(c, 0x37080040u | HV_SCR0); /* tbnz w12, #1, .+8 (skip trap branch) */
+                trap_b1 = cur_pos(c);
+                emit(c, B_OP);
+            }
             int r = (rt == 31 || is_stolen(rt)) ? (int)HV_SCR2 : rt;
-            emit(c, 0xd5033fdfu); /* isb */
-            emit(c, 0xd53be040u | (uint32_t)r); /* mrs r, cntvct_el0 */
             emit(c, LDR_X(HV_SCR0, HV_HOST_CPU, HV_CPU_COMMPAGE_TB));
+            emit(c, 0x39402000u | (HV_SCR0 << 5) | HV_SCR2); /* ldrb w15, [x12, #8] (COMMPAGE_TIMEBASE_TYPE) */
+            emit(c, 0x35000040u | HV_SCR2);                  /* cbnz w15, .+8 (skip type==0 trap) */
+            uint32_t trap_b0 = cur_pos(c);
+            emit(c, B_OP);
+            /* Dispatch type 1 vs 2 vs 3 without touching NZCV flags. */
+            emit(c, 0x37080080u | HV_SCR2);                  /* tbnz w15, #1, +16 (to type 2/3) */
+            emit(c, 0xd5033fdfu);                            /* isb */
+            emit(c, 0xd53be040u | (uint32_t)r);              /* mrs r, cntvct_el0 (type 1) */
+            emit(c, B_OP | 5u);                              /* b +20 (to L_add) */
+            emit(c, 0x36000060u | HV_SCR2);                  /* tbz w15, #0, +12 (to type 2) */
+            emit(c, 0xd53cfac0u | (uint32_t)r);              /* mrs r, S3_4_C15_C10_6 (type 3, A15-A20) */
+            emit(c, B_OP | 2u);                              /* b +8 (to L_add) */
+            emit(c, 0xd53be0c0u | (uint32_t)r);              /* mrs r, cntvctss_el0 (type 2) */
+            /* L_add: add commpage timebase offset and subtract guest cntvoff. */
             emit(c, LDR_X(HV_SCR0, HV_SCR0, 0));
             emit(c, ADD_LSL(r, r, HV_SCR0, 0));
             emit(c, LDR_X(HV_SCR0, HV_HOST_CPU, HV_CPU_CNTVOFF));
@@ -2110,19 +2134,8 @@ static int aot_translate_sysreg_inline(Compiler *c, uint32_t insn) {
             if (!is_el0_win1(c)) c->pin_win = 0;
             uint32_t join_w = cur_pos(c);
             uint32_t h_at = emit_cold_helper_stub(c, join_w, c->cur_pc, insn, HV_OP_MRS, 0u);
-            add_fixup(c, trap_b, 0, FIX_LOCAL_COLD, 0, h_at, 0);
-        } else {
-            int r = (rt == 31 || is_stolen(rt)) ? (int)HV_SCR2 : rt;
-            emit(c, 0xd5033fdfu); /* isb */
-            emit(c, 0xd53be040u | (uint32_t)r); /* mrs r, cntvct_el0 */
-            emit(c, LDR_X(HV_SCR0, HV_HOST_CPU, HV_CPU_COMMPAGE_TB));
-            emit(c, LDR_X(HV_SCR0, HV_SCR0, 0));
-            emit(c, ADD_LSL(r, r, HV_SCR0, 0));
-            emit(c, LDR_X(HV_SCR0, HV_HOST_CPU, HV_CPU_CNTVOFF));
-            emit(c, SUB_X(r, r, HV_SCR0));
-            if (rt != 31 && is_stolen(rt)) emit(c, STR_X(r, HV_HOST_CPU, slot_of(rt)));
-            if (rt < 31) c->win_ok_mask &= ~(1u << rt);
-            if (!is_el0_win1(c)) c->pin_win = 0;
+            if (trap_b1 != ~0u) add_fixup(c, trap_b1, 0, FIX_LOCAL_COLD, 0, h_at, 0);
+            add_fixup(c, trap_b0, 0, FIX_LOCAL_COLD, 0, h_at, 0);
         }
         return 1;
     default: return 0;

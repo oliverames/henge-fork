@@ -287,7 +287,7 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
     }
     if (!use_jit) setenv("HV_IPHONE_RULES", "1", 1);
     if (aot_ready) {
-        if (!getenv("HV_EL0_WINDOW")) setenv("HV_EL0_WINDOW", "34", 1);
+        if (!getenv("HV_EL0_WINDOW")) setenv("HV_EL0_WINDOW", "8", 1);
         if (!getenv("HV_SHARED_KEEP")) setenv("HV_SHARED_KEEP", "1", 1);
     }
     if (!getenv("HV_NO_DT_FIXUP")) setenv("HV_NO_DT_FIXUP", "1", 1);
@@ -318,6 +318,7 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
             fprintf(stderr, "henge: resume failed: %s\n", err);
             return failed_start();
         }
+        hv_vm_link_flap();
     }
     if (getenv("HV_STATS")) hv_vm_machine()->stats_interval = atoi(getenv("HV_STATS"));
     return started(err, errlen);
