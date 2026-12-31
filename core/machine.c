@@ -192,6 +192,7 @@ static int init_rest(HvMachine *m) {
     /* HV_JIT_SEGMENTS: the code cache is a ring of this many segments (default 8; 1: no ring, a full region drops
        everything). The boot of macOS 27 on a phone fills 1.5 GB in about three minutes and kept doing so: dropping
        it all meant translating the whole working set again each time. */
+    m->jit.limit = hv_knob[HV_K_JITCAP] > 0 ? ((size_t)hv_knob[HV_K_JITCAP] << 20) / sizeof(uint32_t) : 0;
     hv_jit_ring(&m->jit, hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : 8);
     if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa) return -1;
     /* Per-CPU IJC, ucode, cid_chunks, and TLB stashes are allocated lazily in hv_cpu_reset_index so unused

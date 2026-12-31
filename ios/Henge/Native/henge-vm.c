@@ -286,6 +286,11 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
         return failed_start();
     }
     if (!use_jit) setenv("HV_IPHONE_RULES", "1", 1);
+    if (aot_ready) {
+        if (!getenv("HV_EL0_WINDOW")) setenv("HV_EL0_WINDOW", "34", 1);
+        if (!getenv("HV_SHARED_KEEP")) setenv("HV_SHARED_KEEP", "1", 1);
+    }
+    if (!getenv("HV_NO_DT_FIXUP")) setenv("HV_NO_DT_FIXUP", "1", 1);
     HvVmConfig c = {.rom = rom, .disk = disk, .aux = aux, .ecid = ecid, .seed = seed, .ram_mb = ram_mb, .ncpus = cpus, .log = 1,
                     .account_compat = account_compat,
                     .soc_name = identity_soc[0] ? identity_soc : NULL,
