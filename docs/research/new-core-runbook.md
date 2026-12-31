@@ -88,7 +88,7 @@ AOT_LIST=$(ls ~/Claude/henge-mac-work/aot-win1-x28/*.dylib | paste -sd: -)
 
 `~/Claude/henge-mac-work` is gone. **The commands above need its files re-created first:**
 
-1. Clone the macOS VM, harden and settle it, and save a new golden snapshot (`docs/new-engine-setup.md`, steps 2 and 3).
+1. Install macOS 27.2 (`26B123`) in a new VM and set it up with SSH; the 2026-11-13 backup is gone too. Harden and settle an APFS clone of it, and save a new golden snapshot (`docs/new-engine-setup.md`, steps 2 and 3).
 2. Capture the hot code pages again (step 4), then rebuild the Mac bundles and iOS frameworks (step 5). The new snapshot has its own kernel and shared-cache slides, so work out `SC_SHIFT` and `KERN_SHIFT` again instead of reusing the numbers above.
 3. Until then, Chickadee's `golden5` snapshot still resumes, but no signed frameworks can be built for it.
 
@@ -101,7 +101,7 @@ The small files that nothing can regenerate are in `engine-records-2026-12-31/`,
 - **Zero-JIT Constraint:** **No pairing, no VPN, no debugger, no JIT region.** Every instruction executed on the phone is either **code-signed AOT ARM64 code** (compiled offline on MacBook Pro and embedded as signed frameworks/dylibs) or a **fast interpreter** for unknown/ephemeral code (or captured/pre-translated code).
 - **Performance Bar:** MacBook Neo-level performance (~48–50 Speedometer 3.0, crisp native-feeling desktop, sustained Hot and charging for hours).
 - **Fixed Rules:**
-  1. **Never** write to, move, or boot from `backups/2026-11-13-macos-27.2-post-onboarding-ssh-tailscale`. Always work on APFS `cp -c` clones under `~/Claude/henge-mac-work/`.
+  1. **Never** write to or boot from your clean VM copy. Always work on APFS `cp -c` clones in a separate work folder.
   2. **Never** push Oliver's data, credentials, disk images, snapshots, or Apple's code/AOT translations to GitHub, CI, or any outside service. Only source code/tools/docs we write go to `oliverames/henge-fork`.
   3. **Phone rule:** Hands off Chickadee until Oliver says `"phone is free"`.
   4. **Mac rule:** Never run GPU/Metal random-input fuzz tests (`test_graphics_bounds` / fuzzers) on Oliver's Macs.
