@@ -202,6 +202,7 @@ typedef struct Compiler {
     int el0_has_multi_hash;
     int no_el0_cross_page;
     int pic_mode;     /* --pic: ASLR-independent code keyed by (content_hash64, flags) */
+    int64_t va_shift; /* --va-shift: signed byte shift applied to every manifest/input guest VA */
     uint64_t *multi_vas;
     uint32_t nmulti_vas, cap_multi_vas;
     uint32_t hle_hooks;
@@ -2789,7 +2790,7 @@ static void load_manifest(Compiler *c, const char *manifest_path) {
         char va_s[64], fl_s[64], bin_s[512], off_s[64] = "0", len_s[64] = "0";
         int n = sscanf(p, "%63s %63s %511s %63s %63s", va_s, fl_s, bin_s, off_s, len_s);
         if (n < 3) continue;
-        uint64_t va = strtoull(va_s, NULL, 0);
+        uint64_t va = (uint64_t)((int64_t)strtoull(va_s, NULL, 0) + c->va_shift);
         uint32_t fl = parse_flags(fl_s);
         uint64_t off = strtoull(off_s, NULL, 0);
         uint64_t len = strtoull(len_s, NULL, 0);
@@ -2906,6 +2907,8 @@ int main(int argc, char **argv) {
             c.no_el0_cross_page = 1;
         } else if (!strcmp(argv[i], "--multi-hash-file") && i + 1 < argc) {
             load_multi_hash_file(&c, argv[++i]);
+        } else if (!strcmp(argv[i], "--va-shift") && i + 1 < argc) {
+            c.va_shift = strtoll(argv[++i], NULL, 0);
         } else if (!strcmp(argv[i], "--pic")) {
             c.pic_mode = 1;
             c.no_el0_cross_page = 1;
@@ -2918,6 +2921,10 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (c.va_shift) {
+        for (uint32_t i = 0; i < c.nhle_rules; i++)
+            if (c.hle_rules[i].va_hint) c.hle_rules[i].va_hint = (uint64_t)((int64_t)c.hle_rules[i].va_hint + c.va_shift);
+    }
     if (manifest) load_manifest(&c, manifest);
     for (int i = 0; i < nsegs; i++)
         add_segment_pages(&c, segs[i].path, segs[i].va, segs[i].flags, 0, 0, segs[i].pages);
