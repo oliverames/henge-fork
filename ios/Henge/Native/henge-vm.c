@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "dispatch.h"
+#include "aot.h"
 #include "henge-ios-jit.h"
 #include "net_slirp.h"
 #include "dns_proxy.h"
@@ -22,7 +23,11 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <inttypes.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <mach-o/dyld.h>
+#include <signal.h>
 #include <unistd.h>
 
 HENGE_EXPORT HengeDualMapping *henge_ios_jit_get_mapping(void);
@@ -638,5 +643,241 @@ uint64_t henge_largest_mapping_mb(void) {
             return mb;
         }
     }
+    return 0;
+}
+
+static uint64_t phone_phys_footprint_kb(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    return (uint64_t)(info.phys_footprint / 1024ull);
+}
+
+static double phone_now_ms(void) {
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom / 1e6;
+}
+
+static void phone_check_one_fw(FILE *out, const char *label, const char *bin_path) {
+    uint64_t rss0 = phone_phys_footprint_kb();
+    size_t avail0 = henge_available_memory();
+    double t0 = phone_now_ms();
+    HvAotRuntime rt;
+    hv_aot_init(&rt);
+    int midx = hv_aot_load_dylib(&rt, bin_path);
+    double t_load = phone_now_ms() - t0;
+    if (midx < 0) {
+        fprintf(out, "[CHECK1 %s] FAIL: hv_aot_load_dylib(%s) failed (%.2f ms)\n", label, bin_path, t_load);
+        return;
+    }
+    uint64_t rss1 = phone_phys_footprint_kb();
+    const HvAotModule *mod = rt.modules[0];
+    vm_address_t region = (vm_address_t)(uintptr_t)mod->text_base;
+    vm_size_t rsize = 0;
+    vm_region_basic_info_data_64_t vinfo;
+    mach_msg_type_number_t vcount = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t kr = vm_region_64(mach_task_self(), &region, &rsize, VM_REGION_BASIC_INFO_64,
+                                    (vm_region_info_t)&vinfo, &vcount, &obj);
+    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+    int rx_ok = (kr == KERN_SUCCESS && vinfo.protection == (VM_PROT_READ | VM_PROT_EXECUTE));
+
+    HvMachine *m = calloc(1, sizeof *m);
+    HvCpu *cpu = calloc(1, sizeof *cpu);
+    uint32_t *code = aligned_alloc(HV_AOT_PAGE_SIZE, HV_AOT_PAGE_SIZE);
+    uint8_t *stack = aligned_alloc(HV_AOT_PAGE_SIZE, 32768u);
+    if (!m || !cpu || !code || !stack) {
+        fprintf(out, "[CHECK1 %s] FAIL: OOM\n", label);
+        free(m); free(cpu); free(code); free(stack);
+        hv_aot_free(&rt);
+        return;
+    }
+    for (uint32_t i = 0; i < HV_AOT_PAGE_INSNS; i++) code[i] = 0xd503201fu;
+    code[0]  = 0xa9bf7bfdu; code[1] = 0xd2800000u; code[2] = 0xd284e201u; code[3] = 0xd280190cu;
+    code[4]  = 0x8b0c0000u; code[5] = 0xf1000421u; code[6] = 0x54ffffc1u; code[7] = 0xf90003e0u;
+    code[8]  = 0xf94003e2u; code[9] = 0xa8c17bfdu; code[10] = 0xd65f03c0u;
+    memset(stack, 0, 32768u);
+    hv_aot_machine_init_no_jit(m);
+    hv_machine_add_ram(m, 0x100000000ull, HV_AOT_PAGE_SIZE, code, 0);
+    hv_machine_add_ram(m, 0x200000000ull, 32768u, stack, 0);
+    hv_cpu_reset(cpu, m);
+    cpu->cpacr_el1 = 3u << 20;
+    cpu->el = 0; cpu->spsel = 0;
+    cpu->sp = 0x200000000ull + 16384u;
+    cpu->x[30] = 0x100003ff0ull;
+    cpu->pc = 0x100000000ull;
+    m->stop_pc = 0x100003ff0ull;
+
+    double te0 = phone_now_ms();
+    int rc = hv_aot_run(&rt, cpu);
+    double t_exec = phone_now_ms() - te0;
+    int exec_ok = (rc == HV_EXIT_HALT && cpu->x[0] == 2000000ull && cpu->x[2] == 2000000ull &&
+                   cpu->sp == 0x200000000ull + 16384u);
+
+    /* Touch 256 pages across __TEXT if large to verify pages actually fault in as R-X without SIGKILL. */
+    int touch_ok = 1;
+    uint32_t touch_xor = 0;
+    if (mod->text_size > (1u << 20)) {
+        const uint32_t *tp = (const uint32_t *)mod->text_base;
+        size_t stride = (mod->text_size / 4u) / 256u;
+        if (stride < 1) stride = 1;
+        for (size_t k = 0; k < 256; k++) touch_xor ^= tp[k * stride];
+    }
+
+    code[1] ^= 1u;
+    hv_invalidate_code(m, 0x100000000ull);
+    hv_aot_invalidate_page(&rt, m, 0x100000000ull);
+    void *rejected = hv_aot_lookup(&rt, m, 0x100000000ull, 0x100000000ull, 0);
+    int smc_ok = (rejected == NULL && rt.stats.hash_mismatches >= 1u);
+
+    uint64_t rss2 = phone_phys_footprint_kb();
+    size_t avail2 = henge_available_memory();
+    int pass = rx_ok && exec_ok && smc_ok && touch_ok && (m->jit.base == NULL && m->jit.capacity == 0);
+    fprintf(out,
+            "[CHECK1 %s] %s | text=%.2f MB prot=0x%x | dlopen=%.2f ms exec=%.3f ms | jit=%p | "
+            "x0=%" PRIu64 " smc=%s touch_xor=0x%x | rss_kb: pre=%" PRIu64 " load=%" PRIu64 " exec=%" PRIu64
+            " (delta=+%lld KB) | avail_mb: %zu -> %zu\n",
+            label, pass ? "PASS" : "FAIL", (double)mod->text_size / (1024.0 * 1024.0),
+            (unsigned)vinfo.protection, t_load, t_exec, (void *)m->jit.base,
+            cpu->x[0], smc_ok ? "ok" : "FAIL", touch_xor,
+            rss0, rss1, rss2, (long long)rss2 - (long long)rss0,
+            avail0 >> 20, avail2 >> 20);
+    hv_aot_machine_free_no_jit(m);
+    free(m); free(cpu); free(code); free(stack);
+    hv_aot_free(&rt);
+}
+
+static volatile uint8_t *g_sig_dst;
+static uint8_t *g_sig_src;
+static uint32_t g_sig_batch_pages;
+static uint64_t g_sig_count;
+static void phone_sigbus_handler(int sig, siginfo_t *si, void *uc) {
+    (void)sig; (void)uc;
+    uintptr_t fa = (uintptr_t)si->si_addr & ~(uintptr_t)16383u;
+    size_t off = fa - (uintptr_t)g_sig_dst;
+    vm_address_t dst = (vm_address_t)fa;
+    vm_prot_t cur = 0, max = 0;
+    size_t len = (size_t)g_sig_batch_pages * 16384u;
+    kern_return_t kr = vm_remap(mach_task_self(), &dst, len, 0,
+                                VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                                mach_task_self(), (vm_address_t)((uintptr_t)g_sig_src + off),
+                                FALSE, &cur, &max, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS) _exit(99);
+    g_sig_count++;
+}
+
+int henge_phone_check(const char *report_path) {
+    FILE *out = report_path ? fopen(report_path, "w") : NULL;
+    if (!out) out = stderr;
+    fprintf(out, "=== HENGE CHICKADEE ZERO-JIT PHONE CHECKS ===\n");
+    fprintf(out, "avail_mem_launch=%zu MB, phys_footprint_launch=%" PRIu64 " KB\n",
+            henge_available_memory() >> 20, phone_phys_footprint_kb());
+
+    /* CHECK 1: Signed AOT frameworks (Small 81 KB + Real-Scale 200 MB) with ZERO debugger / ZERO JIT. */
+    char exe[1024];
+    uint32_t sz = sizeof exe;
+    if (_NSGetExecutablePath(exe, &sz) == 0) {
+        char *slash = strrchr(exe, '/');
+        if (slash) *slash = '\0';
+        char p_small[1400], p_big[1400];
+        snprintf(p_small, sizeof p_small, "%s/Frameworks/HengeAOTSpikeSmall.framework/HengeAOTSpikeSmall", exe);
+        snprintf(p_big, sizeof p_big, "%s/Frameworks/HengeAOTSpike.framework/HengeAOTSpike", exe);
+        phone_check_one_fw(out, "small", p_small);
+        phone_check_one_fw(out, "200MB", p_big);
+    }
+    fflush(out);
+
+    /* CHECK 2: Zero-JIT High-VA budget WITHOUT 1.5 GB JIT RW view (release holds + map 8 GB RAM + probe). */
+    henge_ios_release_high_hold();
+    task_vm_info_data_t vi;
+    mach_msg_type_number_t vn = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &vn) == KERN_SUCCESS) {
+        fprintf(out, "[CHECK2 VA] task min=%#llx max=%#llx span=%.1f GB\n",
+                (unsigned long long)vi.min_address, (unsigned long long)vi.max_address,
+                (double)(vi.max_address - vi.min_address) / 1073741824.0);
+    }
+    void *ram8g = mmap(NULL, 8ull << 30, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    fprintf(out, "[CHECK2 VA] 8 GB guest RAM mmap=%p\n", ram8g);
+    void *slabs[64];
+    size_t slab_sz[64];
+    int nslabs = 0;
+    uint64_t total_va_gb = 0;
+    static const uint64_t try_gb[] = {32, 24, 16, 12, 8, 4, 2, 1};
+    for (size_t ti = 0; ti < sizeof(try_gb)/sizeof(try_gb[0]) && nslabs < 64; ti++) {
+        size_t bytes = (size_t)try_gb[ti] << 30;
+        while (nslabs < 64) {
+            void *p = mmap(NULL, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+            if (p == MAP_FAILED) break;
+            slabs[nslabs] = p;
+            slab_sz[nslabs] = bytes;
+            nslabs++;
+            total_va_gb += try_gb[ti];
+            fprintf(out, "  slab[%d]: %llu GB at %p..%#llx\n", nslabs - 1,
+                    (unsigned long long)try_gb[ti], p, (unsigned long long)((uintptr_t)p + bytes));
+        }
+    }
+    fprintf(out, "[CHECK2 VA] total reservable VA alongside 8 GB RAM (0 GB JIT): %llu GB across %d slabs\n",
+            (unsigned long long)total_va_gb, nslabs);
+    for (int i = 0; i < nslabs; i++) munmap(slabs[i], slab_sz[i]);
+    if (ram8g != MAP_FAILED) munmap(ram8g, 8ull << 30);
+    fflush(out);
+
+    /* CHECK 3: A20 Pro vm_remap / mprotect / SIGBUS batch latency (1, 4, 16, 32, 64 x 16 KB pages). */
+    const size_t NPG = 1024; /* 16 MB */
+    const size_t BYTES = NPG * 16384u;
+    uint8_t *src = mmap(NULL, BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    uint8_t *dst = mmap(NULL, BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (src != MAP_FAILED && dst != MAP_FAILED) {
+        memset(src, 0x5a, BYTES);
+        static const uint32_t batches[] = {1, 4, 16, 32, 64};
+        for (size_t bi = 0; bi < sizeof(batches)/sizeof(batches[0]); bi++) {
+            uint32_t b = batches[bi];
+            size_t len = (size_t)b * 16384u;
+            uint32_t ncalls = (uint32_t)(NPG / b);
+            mprotect(dst, BYTES, PROT_NONE);
+            double t0 = phone_now_ms();
+            for (uint32_t i = 0; i < ncalls; i++) {
+                vm_address_t d = (vm_address_t)((uintptr_t)dst + (size_t)i * len);
+                vm_prot_t cur = 0, max = 0;
+                vm_remap(mach_task_self(), &d, len, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                         mach_task_self(), (vm_address_t)((uintptr_t)src + (size_t)i * len),
+                         FALSE, &cur, &max, VM_INHERIT_NONE);
+            }
+            double dt_rw = (phone_now_ms() - t0) * 1000.0; /* us */
+            double t1 = phone_now_ms();
+            for (uint32_t i = 0; i < ncalls; i++)
+                mprotect(dst + (size_t)i * len, len, PROT_READ);
+            double dt_ro = (phone_now_ms() - t1) * 1000.0;
+            double t2 = phone_now_ms();
+            mprotect(dst, BYTES, PROT_NONE);
+            double dt_drop = (phone_now_ms() - t2) * 1000.0;
+
+            /* Full SIGBUS -> handler -> vm_remap -> retry round-trip! */
+            struct sigaction sa = {0}, old_bus = {0}, old_segv = {0};
+            sa.sa_sigaction = phone_sigbus_handler;
+            sa.sa_flags = SA_SIGINFO;
+            sigaction(SIGBUS, &sa, &old_bus);
+            sigaction(SIGSEGV, &sa, &old_segv);
+            g_sig_dst = dst; g_sig_src = src; g_sig_batch_pages = b; g_sig_count = 0;
+            double t3 = phone_now_ms();
+            volatile uint8_t sum = 0;
+            for (uint32_t i = 0; i < ncalls; i++) sum += dst[(size_t)i * len];
+            double dt_sig = (phone_now_ms() - t3) * 1000.0;
+            sigaction(SIGBUS, &old_bus, NULL);
+            sigaction(SIGSEGV, &old_segv, NULL);
+            (void)sum;
+            fprintf(out,
+                    "[CHECK3 batch=%2u pg (%4u KB)] vm_remap=%.2f us/call (%.2f us/pg) | mprotect_RO=%.2f us/call | "
+                    "SIGBUS+remap=%.2f us/fault (%.2f us/pg, faults=%" PRIu64 ") | drop_16MB=%.1f us\n",
+                    b, b * 16u, dt_rw / ncalls, dt_rw / NPG, dt_ro / ncalls,
+                    dt_sig / ncalls, dt_sig / NPG, g_sig_count, dt_drop);
+        }
+        munmap(dst, BYTES);
+        munmap(src, BYTES);
+    }
+    fprintf(out, "=== PHONE CHECKS COMPLETE ===\n");
+    fflush(out);
+    if (out != stderr) fclose(out);
     return 0;
 }

@@ -113,8 +113,24 @@
     - **Speedometer 3.0: `3.68 ± 0.30`** (`171 s`, steady-state iterations 2–9: `[3.77, 3.83, 3.85, 4.01, 3.76, 4.22, 3.40, 3.93]`, **peak `4.22`**) vs **Reference JIT (JSC JIT OFF) `2.89 ± 0.12`** (**`+27.3%` mean, `+46.0%` peak!**) and **Zero-JIT `swtlb` `2.34 ± 0.12`** (**`+57.3%`!**).
     - **Sync / Async:** **`Sync = 5,618.0 ms (70.4%)`** vs Reference JIT **`8,462.2 ms`** (**`1.51×` faster Sync execution with zero JIT!**); `Async = 2,366.5 ms (29.6%)`.
     - `TodoMVC-jQuery 1,177.9 ms` (vs `1,955.6 ms` `swtlb` = `1.66×`), `TodoMVC-React-Redux 761.4 ms` (vs `1,454.6 ms` = `1.91×`), `React-Stockcharts-SVG 748.1 ms` (vs `1,405.0 ms` = `1.88×`).
+- **2026-12-30 21:25–22:50:** **MILESTONE — Zero-JIT `win1` Hits `3.88` (0% `NO_ENTRY`, 0% Interp) & Boost Mode Beats Reference JIT (`6.18`, Peak `7.62`, `90–93%` Signed AOT)!**
+  - Eliminated EL0 `win1` `HV_AOT_NO_ENTRY` (`46.3% -> 0.0%`), added `-mgeneral-regs-only` on `core/aot.c`, packed-slide `--pic` inline IJC + dual-salt `ijc_shared_salt` probing, PVG Display Fix #3 (`MTLPurgeableStateVolatile`), and Boost mode AOT<->JIT interop (`2b44924`, `4e54754`, `de77b82`).
+  - **Paired 3-Way Mac Comparison (4 vCPUs, 8 GB RAM, `--no-pvg`, `golden.snap`, host `sp3_proxy.py`):**
+    - **Tap and go (Zero-JIT, `win1` v5, Safari JSC JIT OFF):** **`3.88 ± 0.24`** (`149 s`, ss `4.02`, peak `4.21`, Sync `5,633 / 1,753 ms`, `PRE_COPY_320MB 19.30 ms`, `99.9% AOT / 0.0% JIT / 0.1% interp`).
+    - **Boost (`win1` AOT + JIT for JSC/unknown, Safari JSC JIT ON):** **`6.18 ± 0.92`** (`115 s`, last 4 avg **`7.20`**, peak **`7.62`**, Sync `2,779 / 1,448 ms`, `PRE_COPY_320MB 18.18 ms`, **`89.2–92.9% AOT / 7.1–10.8% JIT / 0.0% interp`**, `shared-IJC 643–958K/s`, only `4` evictions / `74 ms` total!).
+    - **Reference JIT (`win0`, Safari JSC JIT ON):** **`5.80 ± 0.75`** (`96 s`, Sync `2,737 / 1,456 ms`, `PRE_SPAWN_50 8.84 ms`, `PRE_COPY_320MB 41.50 ms`, `100% JIT`).
+    - **Reference JIT (`win1=34`, Safari JSC JIT ON):** **`6.47 ± 1.08`** (`107 s`, peak `7.96`, `37` evictions / `1,007 ms`, `100% JIT`).
+  - **15s 1,000 Hz `sample` X-Ray Profile of Tap and go (`21,953` active samples across 4 vCPUs):**
+    - `aot_sc_win1_*` **`53.8%`** (`HOT 73.7%`, `COLD 26.3%` — COLD = `47.5–53.1%` cross-page IJC + `12%` `exit_req` + `32–46%` `cold_swtlb`; HOT = `24%` scratch ALU + `22%` `[x14]` loads led by stolen `x13` `7.3%`, `x12` `3.9%`, `exit_req` `3.4%`, redundant `win_base` `2.4%`!),
+    - `SIGBUS Window + vm_map/mmap/mprotect` **`16.3%`** (`11–23K/s` faults at only `2.1–2.4 pg/fault` + `110/s` `fffffe0020427a54` local `TLBI VMALLE1` wiping `win1`),
+    - `aot_kern_v5` (EL1 `swtlb`) **`14.6%`** (led by `0xfffffe002234c000` SIMD zero-page scan + `0xfffffe0022344000` syscall/exception trap frame saves),
+    - `AOT dispatch/IJC` **`5.0%`**, `SlowMem/TLB` **`4.9%`**, `Helper/Sysreg/Switch` **`2.8%`**, `Other` **`1.6%`**, `HLE` **`0.6%`**, `PIC` **`0.5%`**, `Interpreter` **`0.0%`** (4 samples!).
 - **Next (in order):**
-  1. Fix **`win1`'s `HV_AOT_NO_ENTRY` misses** (`interp_time` jumped `0.1% -> 11–15%` in `win1` because `insn_clean[i]` was cleared whenever `pin_win == 1`!) — eliminating that `12–15%` interpreter fallback should push Zero-JIT past **`4.3+`** immediately!
-  2. Add **Swing 1 `win2` (`[448–512 GB)` Gigacage/heap hardware window)** inside `win1`'s cold path so JS/DOM object accesses stop taking 12-word `cold_swtlb` + `140K/s` refills!
-  3. Investigate `fffffe0020427a54` (`126–226/s` local `TLBI VMALLE1`) and `SPAWN_50` (`34 ms` in `win1` vs `9.8 ms` in `swtlb`).
-  4. Land Display 1440p/4K Fix #3 (`op == 0x3f` `MTLPurgeableStateVolatile`) & Fix #2 (cursor overlay `CALayer`), and verify iOS arm64 Xcode build.
+  1. Run Chickadee Priority Phone Checks #1–#5 (`signed AOT small + 200 MB with zero debugger`, `Zero-JIT VA budget`, `A20 Pro vm_remap/SIGBUS batch latency`, `8 GB snapshot save/resume`, `settled Hot 3-way Chickadee comparison`).
+  2. Shared speed-ups lifting BOTH Tap and go AND Boost:
+     - Permanently pin `x13 = cpu->win_base` in EL0 `win1` + drop `exit_req` on forward cross-page `B`/`BL`.
+     - Validate-once + direct cross-page `B`/`BL` for single-hash shared-cache pages sorted by VA (kills `50%` of COLD!).
+     - Fix `110/s` `fffffe0020427a54` local `TLBI VMALLE1` fallthrough + expand `win1` L3 neighbor prefault (`4 -> 32` pages) + shared RO `swin` for `[6–14 GB)` (slashes `16.3%` SIGBUS and fixes `SPAWN_50` `25 ms -> <9 ms`!).
+     - Attack EL1 (`14.6%`): verified XNU `page_is_zero`/`bzero`/`bcopy` HLE + EL1 `kwin`.
+     - Attack JSC LLInt (`0x1a4d14000` / `0x1a7010000` = `28%` of Tap-and-go): direct host jump table for LLInt bytecode dispatch + register caching for stolen `x12`/`x13`.
+     - System-scale correctness soak test + Display Fix #2 (cursor overlay `CALayer`) + Boost/Tap-and-go UI switch & automatic Safari JSC JIT setting.

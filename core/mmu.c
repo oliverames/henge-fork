@@ -3232,12 +3232,12 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
             if (asid >= 0 && now != ~0ull) {
                 uint64_t since_switch = now - cpu->ttbr0_changed_at;
                 int late = 0;
-                if (since_switch >= 480 && since_switch < 12000) {
+                if (since_switch >= 4800 && since_switch < 48000) {
                     for (int i = 0; i < 16; i++)
                         if (__atomic_load_n(&m->switch_flush_pc[i], __ATOMIC_RELAXED) == info->pc) late = 1;
                 }
-                if (since_switch < 480 || late) {
-                    if (since_switch < 480) {
+                if (since_switch < 4800 || late) {
+                    if (since_switch < 4800) {
                         int known = 0;
                         for (int i = 0; i < 16 && !known; i++) {
                             uint64_t have = __atomic_load_n(&m->switch_flush_pc[i], __ATOMIC_RELAXED), zero = 0;

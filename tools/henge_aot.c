@@ -176,13 +176,16 @@ typedef struct AotPage {
     uint32_t global_cold_word;
     uint32_t island_idx;
     uint32_t ijc_stub_at;
+    uint32_t ijc_stub_nocheck_at;
     uint8_t has_ijc_stub;
+    uint8_t is_multi_hash;
 } AotPage;
 
 typedef struct PageHashSlot {
     uint64_t page_va;
     uint32_t flags;
     uint32_t page_idx; /* 1-based, 0 = empty */
+    uint8_t multi_hash;
 } PageHashSlot;
 
 typedef struct Compiler {
@@ -199,6 +202,8 @@ typedef struct Compiler {
     int el0_has_multi_hash;
     int no_el0_cross_page;
     int pic_mode;     /* --pic: ASLR-independent code keyed by (content_hash64, flags) */
+    uint64_t *multi_vas;
+    uint32_t nmulti_vas, cap_multi_vas;
     uint32_t hle_hooks;
     struct {
         uint64_t va_hint; /* 0 = scan all insns, else check only at va_hint */
@@ -228,6 +233,17 @@ static uint32_t page_key_hash(uint64_t page_va, uint32_t flags) {
     return (uint32_t)(h ^ (h >> 32));
 }
 
+static int is_external_multi_va(const Compiler *c, uint64_t pva) {
+    if (!c->nmulti_vas) return 0;
+    uint32_t lo = 0, hi = c->nmulti_vas;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (c->multi_vas[mid] < pva) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo < c->nmulti_vas && c->multi_vas[lo] == pva;
+}
+
 static void build_page_index(Compiler *c) {
     uint32_t cap = 64u;
     while (cap < c->npages * 2u) cap <<= 1;
@@ -236,18 +252,24 @@ static void build_page_index(Compiler *c) {
     c->pht_cap = cap;
     uint32_t mask = cap - 1u;
     for (uint32_t i = 0; i < c->npages; i++) {
+        int ext_multi = !(c->pages[i].flags & HV_BLOCK_EL1) && is_external_multi_va(c, c->pages[i].guest_va);
+        if (ext_multi) c->pages[i].is_multi_hash = 1;
         uint32_t slot = page_key_hash(c->pages[i].guest_va, c->pages[i].flags) & mask;
         while (c->pht[slot].page_idx) {
             if (c->pht[slot].page_va == c->pages[i].guest_va &&
                 c->pht[slot].flags == c->pages[i].flags &&
                 !(c->pages[i].flags & HV_BLOCK_EL1)) {
                 c->el0_has_multi_hash = 1;
+                c->pht[slot].multi_hash = 1;
+                c->pages[c->pht[slot].page_idx - 1u].is_multi_hash = 1;
+                c->pages[i].is_multi_hash = 1;
             }
             slot = (slot + 1u) & mask;
         }
         c->pht[slot].page_va = c->pages[i].guest_va;
         c->pht[slot].flags = c->pages[i].flags;
         c->pht[slot].page_idx = i + 1u;
+        c->pht[slot].multi_hash = c->pages[i].is_multi_hash;
     }
 }
 
@@ -263,9 +285,12 @@ static int find_target_in_module(const Compiler *c, uint64_t target_va, uint32_t
         if (out_idx) *out_idx = idx;
         return 1;
     }
-    /* In mixed-ABI EL0 shards (e.g. arm64 + arm64e shared caches at the same VAs) or ASLR --pic shards
-       (where independently slid binaries can share capture-time VAs), never hard-wire cross-page branches. */
-    if (c->pic_mode || (!(flags & HV_BLOCK_EL1) && (c->no_el0_cross_page || c->el0_has_multi_hash)))
+    /* In ASLR --pic shards or explicit --no-el0-cross-page mode, never hard-wire cross-page branches.
+       Otherwise, allow safe direct cross-page branches between unique-hash EL0 shared-cache pages
+       (if either source or target is multi-hash arm64/arm64e, route through IJC instead!). */
+    if (c->pic_mode || (!(flags & HV_BLOCK_EL1) && c->no_el0_cross_page))
+        return 0;
+    if (!(flags & HV_BLOCK_EL1) && c->cur && c->cur->is_multi_hash)
         return 0;
     uint32_t mask = c->pht_cap - 1u;
     uint32_t slot = page_key_hash(pva, flags) & mask;
@@ -273,7 +298,9 @@ static int find_target_in_module(const Compiler *c, uint64_t target_va, uint32_t
         const PageHashSlot *s = &c->pht[slot];
         if (!s->page_idx) return 0;
         if (s->page_va == pva && s->flags == flags) {
+            if (!(flags & HV_BLOCK_EL1) && s->multi_hash) return 0;
             uint32_t pi = s->page_idx - 1u;
+            if (!(flags & HV_BLOCK_EL1) && c->pages[pi].is_multi_hash) return 0;
             if (idx >= c->pages[pi].ninsns) return 0;
             if (out_page) *out_page = pi;
             if (out_idx) *out_idx = idx;
@@ -439,8 +466,14 @@ static void emit_const_to(Compiler *c, int rd, uint64_t val) {
     emit(c, STR_X(HV_SCR0, HV_HOST_CPU, slot_of(rd)));
 }
 
+static inline int is_el0_win1(const Compiler *c) {
+    return c->mem_mode == HV_AOT_MEM_WIN1 && c->cur && !(c->cur->flags & HV_BLOCK_EL1);
+}
+
 static void reset_win_state(Compiler *c) {
-    c->pin_win = 0;
+    /* In EL0 win1 mode, x13 is permanently pinned to cpu->win_base across every external entry
+       and intra-page branch target, eliminating 100% of per-basic-block win_base reloads! */
+    c->pin_win = is_el0_win1(c) ? 1 : 0;
     c->win_ok_mask = 0;
     c->last_pin_sm = -1;
 }
@@ -476,30 +509,36 @@ static uint32_t emit_cold_exit_stub(Compiler *c, uint64_t target) {
 
 static void emit_ijc_dispatch(Compiler *c, int check_exit_req);
 
-/* Emit a branch (from cold buffer) to this page's single shared IJC dispatch stub. */
-static void emit_cold_branch_to_page_ijc(Compiler *c) {
+/* Emit a branch (from cold buffer) to this page's single shared IJC dispatch stub.
+   When check_exit_req == 0 (forward cross-page B/BL), enters just past the 3-word exit_req check. */
+static void emit_cold_branch_to_page_ijc_ex(Compiler *c, int check_exit_req) {
     AotPage *p = c->cur;
     if (!p->has_ijc_stub) {
-        uint32_t b_over = cur_pos(c);
-        emit(c, B_OP); /* jump over stub if needed? No, fall directly into stub! */
-        p->cold.len = b_over;
         p->has_ijc_stub = 1;
+        if (!check_exit_req) {
+            uint32_t b_skip = cur_pos(c);
+            emit(c, B_OP);
+            p->ijc_stub_at = cur_pos(c);
+            emit_ijc_dispatch(c, 1);
+            patch_branch_word(&cur_buf(c)->data[b_skip], (int64_t)p->ijc_stub_nocheck_at - (int64_t)b_skip);
+            return;
+        }
         p->ijc_stub_at = cur_pos(c);
         emit_ijc_dispatch(c, 1);
         return;
     }
     uint32_t b_at = cur_pos(c);
     emit(c, B_OP);
-    add_fixup(c, b_at, 1, FIX_LOCAL_COLD, 0, p->ijc_stub_at, 0);
+    add_fixup(c, b_at, 1, FIX_LOCAL_COLD, 0, check_exit_req ? p->ijc_stub_at : p->ijc_stub_nocheck_at, 0);
 }
 
 /* Emit a cold external dispatch stub: load target into x15 and jump to this page's shared IJC stub. */
-static uint32_t emit_cold_dispatch_stub(Compiler *c, uint64_t target) {
+static uint32_t emit_cold_dispatch_stub_ex(Compiler *c, uint64_t target, int check_exit_req) {
     int prev = c->in_cold;
     c->in_cold = 1;
     uint32_t at = cur_pos(c);
     emit_va_imm64(c, HV_SCR2, target);
-    emit_cold_branch_to_page_ijc(c);
+    emit_cold_branch_to_page_ijc_ex(c, check_exit_req);
     c->in_cold = prev;
     return at;
 }
@@ -579,6 +618,8 @@ static void emit_ijc_dispatch(Compiler *c, int check_exit_req) {
             add_fixup(c, cbnz_exit, 0, FIX_LOCAL_COLD, 0, ex_at, 0);
         }
     }
+    if (c->in_cold && c->cur && c->cur->has_ijc_stub && c->cur->ijc_stub_nocheck_at == 0)
+        c->cur->ijc_stub_nocheck_at = cur_pos(c);
 
     /* Primary 2-way IJC probe in HvCpu using x15 = target VA. */
     emit(c, LDR_X(HV_SCR0, HV_HOST_CPU, salt_off));
@@ -708,10 +749,14 @@ static void aot_translate_copy(Compiler *c, uint32_t insn) {
         if (c->pin_win && n <= 2) avail_used |= (1u << HV_SCR1);
         uint8_t spill_regs[4];
         int nspill = 0;
+        int clobbered_x13 = 0;
         for (int k = 0; k < n; k++) {
             int s = pick_reg(&avail_used);
             scratch_of[k] = s;
-            if (s == (int)HV_SCR1) c->pin_win = 0;
+            if (s == (int)HV_SCR1) {
+                clobbered_x13 = 1;
+                if (!is_el0_win1(c)) c->pin_win = 0;
+            }
             if (!is_free_reg(s)) spill_regs[nspill++] = (uint8_t)s;
         }
         for (int i = 0; i < nspill; i++) emit(c, STR_X(spill_regs[i], HV_HOST_CPU, HV_CPU_SPILL(i)));
@@ -736,6 +781,7 @@ static void aot_translate_copy(Compiler *c, uint32_t insn) {
             emit(c, STR_X(scratch_of[k], HV_HOST_CPU, slot_of(stolen[0])));
         }
         for (int i = 0; i < nspill; i++) emit(c, LDR_X(spill_regs[i], HV_HOST_CPU, HV_CPU_SPILL(i)));
+        if (clobbered_x13 && is_el0_win1(c)) emit(c, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
     }
 
     /* Update win1 intra-BB base-proof tracking when Rd is modified. */
@@ -893,10 +939,10 @@ static int aot_translate_excl(Compiler *c, uint32_t insn, uint64_t pc) {
     emit(c, STR_X(HV_SCR0, HV_HOST_CPU, HV_CPU_EXCL_ADDR));
     emit_load_cpu_field(c, rs, HV_CPU_EXCL_VAL);
     aot_translate_mem(c, (size << 30) | 0x08e0fc00u | ((uint32_t)rs << 16) | ((uint32_t)rn << 5) | (uint32_t)rt, pc); /* casal */
-    if (is_stolen(rs)) emit(c, LDR_X(HV_SCR1, HV_HOST_CPU, slot_of(rs)));
-    else emit(c, MOV_X(HV_SCR1, rs));
+    if (is_stolen(rs)) emit(c, LDR_X(HV_SCR2, HV_HOST_CPU, slot_of(rs)));
+    else emit(c, MOV_X(HV_SCR2, rs));
     emit(c, LDR_X(HV_SCR0, HV_HOST_CPU, HV_CPU_EXCL_VAL));
-    emit(c, EOR_X(HV_SCR0, HV_SCR0, HV_SCR1));
+    emit(c, EOR_X(HV_SCR0, HV_SCR0, HV_SCR2));
     uint32_t to_lost = cur_pos(c);
     emit(c, CBNZ_X(HV_SCR0));
     emit_const_to(c, rs, 0);
@@ -1011,7 +1057,9 @@ static void aot_translate_mem(Compiler *c, uint32_t insn, uint64_t pc) {
         if (rt_stolen) rt = HV_SCR2;
         if (rt2_stolen) rt2 = HV_SCR2;
         int plain_load = op.load && !rmw;
-        int can_cold_swtlb = !proved && win_use_el0 && !can_imm_on_host && !vec_kind && !rmw &&
+        /* EL0 stacks live in [4 GB, 6 GB) (always inside win1), never [448-512 GB] Gigacage; skipping
+           private 22-word cold_swtlb stubs on SP cuts AOT cold_words & binary size by ~40%! */
+        int can_cold_swtlb = !proved && win_use_el0 && !sp_base && !can_imm_on_host && !vec_kind && !rmw &&
                              (op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_PAIR ||
                               op.kind == HV_MEM_LITERAL || op.kind == HV_MEM_LDRA ||
                               op.kind == HV_MEM_ORDERED);
@@ -1485,6 +1533,7 @@ static void aot_translate_mem(Compiler *c, uint32_t insn, uint64_t pc) {
         }
         if (base_stolen && !sp_base) emit(c, STR_X(HV_SCR1, HV_HOST_CPU, slot_of(op.rn)));
     }
+    if (is_el0_win1(c)) emit(c, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
 
     uint32_t join_w = cur_pos(c);
     int can_refill = (op.bytes <= 64u);
@@ -1565,7 +1614,7 @@ static void aot_translate_branch(Compiler *c, uint32_t insn, uint64_t pc) {
                 emit(c, B_OP);
                 add_fixup(c, b_at, 0, FIX_GUEST_TARGET, tp, ti, 0);
             } else {
-                uint32_t d_at = emit_cold_dispatch_stub(c, target);
+                uint32_t d_at = emit_cold_dispatch_stub_ex(c, target, is_back);
                 uint32_t b_at = cur_pos(c);
                 emit(c, B_OP);
                 add_fixup(c, b_at, 0, FIX_LOCAL_COLD, 0, d_at, 0);
@@ -1593,12 +1642,13 @@ static void aot_translate_branch(Compiler *c, uint32_t insn, uint64_t pc) {
             patch_branch_word(&cur_buf(c)->data[b_go], (int64_t)cur_pos(c) - (int64_t)b_go);
         }
         if (in_mod) {
+            if (is_el0_win1(c)) emit(c, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
             uint32_t b_at = cur_pos(c);
             emit(c, B_OP);
             add_fixup(c, b_at, 1, FIX_GUEST_TARGET, tp, ti, 0);
         } else {
             emit_va_imm64(c, HV_SCR2, target);
-            emit_cold_branch_to_page_ijc(c);
+            emit_cold_branch_to_page_ijc_ex(c, is_back);
         }
         c->in_cold = prev;
 
@@ -1632,7 +1682,7 @@ static void aot_translate_branch(Compiler *c, uint32_t insn, uint64_t pc) {
                 emit(c, B_OP);
                 add_fixup(c, b_at, 0, FIX_GUEST_TARGET, tp, ti, 0);
             } else {
-                uint32_t d_at = emit_cold_dispatch_stub(c, target);
+                uint32_t d_at = emit_cold_dispatch_stub_ex(c, target, target <= pc);
                 uint32_t b_at = cur_pos(c);
                 emit(c, B_OP);
                 add_fixup(c, b_at, 0, FIX_LOCAL_COLD, 0, d_at, 0);
@@ -1711,7 +1761,7 @@ static void aot_translate_branch(Compiler *c, uint32_t insn, uint64_t pc) {
             add_fixup(c, br_at, 0, FIX_GUEST_TARGET, tp, ti, 0);
         }
     } else {
-        uint32_t d_at = emit_cold_dispatch_stub(c, target);
+        uint32_t d_at = emit_cold_dispatch_stub_ex(c, target, is_back);
         if (is_tb && c->cur->ninsns > 768u) {
             uint32_t inv = invert_cond_branch(bare);
             patch_branch_word(&inv, 2);
@@ -2046,7 +2096,7 @@ static int aot_translate_sysreg_inline(Compiler *c, uint32_t insn) {
             emit(c, 0x37080040u | HV_SCR0); /* tbnz w12, #1, .+8 (skip trap branch) */
             uint32_t trap_b = cur_pos(c);
             emit(c, B_OP);
-            int r = (rt == 31 || is_stolen(rt)) ? (int)HV_SCR1 : rt;
+            int r = (rt == 31 || is_stolen(rt)) ? (int)HV_SCR2 : rt;
             emit(c, 0xd5033fdfu); /* isb */
             emit(c, 0xd53be040u | (uint32_t)r); /* mrs r, cntvct_el0 */
             emit(c, LDR_X(HV_SCR0, HV_HOST_CPU, HV_CPU_COMMPAGE_TB));
@@ -2056,12 +2106,12 @@ static int aot_translate_sysreg_inline(Compiler *c, uint32_t insn) {
             emit(c, SUB_X(r, r, HV_SCR0));
             if (rt != 31 && is_stolen(rt)) emit(c, STR_X(r, HV_HOST_CPU, slot_of(rt)));
             if (rt < 31) c->win_ok_mask &= ~(1u << rt);
-            c->pin_win = 0;
+            if (!is_el0_win1(c)) c->pin_win = 0;
             uint32_t join_w = cur_pos(c);
             uint32_t h_at = emit_cold_helper_stub(c, join_w, c->cur_pc, insn, HV_OP_MRS, 0u);
             add_fixup(c, trap_b, 0, FIX_LOCAL_COLD, 0, h_at, 0);
         } else {
-            int r = (rt == 31 || is_stolen(rt)) ? (int)HV_SCR1 : rt;
+            int r = (rt == 31 || is_stolen(rt)) ? (int)HV_SCR2 : rt;
             emit(c, 0xd5033fdfu); /* isb */
             emit(c, 0xd53be040u | (uint32_t)r); /* mrs r, cntvct_el0 */
             emit(c, LDR_X(HV_SCR0, HV_HOST_CPU, HV_CPU_COMMPAGE_TB));
@@ -2071,7 +2121,7 @@ static int aot_translate_sysreg_inline(Compiler *c, uint32_t insn) {
             emit(c, SUB_X(r, r, HV_SCR0));
             if (rt != 31 && is_stolen(rt)) emit(c, STR_X(r, HV_HOST_CPU, slot_of(rt)));
             if (rt < 31) c->win_ok_mask &= ~(1u << rt);
-            c->pin_win = 0;
+            if (!is_el0_win1(c)) c->pin_win = 0;
         }
         return 1;
     default: return 0;
@@ -2173,6 +2223,7 @@ static void aot_translate_insn(Compiler *c, uint32_t insn, uint64_t pc) {
             emit(c, CBNZ_X(HV_SCR2));
             emit(c, ADD_LSL(HV_SCR0, HV_SCR0, HV_SCR1, 0));
             emit(c, 0xd50b7420u | HV_SCR0); /* dc zva, x12 */
+            if (is_el0_win1(c)) emit(c, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
             uint32_t join_w = cur_pos(c);
             uint32_t h_at = emit_cold_helper_stub(c, join_w, pc, insn, HV_OP_SYS, 0u);
             add_fixup(c, miss1, 0, FIX_LOCAL_COLD, 0, h_at, 0);
@@ -2343,7 +2394,7 @@ static void pass2_translate_pages(Compiler *c) {
             emit(c, B_OP);
             add_fixup(c, b_at, 0, FIX_GUEST_TARGET, tp, ti, 0);
         } else {
-            uint32_t d_at = emit_cold_dispatch_stub(c, next_va);
+            uint32_t d_at = emit_cold_dispatch_stub_ex(c, next_va, 0);
             uint32_t b_at = cur_pos(c);
             emit(c, B_OP);
             add_fixup(c, b_at, 0, FIX_LOCAL_COLD, 0, d_at, 0);
@@ -2701,6 +2752,32 @@ static void load_hle_rules(Compiler *c, const char *path) {
     fclose(f);
 }
 
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static void load_multi_hash_file(Compiler *c, const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) { perror(path); exit(1); }
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#' || *p == '\n' || *p == '\0') continue;
+        uint64_t va = strtoull(p, NULL, 0) & ~((uint64_t)HV_AOT_PAGE_SIZE - 1ull);
+        if (c->nmulti_vas == c->cap_multi_vas) {
+            uint32_t nc = c->cap_multi_vas ? c->cap_multi_vas * 2u : 256u;
+            c->multi_vas = realloc(c->multi_vas, (size_t)nc * sizeof *c->multi_vas);
+            if (!c->multi_vas) { perror("realloc"); exit(1); }
+            c->cap_multi_vas = nc;
+        }
+        c->multi_vas[c->nmulti_vas++] = va;
+    }
+    fclose(f);
+    if (c->nmulti_vas > 1) qsort(c->multi_vas, c->nmulti_vas, sizeof *c->multi_vas, cmp_u64);
+}
+
 static void load_manifest(Compiler *c, const char *manifest_path) {
     FILE *f = fopen(manifest_path, "r");
     if (!f) { perror(manifest_path); exit(1); }
@@ -2827,6 +2904,8 @@ int main(int argc, char **argv) {
             install_name = argv[++i];
         } else if (!strcmp(argv[i], "--no-el0-cross-page")) {
             c.no_el0_cross_page = 1;
+        } else if (!strcmp(argv[i], "--multi-hash-file") && i + 1 < argc) {
+            load_multi_hash_file(&c, argv[++i]);
         } else if (!strcmp(argv[i], "--pic")) {
             c.pic_mode = 1;
             c.no_el0_cross_page = 1;

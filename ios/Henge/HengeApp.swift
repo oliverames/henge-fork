@@ -11,6 +11,17 @@ struct HengeApp: App {
         // Order matters: HengeLog takes over stderr, so the engine's and the JIT
         // allocator's first lines land in Documents/henge.log too.
         HengeLog.start()
+        if ProcessInfo.processInfo.environment["HV_PHONE_CHECK"] != nil {
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            let reportPath = docs.appendingPathComponent("phone-check.txt").path
+            HengeLog.log("check", "running HV_PHONE_CHECK -> \(reportPath)")
+            _ = henge_phone_check(reportPath)
+            if let text = try? String(contentsOfFile: reportPath, encoding: .utf8) {
+                for line in text.split(separator: "\n") { HengeLog.log("check", String(line)) }
+            }
+            HengeLog.log("check", "done; exiting cleanly")
+            exit(0)
+        }
         HengeLog.log("boot", "address space: \(henge_largest_reservation_gb()) GB can be reserved in one piece")
         EngineTuning.apply()
         HengeLog.logFootprint("app-launch")

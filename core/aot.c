@@ -761,7 +761,7 @@ HV_PRESERVE_MOST uint64_t hv_aot_slow_mem_fast(HvCpu *cpu, const HvAotImports *i
         __atomic_fetch_add(&rt->stats.slow_mem_calls, 1u, __ATOMIC_RELAXED);
         __atomic_fetch_add(&rt->stats.slow_mem_refills, 1u, __ATOMIC_RELAXED);
         uint64_t rres = (uint64_t)((uintptr_t)mod->text_base + d->hot_retry_off);
-        if (d->rflags & HV_AOT_SLOW_RELOAD_WIN) rres |= HV_AOT_RES_RELOAD_WIN;
+        if (!cpu->el || (d->rflags & HV_AOT_SLOW_RELOAD_WIN)) rres |= HV_AOT_RES_RELOAD_WIN;
         if (d->rflags & HV_AOT_SLOW_RELOAD_KWIN) rres |= HV_AOT_RES_RELOAD_KWIN;
         return rres;
     }
@@ -770,7 +770,7 @@ HV_PRESERVE_MOST uint64_t hv_aot_slow_mem_fast(HvCpu *cpu, const HvAotImports *i
         cpu->helper_info[0] = d->guest_pc + slide;
         cpu->helper_info[1] = d->guest_insn;
         uint64_t jres = (uint64_t)((uintptr_t)mod->text_base + d->hot_join_off);
-        if (d->rflags & HV_AOT_SLOW_RELOAD_WIN) jres |= HV_AOT_RES_RELOAD_WIN;
+        if (!cpu->el || (d->rflags & HV_AOT_SLOW_RELOAD_WIN)) jres |= HV_AOT_RES_RELOAD_WIN;
         if (d->rflags & HV_AOT_SLOW_RELOAD_KWIN) jres |= HV_AOT_RES_RELOAD_KWIN;
         cpu->helper_join = jres;
         __atomic_fetch_add(&rt->stats.slow_mem_calls, 1u, __ATOMIC_RELAXED);
@@ -807,7 +807,7 @@ uint64_t hv_aot_slow_mem_c(HvCpu *cpu, const HvAotImports *imp, uintptr_t stub_r
             if (rr == 0) {
                 rt->stats.slow_mem_refills++;
                 uint64_t rres = (uint64_t)((uintptr_t)mod->text_base + d->hot_retry_off);
-                if (d->rflags & HV_AOT_SLOW_RELOAD_WIN) rres |= HV_AOT_RES_RELOAD_WIN;
+                if (!cpu->el || (d->rflags & HV_AOT_SLOW_RELOAD_WIN)) rres |= HV_AOT_RES_RELOAD_WIN;
                 if (d->rflags & HV_AOT_SLOW_RELOAD_KWIN) rres |= HV_AOT_RES_RELOAD_KWIN;
                 return rres;
             }
@@ -871,7 +871,7 @@ uint64_t hv_aot_slow_mem_c(HvCpu *cpu, const HvAotImports *imp, uintptr_t stub_r
     }
 
     uint64_t res = (uint64_t)((uintptr_t)mod->text_base + d->hot_join_off);
-    if (d->rflags & HV_AOT_SLOW_RELOAD_WIN) res |= HV_AOT_RES_RELOAD_WIN;
+    if (!cpu->el || (d->rflags & HV_AOT_SLOW_RELOAD_WIN)) res |= HV_AOT_RES_RELOAD_WIN;
     if (d->rflags & HV_AOT_SLOW_RELOAD_KWIN) res |= HV_AOT_RES_RELOAD_KWIN;
     return res;
 }
@@ -895,7 +895,9 @@ uint64_t hv_aot_helper_c(HvCpu *cpu, const HvAotImports *imp, uintptr_t stub_ret
         if (hv_hle_exec(cpu, (HvHleKind)d->flags)) {
             return hv_aot_dispatch_c(cpu, imp, cpu->pc);
         }
-        return (uint64_t)((uintptr_t)mod->text_base + d->hot_join_off);
+        uint64_t hres = (uint64_t)((uintptr_t)mod->text_base + d->hot_join_off);
+        if (!cpu->el) hres |= HV_AOT_RES_RELOAD_WIN;
+        return hres;
     }
 
     uint64_t gpc = d->guest_pc + ((mod->mem_mode & HV_AOT_MOD_PIC) ? cpu->aot_slide : 0ull);
@@ -916,7 +918,7 @@ uint64_t hv_aot_helper_c(HvCpu *cpu, const HvAotImports *imp, uintptr_t stub_ret
     }
 
     uint64_t res = (uint64_t)((uintptr_t)mod->text_base + d->hot_join_off);
-    if (d->flags & HV_AOT_HLP_RELOAD_WIN) res |= HV_AOT_RES_RELOAD_WIN;
+    if (!cpu->el || (d->flags & HV_AOT_HLP_RELOAD_WIN)) res |= HV_AOT_RES_RELOAD_WIN;
     if (d->flags & HV_AOT_HLP_RELOAD_KWIN) res |= HV_AOT_RES_RELOAD_KWIN;
     return res;
 }

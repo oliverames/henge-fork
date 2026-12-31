@@ -148,5 +148,8 @@ uint64_t henge_largest_reservation_gb(void); /* measuring: the biggest PROT_NONE
 uint64_t henge_largest_mapping_mb(void);
 /* Bytes this process may still allocate before jetsam (os_proc_available_memory). */
 size_t henge_available_memory(void);
+/* Run on-device Zero-JIT checks (signed AOT frameworks small + 200MB, Zero-JIT VA budget,
+   vm_remap/mprotect/SIGBUS batch latency) with zero debugger attached, writing report_path. */
+int henge_phone_check(const char *report_path);
 
 #endif

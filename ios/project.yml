@@ -162,6 +162,24 @@ targets:
             codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none "$DST"
           fi
         basedOnDependencyAnalysis: false
+      - name: Embed Signed AOT Frameworks
+        script: |
+          set -e
+          AOT_DIR="${HV_EMBED_AOT_DIR:-}"
+          if [ -n "$AOT_DIR" ] && [ -d "$AOT_DIR" ]; then
+            mkdir -p "$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH"
+            for fw in "$AOT_DIR"/HengeAOT*.framework; do
+              [ -d "$fw" ] || continue
+              name="$(basename "$fw")"
+              dst="$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH/$name"
+              rm -rf "$dst"
+              ditto "$fw" "$dst"
+              if [ -n "$EXPANDED_CODE_SIGN_IDENTITY" ] && [ "$CODE_SIGNING_ALLOWED" != "NO" ]; then
+                codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none "$dst"
+              fi
+            done
+          fi
+        basedOnDependencyAnalysis: false
 
   # Built-in StikJIT's debugger (Husk docs/06-built-in-jit.md): a process cannot
   # debug itself, so StikJIT runs here and attaches to the app. iOS 26 and later.
