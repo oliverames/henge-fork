@@ -1,4 +1,5 @@
 #include "mmu.h"
+#include "aot.h"
 #include "window.h"
 
 #include <stdlib.h>
@@ -2540,7 +2541,10 @@ void *hv_ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
 
 HV_PRESERVE_MOST void *hv_ijc_resolve_asm(HvCpu *cpu, uint64_t va, uint32_t flags) {
     HvBlock *b = ijc_resolve_block(cpu, va, flags);
-    if (!b) return NULL;
+    if (!b) {
+        if (cpu->m && cpu->m->aot) return hv_aot_ijc_resolve_fast(cpu, va, flags);
+        return NULL;
+    }
     uintptr_t code = (uintptr_t)b->code;
     if (b->maker != cpu->index + 1) {
         uint64_t pub = __atomic_load_n(&cpu->m->jit_pub_seq, __ATOMIC_ACQUIRE);

@@ -1036,6 +1036,83 @@ HV_PRESERVE_MOST uint64_t hv_aot_dispatch_fast(HvCpu *cpu, const HvAotImports *i
     return (uint64_t)(uintptr_t)entry;
 }
 
+HV_PRESERVE_MOST void *hv_aot_ijc_resolve_fast(HvCpu *cpu, uint64_t target_va, uint32_t flags) {
+    HvMachine *m = cpu->m;
+    HvAotRuntime *rt = m ? m->aot : NULL;
+    if (!rt || (target_va & 3u) || target_va == m->stop_pc || target_va == m->stop_pc2) return NULL;
+    uint64_t pa = 0;
+    uint32_t avail = 0;
+    const uint32_t *code = hv_mmu_fetch(cpu, target_va, &pa, &avail);
+    if (!code) return NULL;
+    HvRam *ram = hv_ram_lookup(m, pa);
+    if (!ram) return NULL;
+    uint64_t pg = (pa - ram->pa) >> HV_AOT_PAGE_SHIFT;
+    if (pg >= ram->npages || !__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) return NULL;
+    uint32_t ridx = (uint32_t)(ram - m->ram);
+    if (ridx >= HV_MAX_RAM) return NULL;
+    HvAotPageVerify *arr = __atomic_load_n(&rt->ram_cache[ridx], __ATOMIC_ACQUIRE);
+    if (!arr || pg >= rt->ram_cache_npages[ridx]) return NULL;
+    HvAotPageVerify *vc = &arr[pg];
+    uint32_t pgen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
+    uint32_t wseq = __atomic_load_n(&ram->write_seq[pg], __ATOMIC_ACQUIRE);
+    if (!__atomic_load_n(&vc->valid, __ATOMIC_ACQUIRE) || vc->page_gen != pgen || vc->write_seq != wseq)
+        return NULL;
+
+    uint64_t actual_hash = vc->hash64;
+    uint64_t pva = target_va & ~((uint64_t)HV_AOT_PAGE_SIZE - 1ull);
+    const HvAotModule *mod = NULL;
+    const HvAotPageDesc *pd = NULL;
+    int is_pic = 0;
+
+    if (rt->ht_cap) {
+        uint32_t mask = rt->ht_cap - 1u;
+        uint32_t probe = aot_page_hash(pva, flags) & mask;
+        for (;;) {
+            const HvAotHashSlot *s = &rt->ht[probe];
+            if (!s->mod_idx) break;
+            if (s->page_va == pva && s->flags == flags) {
+                const HvAotModule *cm = rt->modules[s->mod_idx - 1u];
+                const HvAotPageDesc *cp = &cm->pages[s->page_idx];
+                if (cp->content_hash64 == actual_hash) { mod = cm; pd = cp; break; }
+            }
+            probe = (probe + 1u) & mask;
+        }
+    }
+    if ((!mod || !pd) && rt->pic_ht_cap) {
+        uint32_t pmask = rt->pic_ht_cap - 1u;
+        uint32_t ps = aot_pic_hash(actual_hash, flags) & pmask;
+        for (;;) {
+            const HvAotPicSlot *s = &rt->pic_ht[ps];
+            if (!s->mod_idx) break;
+            if (s->content_hash64 == actual_hash && s->flags == flags) {
+                mod = rt->modules[s->mod_idx - 1u];
+                pd = &mod->pages[s->page_idx];
+                is_pic = 1;
+                break;
+            }
+            ps = (ps + 1u) & pmask;
+        }
+    }
+    if (!mod || !pd) return NULL;
+    uint32_t insn_idx = (uint32_t)((target_va & (HV_AOT_PAGE_SIZE - 1u)) >> 2);
+    if (insn_idx >= pd->ninsns) return NULL;
+    uint32_t rel_off = mod->pc_map[pd->map_off + insn_idx];
+    if (rel_off == HV_AOT_NO_ENTRY) return NULL;
+    void *entry = (void *)((const uint8_t *)mod->text_base + pd->entry_off_base + rel_off);
+    uint64_t slide = is_pic ? (pva - pd->guest_va) : 0ull;
+    uint32_t *ijc_code = NULL;
+    if (!hv_aot_pack_ijc_code(entry, slide, is_pic, &ijc_code)) return NULL;
+    cpu->aot_slide = slide;
+    if (cpu->pc_state && cpu->pc_state->ijc) {
+        HvBlock tb = {
+            .va = target_va, .pa = pa, .flags = (uint16_t)flags, .sub_idx = 8u,
+            .gen = pgen, .ram = ram, .pg = pg, .code = ijc_code,
+        };
+        hv_ijc_fill_checked(cpu, &tb);
+    }
+    return (void *)ijc_code;
+}
+
 uint64_t hv_aot_dispatch_c(HvCpu *cpu, const HvAotImports *imp, uint64_t target_va) {
     HvAotRuntime *rt = (HvAotRuntime *)imp->aot_ctx;
     HvMachine *m = cpu->m;
@@ -1063,6 +1140,23 @@ uint64_t hv_aot_dispatch_c(HvCpu *cpu, const HvAotImports *imp, uint64_t target_
     int is_pic = 0;
     void *entry = hv_aot_lookup_for_cpu_ex(rt, cpu, target_va, pa, flags, &is_pic);
     if (!entry) {
+        /* Boost mode: if a live JIT block exists for runtime-generated/unknown code, fill IJC and jump straight in. */
+        if (m->jit.base && !m->no_jit) {
+            void *jcode = hv_ijc_resolve(cpu, target_va, flags);
+            if (jcode) {
+                if (cpu->pc_state) {
+                    uint64_t pub = __atomic_load_n(&m->jit_pub_seq, __ATOMIC_ACQUIRE);
+                    if (cpu->pc_state->seen_pub_seq != pub) {
+                        cpu->pc_state->seen_pub_seq = pub;
+#if defined(__aarch64__)
+                        __asm__ volatile("isb" ::: "memory");
+#endif
+                    }
+                }
+                cpu->aot_slide = 0;
+                return (uint64_t)(uintptr_t)jcode;
+            }
+        }
         static int ddbg = -1;
         if (ddbg < 0) ddbg = getenv("HV_AOT_DEBUG") != NULL;
         if (ddbg) {

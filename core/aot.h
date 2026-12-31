@@ -8,6 +8,7 @@
 
 #include "cpu.h"
 #include "machine.h"
+#include "mmu.h"
 
 /* Immutable, zero-patching, macOS-version-agnostic AOT module ABI.
    AOT code lives in __TEXT,__text (PROT_READ | PROT_EXEC only, zero text relocations,
@@ -327,6 +328,10 @@ void *hv_aot_lookup(HvAotRuntime *rt, HvMachine *m, uint64_t va, uint64_t pa, ui
 /* Same as hv_aot_lookup, also protecting the verified page in guest TLBs so future writes trap. */
 void *hv_aot_lookup_for_cpu(HvAotRuntime *rt, HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags);
 void *hv_aot_lookup_for_cpu_ex(HvAotRuntime *rt, HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, int *out_is_pic);
+
+/* Zero-NEON fast AOT lookup for JIT->AOT IJC/RET/PIC miss thunks in Boost mode.
+   Returns packed-slide code pointer (bits [63:48] = slide>>14 for --pic) or NULL. */
+HV_PRESERVE_MOST void *hv_aot_ijc_resolve_fast(HvCpu *cpu, uint64_t va, uint32_t flags);
 
 /* Force re-verification of a guest RAM page on next lookup (e.g., after external RAM edit). */
 void hv_aot_invalidate_page(HvAotRuntime *rt, HvMachine *m, uint64_t pa);

@@ -46,6 +46,7 @@
 #define CPU_SLOT_INFO 0x5c0
 #define CPU_SLOTS 0x5c8
 #define CPU_WIN_BASE 0x190
+#define CPU_AOT_SLIDE 0x830
 
     .text
     .p2align 2
@@ -729,7 +730,7 @@ _hv_xjump_slot_thunk:
     tbz x12, #0, 2f
     bic x12, x12, #1
     isb
-2:  br x12
+2:  b Lbr_x12_aot_safe
 1:  ldr x13, [x14, #0x130]
     ldr x15, [x14, #CPU_SLOT_INFO]
     add x15, x15, x13, lsl #4
@@ -762,12 +763,12 @@ _hv_ret_miss_thunk:
     eor x13, x13, x15
     cbnz x13, Lret_sw1
     ldr x12, [x12, #8]
-    br x12
+    b Lbr_x12_aot_safe
 Lret_sw1:
     ldp x13, x12, [x12, #16]
     eor x13, x13, x15
     cbnz x13, Lret_priv_reload
-    br x12
+    b Lbr_x12_aot_safe
 Lret_priv_reload:
     ldr x13, [x14, #0x128]
     ldr x15, [x14, #0x130]
@@ -786,12 +787,12 @@ Lret_priv:
     eor x13, x13, x15
     cbnz x13, Lret_pw1
     ldr x12, [x12, #8]
-    br x12
+    b Lbr_x12_aot_safe
 Lret_pw1:
     ldp x13, x12, [x12, #16]
     eor x13, x13, x15
     cbnz x13, Lret_miss
-    br x12
+    b Lbr_x12_aot_safe
 Lret_miss:
     ldr x13, [x14, #0x128]        // flags (spill[3] already holds target VA)
     b Lijc_call_c
@@ -836,12 +837,12 @@ Lijc_probe_alt:
     eor x13, x13, x15
     cbnz x13, Lijc_sw1
     ldr x12, [x12, #8]
-    br x12
+    b Lbr_x12_aot_safe
 Lijc_sw1:
     ldp x13, x12, [x12, #16]
     eor x13, x13, x15
     cbnz x13, Lijc_smiss
-    br x12
+    b Lbr_x12_aot_safe
 Lijc_smiss:
     ldr x13, [x14, #0x128]
 Lijc_call_c:
@@ -854,7 +855,7 @@ Lijc_call_c:
     tbz x12, #0, 2f
     bic x12, x12, #1
     isb                           // a block found in the hash may be one another CPU just wrote
-2:  br x12
+2:  b Lbr_x12_aot_safe
 1:  ldr x15, [x14, #0x130]
     str xzr, [x14, #CPU_MISS_SITE]
     b _hv_exit_thunk
@@ -930,6 +931,12 @@ Lpic_fill2:
     ldr x15, [x14, #0x118]        // spill[0] = new pic_tag (captured before IJC lookup)
     ldr x12, [x14, #0x130]        // restore new target
     stp x15, x12, [x13]           // install new Way 0
+Lbr_x12_aot_safe:
+    asr x15, x12, #48
+    lsl x15, x15, #14
+    str x15, [x14, #CPU_AOT_SLIDE]
+    ubfx x12, x12, #0, #48
+    ldr x13, [x14, #CPU_WIN_BASE]
     br x12
 Lpic_miss:
     ldr x13, [x14, #0x128]        // flags (spill[3] already holds target VA)

@@ -1480,16 +1480,17 @@ static void print_stats(HvCpu *cpu, int force) {
 #undef RATE
     if (m->aot) {
         static HvAotStats last_aot;
-        extern uint64_t hv_aot_run_ns, hv_interp_run_ns, hv_interp_run_insns, hv_interp_run_calls;
-        static uint64_t last_ans, last_ins, last_iinsns, last_icalls;
+        extern uint64_t hv_aot_run_ns, hv_jit_run_ns, hv_interp_run_ns, hv_interp_run_insns, hv_interp_run_calls;
+        static uint64_t last_ans, last_jns, last_ins, last_iinsns, last_icalls;
         uint64_t cur_ans = __atomic_load_n(&hv_aot_run_ns, __ATOMIC_RELAXED);
+        uint64_t cur_jns = __atomic_load_n(&hv_jit_run_ns, __ATOMIC_RELAXED);
         uint64_t cur_ins = __atomic_load_n(&hv_interp_run_ns, __ATOMIC_RELAXED);
         uint64_t cur_iinsns = __atomic_load_n(&hv_interp_run_insns, __ATOMIC_RELAXED);
         uint64_t cur_icalls = __atomic_load_n(&hv_interp_run_calls, __ATOMIC_RELAXED);
-        uint64_t dans = cur_ans - last_ans, dins = cur_ins - last_ins;
+        uint64_t dans = cur_ans - last_ans, djns = cur_jns - last_jns, dins = cur_ins - last_ins;
         uint64_t diinsns = cur_iinsns - last_iinsns, dicalls = cur_icalls - last_icalls;
-        last_ans = cur_ans; last_ins = cur_ins; last_iinsns = cur_iinsns; last_icalls = cur_icalls;
-        uint64_t dtot = dans + dins;
+        last_ans = cur_ans; last_jns = cur_jns; last_ins = cur_ins; last_iinsns = cur_iinsns; last_icalls = cur_icalls;
+        uint64_t dtot = dans + djns + dins;
         HvAotStats as = m->aot->stats;
         uint64_t dl = as.lookups - last_aot.lookups;
         uint64_t dh = as.hits - last_aot.hits;
@@ -1514,8 +1515,9 @@ static void print_stats(HvCpu *cpu, int force) {
                 (double)(as.win_faults - last_aot.win_faults) / dt / 1e3);
         if (dtot > 0) {
             fprintf(stderr,
-                    "  aot_vs_interp: aot_time %.1f%% (%.2fs/s), interp_time %.1f%% (%.2fs/s), interp %.2fM insns/s (%.1fK calls/s, %.1f insns/call)\n",
+                    "  aot_vs_interp: aot_time %.1f%% (%.2fs/s), jit_time %.1f%% (%.2fs/s), interp_time %.1f%% (%.2fs/s), interp %.2fM insns/s (%.1fK calls/s, %.1f insns/call)\n",
                     100.0 * (double)dans / (double)dtot, (double)dans / dt / 1e9,
+                    100.0 * (double)djns / (double)dtot, (double)djns / dt / 1e9,
                     100.0 * (double)dins / (double)dtot, (double)dins / dt / 1e9,
                     (double)diinsns / dt / 1e6, (double)dicalls / dt / 1e3,
                     dicalls ? (double)diinsns / (double)dicalls : 0.0);
@@ -1731,7 +1733,7 @@ static int host_pointer_check(HvCpu *cpu, uint64_t prev_pc) {
 
 static __thread uint64_t aot_interp_skip_page = ~0ull;
 
-uint64_t hv_aot_run_ns, hv_interp_run_ns, hv_interp_run_insns, hv_interp_run_calls;
+uint64_t hv_aot_run_ns, hv_jit_run_ns, hv_interp_run_ns, hv_interp_run_insns, hv_interp_run_calls;
 
 static int aot_interp_stop(HvCpu *c, uint64_t pc) {
     uint64_t pva = pc & ~((uint64_t)HV_AOT_PAGE_SIZE - 1ull);
@@ -1833,7 +1835,7 @@ static int run_loop(HvCpu *cpu, int one) {
                 cpu->icount++;
                 if (cpu->pc_state) cpu->pc_state->blocks++;
                 if (m->stats_interval && cpu->index == 0 && (cpu->pc_state->blocks & 0xffff) == 0) print_stats(cpu, 0);
-                uint64_t aot_t0 = (m->no_jit && m->stats_interval) ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+                uint64_t aot_t0 = m->stats_interval ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
                 hv_aot_enter(cpu, aot_entry);
                 if (aot_t0) __atomic_add_fetch(&hv_aot_run_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - aot_t0, __ATOMIC_RELAXED);
                 last_reason = cpu->exit_reason;
@@ -2038,7 +2040,9 @@ static int run_loop(HvCpu *cpu, int one) {
                 entry |= 1u;
             }
         }
+        uint64_t jit_t0 = (m->aot && m->stats_interval) ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
         hv_enter(cpu, (void *)entry);
+        if (jit_t0) __atomic_add_fetch(&hv_jit_run_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - jit_t0, __ATOMIC_RELAXED);
 
         if (cpu->exit_reason == HV_EXIT_BRANCH && cpu->last_stub && m->chain) {
             pending_chain = (uint64_t *)cpu->last_stub;

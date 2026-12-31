@@ -464,6 +464,20 @@ static void put_ool(Emit *e, Ool o) {
    block's flags. Guest x0/x1 stay in their registers on the hit path, and
    nothing is stored: the target block just runs. A miss (or exit_req) saves
    x0/x1 and pc and leaves for the dispatcher, which fills the cache. */
+static void put_boost_br(Emit *e, int target_reg) {
+    if (!e->m || !e->m->aot || (e->flags & HV_BLOCK_EL1)) {
+        put(e, BR_X(target_reg));
+        return;
+    }
+    if (target_reg != (int)HV_SCR0) put(e, MOV_X(HV_SCR0, target_reg));
+    put(e, SBFM_X(HV_SCR2, HV_SCR0, 48, 63));              /* asr x15, x12, #48 */
+    put(e, UBFM_X(HV_SCR2, HV_SCR2, 50, 49));              /* lsl x15, x15, #14 */
+    put(e, STR_X(HV_SCR2, HV_HOST_CPU, HV_CPU_AOT_SLIDE)); /* cpu->aot_slide = slide */
+    put(e, UBFM_X(HV_SCR0, HV_SCR0, 0, 47));               /* x12 &= 0xffffffffffff */
+    if (hv_window_enabled()) put(e, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
+    put(e, BR_X(HV_SCR0));
+}
+
 static void put_ijc_jump_reg(Emit *e, int check, int src) {
     if (e->no_ijc) {
         put(e, STP_X(0, 1, HV_HOST_CPU, 0));
@@ -510,7 +524,7 @@ static void put_ijc_jump_reg(Emit *e, int check, int src) {
     put(e, 0xca000000u | HV_SCR2 << 16 | HV_SCR1 << 5 | HV_SCR1); /* eor x13, x13, x15 */
     uint32_t to_way1 = e->n;
     put(e, CBNZ_X(HV_SCR1));
-    put(e, BR_X(HV_SCR0));                                    /* hit: x0, x1 are the guest's */
+    put_boost_br(e, HV_SCR0);                                   /* hit: x0, x1 are the guest's */
     if (!p0) cold_on(e);
     link_here(e, to_way1, p0);
     /* Way 0 missed: recompute set pointer in cold code and check way 1 with one LDP. */
@@ -523,7 +537,7 @@ static void put_ijc_jump_reg(Emit *e, int check, int src) {
     put(e, 0xca000000u | HV_SCR2 << 16 | HV_SCR1 << 5 | HV_SCR1);
     uint32_t to_miss = e->n;
     put(e, CBNZ_X(HV_SCR1));
-    put(e, BR_X(HV_SCR0));
+    put_boost_br(e, HV_SCR0);
     patch_branch(&e->w[to_miss], (int64_t)e->n - to_miss);    /* miss: x15 is the tag, so the VA is x15 ^ salt */
     if (compact(e)) {
         put_small(e, HV_SCR1, e->flags | (use_shared ? 16u : 0u));
@@ -596,7 +610,7 @@ static void put_pic_ijc_jump_reg(Emit *e, int check, int src, uint64_t pc) {
         to_miss1 = e->n;
         put(e, CBNZ_X(HV_SCR1));
         put(e, LDR_X(HV_SCR1, HV_HOST_CPU, pic_off + 8u));                       /* Way 0 target (x12 still = pic_tag) */
-        put(e, BR_X(HV_SCR1));
+        put_boost_br(e, HV_SCR1);
     } else {
         put(e, LDR_X(HV_SCR2, HV_HOST_CPU, HV_CPU_RET_SALT(bank)));
         put(e, 0xca000000u | HV_SCR2 << 16 | (uint32_t)src << 5 | HV_SCR2);      /* eor x15, src, ret_salt */
@@ -605,7 +619,7 @@ static void put_pic_ijc_jump_reg(Emit *e, int check, int src, uint64_t pc) {
         put(e, 0xca000000u | HV_SCR2 << 16 | HV_SCR1 << 5 | HV_SCR1);            /* eor x13, x13, x15 */
         to_miss1 = e->n;
         put(e, CBNZ_X(HV_SCR1));
-        put(e, BR_X(HV_SCR0));
+        put_boost_br(e, HV_SCR0);
     }
     if (!p0) cold_on(e);
     link_here(e, to_miss1, p0);
@@ -618,7 +632,7 @@ static void put_pic_ijc_jump_reg(Emit *e, int check, int src, uint64_t pc) {
         uint32_t to_wn_miss = e->n;
         put(e, CBNZ_X(HV_SCR1));
         put(e, LDR_X(HV_SCR1, HV_HOST_CPU, pic_off + w * 16u + 8u));
-        put(e, BR_X(HV_SCR1));
+        put_boost_br(e, HV_SCR1);
         patch_branch(&e->w[to_wn_miss], (int64_t)e->n - to_wn_miss);
     }
     /* Save pic_tag BEFORE reading the 2-way IJC so any concurrent ret_salt bump invalidates the fill. */
@@ -667,7 +681,7 @@ static void put_pic_ijc_jump_reg(Emit *e, int check, int src, uint64_t pc) {
     put(e, LDR_X(HV_SCR2, HV_HOST_CPU, HV_CPU_SPILL(0)));
     put(e, STR_X(HV_SCR2, HV_HOST_CPU, pic_off));
     put(e, STR_X(HV_SCR0, HV_HOST_CPU, pic_off + 8u));
-    put(e, BR_X(HV_SCR0));
+    put_boost_br(e, HV_SCR0);
     /* IJC miss: resolve via compact island or hv_ijc_thunk. */
     patch_branch(&e->w[to_ijc_miss], (int64_t)e->n - to_ijc_miss);
     if (compact(e)) {
@@ -1513,7 +1527,13 @@ static void put_return(Emit *e) {
     put(e, 0xca000000u | HV_SCR2 << 16 | HV_SCR0 << 5 | HV_SCR0);                  /* eor x12, x12, x15 */
     uint32_t to_miss = e->n;
     put(e, CBNZ_X(HV_SCR0));
-    put(e, 0xd65f0000u | HV_SCR1 << 5);                                            /* ret x13 */
+    if (e->m && e->m->aot && !(e->flags & HV_BLOCK_EL1) && hv_window_enabled()) {
+        put(e, MOV_X(HV_SCR0, HV_SCR1));
+        put(e, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
+        put(e, 0xd65f0000u | HV_SCR0 << 5);                                        /* ret x12 */
+    } else {
+        put(e, 0xd65f0000u | HV_SCR1 << 5);                                        /* ret x13 */
+    }
     int p0 = e->in_cold;
     if (!p0) cold_on(e);
     link_here(e, to_miss, p0);
