@@ -812,7 +812,6 @@ struct SessionView: View {
             error = "There is not room for this Mac's memory: it needs a few GB of free storage."
             return
         }
-        var buffer = [CChar](repeating: 0, count: 256)
         JITBootstrap.releaseLingeringDebugger()
         Sharing.prepare()
         // What the guest's display driver answers when macOS asks whether this is a built-in panel: only a
@@ -845,25 +844,43 @@ struct SessionView: View {
                                            mac.resolvedBoardID, mac.resolvedSerial, mac.resolvedMacAddress,
                                            mac.resolvedMLB)
         }
+        let romPath = mac.rom.path, diskPath = mac.disk.path, auxPath = mac.aux.path
+        let ecid = mac.ecid, seed = mac.seed, cpuCount = Int32(cpus)
+        let resumeInfo: (path: String, ident: String, age: Int)? = InstantResume.enabled
+            ? InstantResume.saved(for: mac, ramMB: ram, cpus: cpus).map {
+                (InstantResume.file(for: mac).path, InstantResume.ident(for: mac, ramMB: ram, cpus: cpus), Int(Date().timeIntervalSince($0)))
+            }
+            : nil
         var rc: Int32 = -1
-        if InstantResume.enabled, let at = InstantResume.saved(for: mac, ramMB: ram, cpus: cpus) {
-            HengeLog.log("resume", "picking up the Mac saved \(Int(Date().timeIntervalSince(at))) s ago")
+        var errMsg = ""
+        if let rinfo = resumeInfo {
+            HengeLog.log("resume", "picking up the Mac saved \(rinfo.age) s ago")
             let t0 = Date()
-            rc = henge_vm_resume(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(cpus),
-                                 InstantResume.file(for: mac).path, InstantResume.ident(for: mac, ramMB: ram, cpus: cpus), &buffer, buffer.count)
+            let (rrc, rerr) = await Task.detached(priority: .userInitiated) {
+                var buf = [CChar](repeating: 0, count: 256)
+                let code = henge_vm_resume(romPath, diskPath, auxPath, ecid, seed, ram, cpuCount,
+                                           rinfo.path, rinfo.ident, &buf, buf.count)
+                return (code, String(cString: buf))
+            }.value
+            rc = rrc
             if rc == 0 {
                 HengeLog.log("resume", String(format: "resumed in %.1f s", Date().timeIntervalSince(t0)))
             } else {
-                HengeLog.log("resume", "could not resume (\(String(cString: buffer))); starting it from cold")
-                buffer = [CChar](repeating: 0, count: 256)
+                HengeLog.log("resume", "could not resume (\(rerr)); starting it from cold")
             }
         }
         InstantResume.discard(for: mac) /* used or out of date: the disk moves on from here */
         if rc != 0 {
-            rc = henge_vm_boot(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(cpus), &buffer, buffer.count)
+            let (brc, berr) = await Task.detached(priority: .userInitiated) {
+                var buf = [CChar](repeating: 0, count: 256)
+                let code = henge_vm_boot(romPath, diskPath, auxPath, ecid, seed, ram, cpuCount, &buf, buf.count)
+                return (code, String(cString: buf))
+            }.value
+            rc = brc
+            errMsg = berr
         }
         if rc != 0 {
-            error = String(cString: buffer)
+            error = errMsg
             return
         }
         bootRAM = ram
