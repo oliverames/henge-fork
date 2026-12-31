@@ -3403,8 +3403,8 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
     }
     if (code && m->aot) {
         uint64_t v = (uint64_t)(uintptr_t)code;
-        cpu->aot_slide = (uint64_t)(((int64_t)v >> 48) << HV_TLB_PAGE_BITS);
-        code = (void *)(uintptr_t)(v & 0x0000ffffffffffffull);
+        cpu->aot_slide = (uint64_t)(((int64_t)v >> 44) << HV_TLB_PAGE_BITS);
+        code = (void *)(uintptr_t)(v & 0x00000fffffffffffull);
     }
     if (!code) {
         HvBlock *b = ijc_resolve_block(cpu, va, flags);

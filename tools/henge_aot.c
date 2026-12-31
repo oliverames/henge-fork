@@ -588,10 +588,10 @@ static uint32_t emit_cold_helper_stub(Compiler *c, uint32_t hot_join_word, uint6
    EL0 targets (so --pic hits inline!), reloads win_base for EL0 win1, and branches to x12. */
 static void emit_ijc_hit_jump(Compiler *c, int kernel, int unpack_slide) {
     if (!kernel && unpack_slide) {
-        emit(c, SBFM_X(HV_SCR2, HV_SCR0, 48, 63));              /* asr x15, x12, #48 */
+        emit(c, SBFM_X(HV_SCR2, HV_SCR0, 44, 63));              /* asr x15, x12, #44 */
         emit(c, UBFM_X(HV_SCR2, HV_SCR2, 50, 49));              /* lsl x15, x15, #14 */
         emit(c, STR_X(HV_SCR2, HV_HOST_CPU, HV_CPU_AOT_SLIDE)); /* cpu->aot_slide = slide */
-        emit(c, UBFM_X(HV_SCR0, HV_SCR0, 0, 47));               /* x12 &= 0xffffffffffff */
+        emit(c, UBFM_X(HV_SCR0, HV_SCR0, 0, 43));               /* x12 &= 0xfffffffffff */
     }
     if (c->mem_mode == HV_AOT_MEM_WIN1 && !kernel) emit(c, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
     emit(c, BR_X(HV_SCR0));
@@ -1068,9 +1068,9 @@ static void aot_translate_mem(Compiler *c, uint32_t insn, uint64_t pc) {
         if (rt_stolen) rt = HV_SCR2;
         if (rt2_stolen) rt2 = HV_SCR2;
         int plain_load = op.load && !rmw;
-        /* EL0 stacks live in [4 GB, 6 GB) (always inside win1), never [448-512 GB] Gigacage; skipping
-           private 22-word cold_swtlb stubs on SP cuts AOT cold_words & binary size by ~40%! */
-        int can_cold_swtlb = !proved && win_use_el0 && !sp_base && !can_imm_on_host && !vec_kind && !rmw &&
+        /* Enable cold inline SW-TLB on all EL0 win1 accesses including SP (macOS pthread/worker stacks
+           can live >= 16 GB, and cold stubs live out-of-line so SP < 16 GB pays zero hot I-cache cost). */
+        int can_cold_swtlb = !proved && win_use_el0 && !can_imm_on_host && !vec_kind && !rmw &&
                              (op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_PAIR ||
                               op.kind == HV_MEM_LITERAL || op.kind == HV_MEM_LDRA ||
                               op.kind == HV_MEM_ORDERED);

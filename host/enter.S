@@ -938,10 +938,10 @@ Lpic_fill2:
     ldr x12, [x14, #0x130]        // restore new target
     stp x15, x12, [x25]           // install new Way 0
 Lbr_x12_aot_safe:
-    asr x15, x12, #48
+    asr x15, x12, #44
     lsl x15, x15, #14
     str x15, [x14, #CPU_AOT_SLIDE]
-    ubfx x12, x12, #0, #48
+    ubfx x12, x12, #0, #44
     ldr x25, [x14, #CPU_WIN_BASE]
     br x12
 Lpic_miss:

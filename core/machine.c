@@ -519,6 +519,7 @@ void hv_machine_free(HvMachine *m) {
         free(m->ram[i].code_blocks);
         free(m->ram[i].write_seq);
         free(m->ram[i].wr_slot);
+        free(m->ram[i].win_rw_mask);
         free(m->ram[i].ijc_va);
         for (int s = 0; s < HV_JIT_MAX_SEGS; s++) free(m->ram[i].xhead[s]);
 #ifdef __APPLE__
@@ -598,6 +599,7 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
     r->code_blocks = calloc(pages, sizeof *r->code_blocks);
     r->write_seq = calloc(pages, sizeof *r->write_seq);
     r->wr_slot = calloc(pages, sizeof *r->wr_slot);
+    r->win_rw_mask = calloc(pages, sizeof *r->win_rw_mask);
     r->npages = pages;
     r->ijc_va = calloc(pages, sizeof *r->ijc_va);
     memset(r->xhead, 0, sizeof r->xhead);
@@ -613,7 +615,7 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
             mach_port_deallocate(mach_task_self(), port);
     }
 #endif
-    return r->code_pages && r->page_gen && r->sub_gen && r->straddle_sub && r->code_sub && r->code_blocks && r->write_seq && r->wr_slot && r->ijc_va ? 0 : -1;
+    return r->code_pages && r->page_gen && r->sub_gen && r->straddle_sub && r->code_sub && r->code_blocks && r->write_seq && r->wr_slot && r->win_rw_mask && r->ijc_va ? 0 : -1;
 }
 
 void hv_slot_tlist_insert(HvMachine *m, uint32_t sseg, uint32_t tseg, uint32_t idx) {

@@ -22,6 +22,7 @@ typedef struct HvRam {
     uint32_t *code_blocks; /* per 16 KB page: live translated blocks in cache; dropping to 0 unprotects recycled pages */
     uint32_t *write_seq; /* per 16 KB page: bumped by writes to code pages to synchronize with code_sub */
     uint64_t *wr_slot;   /* per 16 KB page: up to 4 writable TLB slots (16-bit slot+1 each; top 0xffffu = overflow) */
+    uint32_t *win_rw_mask; /* per 16 KB page: bitmask of pool windows [0..15] / win2 slabs [16..31] holding RW maps */
     /* Per page: the VA page (| 2) its blocks have been cached as branch targets under since its code last changed;
        0 none, ~0 more than one. So a code change drops just those cached targets (hv_invalidate_code). */
     uint64_t *ijc_va;

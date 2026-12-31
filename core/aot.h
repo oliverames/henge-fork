@@ -151,25 +151,26 @@ typedef struct HvAotPageVerify {
 
 /* Pack a 16-bit signed page slide ([-512 MB, +512 MB)) into bits [63:48] of an IJC code pointer
    so ASLR --pic targets hit the inline 2-way IJC data table with zero C dispatch calls. */
+/* Pack a 20-bit signed 16 KB page slide (±8 GB) into bits [63:44] of a 44-bit host code pointer. */
 static inline int hv_aot_pack_ijc_code(void *entry, uint64_t slide, int is_pic, uint32_t **out_code) {
     uintptr_t p = (uintptr_t)entry;
-    if ((p >> 48) != 0) return 0;
+    if ((p >> 44) != 0) return 0;
     if (!is_pic) {
         *out_code = (uint32_t *)entry;
         return 1;
     }
     if ((slide & (HV_AOT_PAGE_SIZE - 1u)) != 0) return 0;
     int64_t sp = (int64_t)slide >> HV_AOT_PAGE_SHIFT;
-    if (sp < -32768 || sp > 32767) return 0;
-    uint64_t packed = ((uint64_t)(uint16_t)(int16_t)sp << 48) | (uint64_t)p;
+    if (sp < -524288 || sp > 524287) return 0;
+    uint64_t packed = (((uint64_t)sp & 0xfffffull) << 44) | (uint64_t)p;
     *out_code = (uint32_t *)(uintptr_t)packed;
     return 1;
 }
 
 static inline void *hv_aot_unpack_ijc_code(HvCpu *cpu, void *raw) {
     uint64_t v = (uint64_t)(uintptr_t)raw;
-    if (cpu) cpu->aot_slide = (uint64_t)(((int64_t)v >> 48) << HV_AOT_PAGE_SHIFT);
-    return (void *)(uintptr_t)(v & 0x0000ffffffffffffull);
+    if (cpu) cpu->aot_slide = (uint64_t)(((int64_t)v >> 44) << HV_AOT_PAGE_SHIFT);
+    return (void *)(uintptr_t)(v & 0x00000fffffffffffull);
 }
 
 /* Open-addressed O(1) lookup bucket for (page_va, flags) -> (mod_idx, page_idx). */

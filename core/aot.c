@@ -899,10 +899,47 @@ uint64_t hv_aot_helper_c(HvCpu *cpu, const HvAotImports *imp, uintptr_t stub_ret
         return 0;
     }
     rt->stats.helper_calls++;
+    {
+        static int hdbg = -1;
+        if (hdbg < 0) hdbg = getenv("HV_AOT_DEBUG") != NULL;
+        if (hdbg) {
+            static struct { uint64_t pc; uint32_t insn; uint32_t op; uint64_t cnt; } htab[64];
+            static uint64_t htot;
+            uint32_t k = (uint32_t)((d->guest_pc >> 2) ^ (d->op * 2654435761u)) & 63u;
+            if (htab[k].pc == d->guest_pc && htab[k].op == d->op) htab[k].cnt++;
+            else if (htab[k].cnt < 4u) { htab[k].pc = d->guest_pc; htab[k].insn = d->guest_insn; htab[k].op = d->op; htab[k].cnt = 1u; }
+            else htab[k].cnt--;
+            if ((__atomic_add_fetch(&htot, 1, __ATOMIC_RELAXED) & 0x7ffffu) == 0) {
+                fprintf(stderr, "HV_AOT_DEBUG top helper (tot=%llu):", (unsigned long long)htot);
+                for (int j = 0; j < 6; j++) {
+                    int bi = -1; uint64_t bc = 0;
+                    for (int i = 0; i < 64; i++) if (htab[i].cnt > bc) { bc = htab[i].cnt; bi = i; }
+                    if (bi < 0 || bc == 0) break;
+                    fprintf(stderr, " pc=%#llx(op=%u,insn=%#010x:%llu)", (unsigned long long)htab[bi].pc, htab[bi].op, htab[bi].insn, (unsigned long long)bc);
+                    htab[bi].cnt = 0;
+                }
+                fprintf(stderr, "\n");
+            }
+        }
+    }
 
     if (d->op == HV_AOT_OP_HLE) {
         if (hv_hle_exec(cpu, (HvHleKind)d->flags)) {
-            return hv_aot_dispatch_c(cpu, imp, cpu->pc);
+            uint64_t rva = cpu->pc;
+            HvMachine *m = cpu->m;
+            if (m && (rva & 3u) == 0 && rva != m->stop_pc && rva != m->stop_pc2 &&
+                !__atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED) && !cpu->halted) {
+                uint32_t fl = aot_block_flags(cpu);
+                uint64_t rsalt = cpu->ret_salt[(fl & HV_BLOCK_EL1) != 0].v;
+                uint32_t ridx = (uint32_t)((rva >> 2) & ((1u << HV_RET_BITS) - 1u));
+                const uint64_t *re = (const uint64_t *)(const void *)(cpu->ret_tab[fl & (HV_IJC_TABLES - 1u)] + ridx * 16u);
+                if (re[0] == (rva ^ rsalt) && re[1]) {
+                    uint64_t r = re[1];
+                    if (!cpu->el) r |= HV_AOT_RES_RELOAD_WIN;
+                    return r;
+                }
+            }
+            return hv_aot_dispatch_c(cpu, imp, rva);
         }
         uint64_t hres = (uint64_t)((uintptr_t)mod->text_base + d->hot_join_off);
         if (!cpu->el) hres |= HV_AOT_RES_RELOAD_WIN;
@@ -1029,8 +1066,9 @@ HV_PRESERVE_MOST uint64_t hv_aot_dispatch_fast(HvCpu *cpu, const HvAotImports *i
     else __atomic_fetch_add(&rt->stats.dispatch_sc, 1u, __ATOMIC_RELAXED);
 
     uint32_t *ijc_code = NULL;
-    if (cpu->pc_state && cpu->pc_state->ijc &&
-        hv_aot_pack_ijc_code(entry, cpu->aot_slide, is_pic, &ijc_code)) {
+    int pack_ok = hv_aot_pack_ijc_code(entry, cpu->aot_slide, is_pic, &ijc_code);
+    int fill_ok = 0;
+    if (cpu->pc_state && cpu->pc_state->ijc && pack_ok) {
         HvBlock tb = {
             .va = target_va,
             .pa = pa,
@@ -1041,8 +1079,36 @@ HV_PRESERVE_MOST uint64_t hv_aot_dispatch_fast(HvCpu *cpu, const HvAotImports *i
             .pg = pg,
             .code = ijc_code,
         };
-        if (!hv_ijc_fill_checked(cpu, &tb))
+        fill_ok = hv_ijc_fill_checked(cpu, &tb);
+        if (!fill_ok)
             __atomic_fetch_add(&rt->stats.dispatch_fill_fail, 1u, __ATOMIC_RELAXED);
+    }
+    {
+        static int dfdbg = -1;
+        if (dfdbg < 0) dfdbg = getenv("HV_AOT_DEBUG") != NULL;
+        if (dfdbg) {
+            static struct { uint64_t va; uint64_t slide; uint32_t meta; uint64_t cnt; } dftab[128];
+            static uint64_t dftot;
+            uint32_t meta = ((uint32_t)is_pic) | ((uint32_t)pack_ok << 1) | ((uint32_t)fill_ok << 2) | ((flags & 1u) << 3);
+            uint32_t k = (uint32_t)((target_va >> 2) ^ (target_va >> 14) ^ (meta * 2654435761u)) & 127u;
+            if (dftab[k].va == target_va && dftab[k].meta == meta) dftab[k].cnt++;
+            else if (dftab[k].cnt < 4u) { dftab[k].va = target_va; dftab[k].slide = cpu->aot_slide; dftab[k].meta = meta; dftab[k].cnt = 1u; }
+            else dftab[k].cnt--;
+            if ((__atomic_add_fetch(&dftot, 1, __ATOMIC_RELAXED) & 0x7ffffu) == 0) {
+                fprintf(stderr, "HV_AOT_DEBUG top dispatch_fast (tot=%llu):", (unsigned long long)dftot);
+                for (int j = 0; j < 8; j++) {
+                    int bi = -1; uint64_t bc = 0;
+                    for (int i = 0; i < 128; i++) if (dftab[i].cnt > bc) { bc = dftab[i].cnt; bi = i; }
+                    if (bi < 0 || bc == 0) break;
+                    fprintf(stderr, " va=%#llx(pic=%u,pk=%u,fl=%u,sl=%#llx:%llu)",
+                            (unsigned long long)dftab[bi].va, dftab[bi].meta & 1u,
+                            (dftab[bi].meta >> 1) & 1u, (dftab[bi].meta >> 2) & 1u,
+                            (unsigned long long)dftab[bi].slide, (unsigned long long)bc);
+                    dftab[bi].cnt = 0;
+                }
+                fprintf(stderr, "\n");
+            }
+        }
     }
     return (uint64_t)(uintptr_t)entry;
 }

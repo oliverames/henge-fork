@@ -61,6 +61,7 @@ typedef struct HvWin2Slab {
     uint8_t *base;
     uint64_t lo, hi, size;
     uint32_t shift;
+    int pool_idx;       /* index in pool->slabs[] for HvRam.win_rw_mask bit (16 + pool_idx) */
     HvWindow *owner;    /* protected by pool->lock */
     uint64_t last_used; /* pool->clock timestamp for LRU replacement (protected by pool->lock) */
     int lock;           /* protects n, rw_n, evict_cursor, fail_streak, live[], slot[], and host mappings */
@@ -79,6 +80,7 @@ struct HvWindow {
     uint64_t va_lo;     /* lowest guest VA covered (0 or 4 GB) */
     uint64_t va_hi;     /* va_lo + size */
     uint64_t size;
+    int pool_idx;       /* index in pool->win[] for HvRam.win_rw_mask bit (pool_idx) */
     /* Up to 2 decoupled secondary heap slabs (win2a = win2[0], win2b = win2[1]), managed under pool->lock. */
     HvWin2Slab *win2[2];
     uint64_t win2_cand_tag;
@@ -1248,6 +1250,7 @@ retry_mode:;
             s->lo = ~0ull;
             s->size = win2_sz;
             s->shift = (uint32_t)win2_shift;
+            s->pool_idx = pool->nslabs;
             pool->slabs[pool->nslabs++] = s;
         }
     }
@@ -1275,6 +1278,7 @@ retry_mode:;
         w->va_lo = va_lo;
         w->va_hi = va_lo + size;
         w->size = size;
+        w->pool_idx = pool->nwin;
         pool->win[pool->nwin++] = w;
     }
     /* Never run with fewer windows than vCPUs: an unattached vCPU on HV_WINDOW_DUMMY_BASE takes a
@@ -1951,6 +1955,9 @@ int hv_window_try_drop_fast(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
     if (in_w1) {
         for (int i = 0; i < pool->nwin; i++) {
             HvWindow *w = pool->win[i];
+            uint64_t wt0 = __atomic_load_n(&w->ttbr0, __ATOMIC_ACQUIRE);
+            if (!wt0 && !__atomic_load_n(&w->n, __ATOMIC_ACQUIRE)) continue;
+            if (asid >= 0 && wt0 && (int)(wt0 >> 48) != asid && !range_hits_shared_mask(w, lo, w1_end)) continue;
             win_lock(w);
             uint64_t wt = __atomic_load_n(&w->ttbr0, __ATOMIC_RELAXED);
             int asid_match = asid < 0 || !wt || (int)(wt >> 48) == asid ||
@@ -2307,7 +2314,7 @@ static int range_hits_shared_mask(const HvWindow *w, uint64_t va_masked, uint64_
     uint32_t c0 = (uint32_t)((lo - slo) >> 25);
     uint32_t c1 = (uint32_t)((hi - 1 - slo) >> 25);
     for (uint32_t c = c0; c <= c1; c++)
-        if ((w->shared_mask[c >> 6] >> (c & 63)) & 1u) return 1;
+        if ((__atomic_load_n(&w->shared_mask[c >> 6], __ATOMIC_RELAXED) >> (c & 63)) & 1u) return 1;
     return 0;
 }
 
@@ -2337,6 +2344,9 @@ void hv_window_drop_range_asid(HvCpu *cpu, uint64_t va, uint64_t len, int asid) 
     if (hits_w1) {
         for (int i = 0; i < pool->nwin; i++) {
             HvWindow *w = pool->win[i];
+            uint64_t wt0 = __atomic_load_n(&w->ttbr0, __ATOMIC_ACQUIRE);
+            if (!wt0 && !__atomic_load_n(&w->n, __ATOMIC_ACQUIRE)) continue;
+            if (asid >= 0 && wt0 && (int)(wt0 >> 48) != asid && !range_hits_shared_mask(w, va_masked, w1_end)) continue;
             win_lock(w);
             uint64_t wt = __atomic_load_n(&w->ttbr0, __ATOMIC_RELAXED);
             if (w->n && (asid < 0 || !wt || (int)(wt >> 48) == asid || range_hits_shared_mask(w, va_masked, w1_end)))
@@ -2406,42 +2416,62 @@ void hv_window_drop_range_cpu(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
     }
 }
 
+static HvRam *ram_with(HvMachine *m, const uint8_t *host);
+
+static inline void win_note_rw_page(HvMachine *m, const uint8_t *host, uint32_t bit) {
+    if (!bit) return;
+    HvRam *r = ram_with(m, host);
+    if (!r || !r->win_rw_mask) return;
+    uint64_t pg = (uint64_t)(host - r->host) >> HV_TLB_PAGE_BITS;
+    if (pg < r->npages) __atomic_fetch_or(&r->win_rw_mask[pg], bit, __ATOMIC_RELEASE);
+}
+
 void hv_window_protect(HvCpu *cpu, const uint8_t *host_page) {
     HvMachine *m = cpu ? cpu->m : NULL;
     if (!m) return;
     HvWindowPool *pool = m->win_pool;
     if (pool) {
-        for (int p = 0; p < pool->nwin; p++) {
-            HvWindow *w = pool->win[p];
-            win_lock(w);
-            if (w->rw_n) {
-                for (uint32_t k = 0; k < w->n; k++) {
-                    uint32_t i = w->live[k];
-                    if (w->slot[i].rw && w->slot[i].host == host_page) {
-                        uint8_t *hp = win_host_for(w, w->slot[i].va);
-                        if (hp) mprotect(hp, WPAGE, PROT_READ);
-                        w->slot[i].rw = 0;
-                        if (w->rw_n) w->rw_n--;
+        HvRam *r = ram_with(m, host_page);
+        uint64_t pg = (r && r->win_rw_mask) ? ((uint64_t)(host_page - r->host) >> HV_TLB_PAGE_BITS) : 0;
+        int has_mask = (r && r->win_rw_mask && pg < r->npages);
+        uint32_t mask = has_mask ? __atomic_load_n(&r->win_rw_mask[pg], __ATOMIC_ACQUIRE) : ~0u;
+        if (mask || pool->nwin > 16 || pool->nslabs > 16) {
+            for (int p = 0; p < pool->nwin; p++) {
+                if (p < 16 && !(mask & (1u << p))) continue;
+                HvWindow *w = pool->win[p];
+                win_lock(w);
+                if (w->rw_n) {
+                    for (uint32_t k = 0; k < w->n; k++) {
+                        uint32_t i = w->live[k];
+                        if (w->slot[i].rw && w->slot[i].host == host_page) {
+                            uint8_t *hp = win_host_for(w, w->slot[i].va);
+                            if (hp) mprotect(hp, WPAGE, PROT_READ);
+                            w->slot[i].rw = 0;
+                            if (w->rw_n) w->rw_n--;
+                        }
                     }
                 }
+                if (has_mask && p < 16) __atomic_fetch_and(&r->win_rw_mask[pg], ~(1u << p), __ATOMIC_RELEASE);
+                win_unlock(w);
             }
-            win_unlock(w);
-        }
-        for (int j = 0; j < pool->nslabs; j++) {
-            HvWin2Slab *s = pool->slabs[j];
-            slab_lock(s);
-            if (s->rw_n && s->lo != ~0ull) {
-                for (uint32_t k = 0; k < s->n; k++) {
-                    uint32_t i = s->live[k];
-                    if (s->slot[i].rw && s->slot[i].host == host_page) {
-                        uint64_t va = s->slot[i].va;
-                        if (va >= s->lo && va < s->hi) mprotect(s->base + (va - s->lo), WPAGE, PROT_READ);
-                        s->slot[i].rw = 0;
-                        if (s->rw_n) s->rw_n--;
+            for (int j = 0; j < pool->nslabs; j++) {
+                if (j < 16 && !(mask & (1u << (16 + j)))) continue;
+                HvWin2Slab *s = pool->slabs[j];
+                slab_lock(s);
+                if (s->rw_n && s->lo != ~0ull) {
+                    for (uint32_t k = 0; k < s->n; k++) {
+                        uint32_t i = s->live[k];
+                        if (s->slot[i].rw && s->slot[i].host == host_page) {
+                            uint64_t va = s->slot[i].va;
+                            if (va >= s->lo && va < s->hi) mprotect(s->base + (va - s->lo), WPAGE, PROT_READ);
+                            s->slot[i].rw = 0;
+                            if (s->rw_n) s->rw_n--;
+                        }
                     }
                 }
+                if (has_mask && j < 16) __atomic_fetch_and(&r->win_rw_mask[pg], ~(1u << (16 + j)), __ATOMIC_RELEASE);
+                slab_unlock(s);
             }
-            slab_unlock(s);
         }
     }
     HvKernelWindow *kw = m->kwin;
@@ -2516,6 +2546,7 @@ static int map_run_locked(HvMachine *m, HvWindow *w, uint64_t va, const uint8_t 
         }
         return -1;
     }
+    uint32_t rw_bit = (rw && w->pool_idx >= 0 && w->pool_idx < 16) ? (1u << w->pool_idx) : 0u;
     for (uint32_t k = 0; k < run; k++) {
         uint64_t vk = va + (uint64_t)k * WPAGE;
         const uint8_t *hk = host0 + (uint64_t)k * WPAGE;
@@ -2524,7 +2555,10 @@ static int map_run_locked(HvMachine *m, HvWindow *w, uint64_t va, const uint8_t 
         w->slot[j].va = vk;
         w->slot[j].host = hk;
         w->slot[j].rw = (uint8_t)rw;
-        if (rw) w->rw_n++;
+        if (rw) {
+            w->rw_n++;
+            win_note_rw_page(m, hk, rw_bit);
+        }
         w->slot[j].pos = (uint16_t)w->n;
         w->live[w->n++] = (uint16_t)j;
     }
@@ -2544,6 +2578,7 @@ static int slab_map_run_locked(HvMachine *m, HvWin2Slab *s, uint64_t va, const u
         if (mr < 0) slab_unmap_range(s, va, bytes);
         return -1;
     }
+    uint32_t rw_bit = (rw && s->pool_idx >= 0 && s->pool_idx < 16) ? (1u << (16 + s->pool_idx)) : 0u;
     for (uint32_t k = 0; k < run; k++) {
         uint64_t vk = va + (uint64_t)k * WPAGE;
         const uint8_t *hk = host0 + (uint64_t)k * WPAGE;
@@ -2552,7 +2587,10 @@ static int slab_map_run_locked(HvMachine *m, HvWin2Slab *s, uint64_t va, const u
         s->slot[j].va = vk;
         s->slot[j].host = hk;
         s->slot[j].rw = (uint8_t)rw;
-        if (rw) s->rw_n++;
+        if (rw) {
+            s->rw_n++;
+            win_note_rw_page(m, hk, rw_bit);
+        }
         s->slot[j].pos = (uint16_t)s->n;
         s->live[s->n++] = (uint16_t)j;
     }
@@ -2966,6 +3004,8 @@ static int slab_signal(HvMachine *m, HvCpu *cpu, HvWindow *w, HvWin2Slab *s, uin
                         map_pages_host(m, hp, host0, WPAGE, 1) == 0) {
                         s->slot[existing].rw = 1;
                         s->rw_n++;
+                        if (s->pool_idx >= 0 && s->pool_idx < 16)
+                            win_note_rw_page(m, host0, 1u << (16 + s->pool_idx));
                         done = 1;
                         mapped_pages = 1;
                     }
@@ -3285,6 +3325,8 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                                map_pages_host(m, hp, host0, WPAGE, 1) == 0)) {
                         w->slot[existing].rw = 1;
                         w->rw_n++;
+                        if (w->pool_idx >= 0 && w->pool_idx < 16)
+                            win_note_rw_page(m, host0, 1u << w->pool_idx);
                         done = 1;
                         mapped_pages = 1;
                     }
@@ -3374,7 +3416,7 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
                     done = 1;
                     mapped_pages = run;
                     /* Bounded L3 neighbor prefault: cap extra non-contiguous vm_remap syscalls to 2 per SIGBUS
-                       (within a 64 KB cluster) so iOS XNU's global vm_map lock isn't hammered by 10+ fragmented
+                       (within a 64 KB cluster) so iOS/macOS XNU's global vm_map lock isn't hammered by fragmented
                        remaps per fault while preserving full 512 KB coalescing for contiguous physical runs. */
                     if (l3_host && run < 4u && w->n + 16u < MAXPAGES) {
                         uint64_t cl_lo = va & ~(4ull * WPAGE - 1);
