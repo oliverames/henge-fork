@@ -2369,6 +2369,9 @@ int hv_fast_slow_mem(HvCpu *cpu) {
 /* Pick the IJC salt for filling a block at va: shared_ijc_salt for verified dyld shared chunks, else ijc_salt[kernel]. */
 static uint64_t ijc_fill_salt(HvCpu *cpu, uint64_t va, int kernel) {
     if (kernel) return cpu->ijc_salt[1];
+    /* AOT emit_ijc_dispatch probes per-ASID cpu->ijc_salt[0] directly; fill under ijc_salt[0]
+       when AOT is active so shared-cache targets hit IJC instead of missing 100% on ijc_shared_salt. */
+    if (cpu->m && cpu->m->aot) return cpu->ijc_salt[0];
     uint64_t ssalt = cpu->ijc_shared_salt;
     if (ssalt && cpu->pc_state) {
         uint64_t c = ((va & 0x00ffffffffffffffull) - SHARED_LO) >> 25;

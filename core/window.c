@@ -1469,8 +1469,8 @@ HV_PRESERVE_MOST void hv_window_note_hi_refill(HvCpu *cpu, uint64_t va) {
     win_unlock(w);
 
     int have_both = (lo0 != ~0ull && lo1 != ~0ull);
-    if (!have_both && cnt < 8u) return;
-    if (have_both && cnt < 64u) return;
+    if (!have_both && cnt < 32u) return;
+    if (have_both && cnt < 128u) return;
 
     pool_lock(pool);
     if (cpu->pc_state->win != w) {
@@ -1508,7 +1508,7 @@ HV_PRESERVE_MOST void hv_window_note_hi_refill(HvCpu *cpu, uint64_t va) {
                     pick = s;
             }
         }
-        if (pick) {
+        if (pick && (!pick->owner || pick->owner == w || cnt >= 256u)) {
             if (pick->owner && pick->owner != w) {
                 HvWindow *prev = pick->owner;
                 if (prev->win2[0] == pick) {
