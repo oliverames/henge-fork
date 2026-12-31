@@ -487,7 +487,7 @@ _hv_ijc_thunk:
     tbz x12, #0, 2f
     bic x12, x12, #1
     isb                           // a block found in the hash may be one another CPU just wrote
-2:  ret x12
+2:  b Lbr_x12_aot_safe
 1:  ldr x15, [x14, #CPU_REFILL_RET]
     add x15, x15, #4
     ret x15
@@ -519,11 +519,11 @@ _hv_xjump_thunk:
     eor x15, x15, x13
     cbnz x15, 6f
     ldr x12, [x12, #8]
-    br x12
+    b Lbr_x12_aot_safe
 6:  ldp x15, x12, [x12, #16]
     eor x15, x15, x13
     cbnz x15, 7f
-    br x12
+    b Lbr_x12_aot_safe
 7:  // EL0 shared-region IJC fallback before calling C (only when target VA is in [6 GB, 14 GB))
     ldr x13, [x14, #CPU_REFILL_RET]
     ldr w15, [x13]
@@ -547,11 +547,11 @@ _hv_xjump_thunk:
     eor x15, x15, x13
     cbnz x15, 8f
     ldr x12, [x12, #8]
-    br x12
+    b Lbr_x12_aot_safe
 8:  ldp x15, x12, [x12, #16]
     eor x15, x15, x13
     cbnz x15, 1f
-    br x12
+    b Lbr_x12_aot_safe
 1:  // a miss: as hv_ijc_thunk, then leave if the block is not made yet
     ldr x13, [x14, #CPU_REFILL_RET]
     BEFORE_C
@@ -565,7 +565,7 @@ _hv_xjump_thunk:
     tbz x12, #0, 4f
     bic x12, x12, #1
     isb                           // as in hv_ijc_thunk
-4:  br x12
+4:  b Lbr_x12_aot_safe
 3:  stp x0, x1, [x14]             // leave with pc = the target (and the guest's x30: hv_exit saves it)
     ldr x0, [x13, #8]
     str x0, [x14, #CPU_PC]
