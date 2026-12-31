@@ -262,9 +262,9 @@ static int find_target_in_module(const Compiler *c, uint64_t target_va, uint32_t
         if (out_idx) *out_idx = idx;
         return 1;
     }
-    /* In mixed-ABI EL0 shards (e.g. arm64 + arm64e shared caches at the same VAs),
-       never hard-wire direct cross-page branches across pages without verifying the target PA hash. */
-    if (!(flags & HV_BLOCK_EL1) && (c->no_el0_cross_page || c->el0_has_multi_hash))
+    /* In mixed-ABI EL0 shards (e.g. arm64 + arm64e shared caches at the same VAs) or ASLR --pic shards
+       (where independently slid binaries can share capture-time VAs), never hard-wire cross-page branches. */
+    if (c->pic_mode || (!(flags & HV_BLOCK_EL1) && (c->no_el0_cross_page || c->el0_has_multi_hash)))
         return 0;
     uint32_t mask = c->pht_cap - 1u;
     uint32_t slot = page_key_hash(pva, flags) & mask;

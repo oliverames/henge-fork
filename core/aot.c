@@ -682,6 +682,29 @@ uint64_t hv_aot_slow_mem_c(HvCpu *cpu, const HvAotImports *imp, uintptr_t stub_r
 
     uint64_t slide = (mod->mem_mode & HV_AOT_MOD_PIC) ? cpu->aot_slide : 0ull;
     rt->stats.slow_mem_emulates++;
+    {
+        static int smdbg = -1;
+        if (smdbg < 0) smdbg = getenv("HV_AOT_DEBUG") != NULL;
+        if (smdbg) {
+            static struct { uint32_t insn; uint32_t rfl; uint64_t cnt; } stab[64];
+            static uint64_t stot;
+            uint32_t k = (d->guest_insn ^ (d->guest_insn >> 16)) & 63u;
+            if (stab[k].insn == d->guest_insn && stab[k].rfl == d->rflags) stab[k].cnt++;
+            else if (stab[k].cnt < 4u) { stab[k].insn = d->guest_insn; stab[k].rfl = d->rflags; stab[k].cnt = 1u; }
+            else stab[k].cnt--;
+            if ((__atomic_add_fetch(&stot, 1, __ATOMIC_RELAXED) & 0x7ffffu) == 0) {
+                fprintf(stderr, "HV_AOT_DEBUG top slow_mem_emul (tot=%llu):", (unsigned long long)stot);
+                for (int j = 0; j < 6; j++) {
+                    int bi = -1; uint64_t bc = 0;
+                    for (int i = 0; i < 64; i++) if (stab[i].cnt > bc) { bc = stab[i].cnt; bi = i; }
+                    if (bi < 0 || bc == 0) break;
+                    fprintf(stderr, " insn=%#010x(rfl=%#x:%llu)", stab[bi].insn, stab[bi].rfl, (unsigned long long)bc);
+                    stab[bi].cnt = 0;
+                }
+                fprintf(stderr, "\n");
+            }
+        }
+    }
     int aborted = hv_mem_emulate(cpu, d->guest_insn, d->guest_pc + slide);
     if (aborted) return 0;
 
