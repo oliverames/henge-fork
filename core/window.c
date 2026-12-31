@@ -2924,6 +2924,29 @@ static int slab_signal(HvMachine *m, HvCpu *cpu, HvWindow *w, HvWin2Slab *s, uin
         int r0 = hv_tlb_is_r(tag0) && hv_tlb_tag_va(tag0) == va;
         int w0 = hv_tlb_is_rw(tag0) && hv_tlb_tag_va(tag0) == va;
         if (!(write ? w0 : r0)) hv_tlb_refill(cpu, va, (uint32_t)(write ? 1 : 0));
+        /* If a guest store hits a writable JIT/code page (e.g. JSC emitting code into its RWX pool),
+           invalidate the page's stale code once via deadlock-free trylock so win1 can upgrade it to RW,
+           eliminating 100K/s repeated SIGBUS traps on subsequent 4-byte stores to the same page. */
+        if (write) {
+            uint64_t tag1 = e->tag;
+            int r1 = hv_tlb_is_r(tag1) && hv_tlb_tag_va(tag1) == va;
+            int w1 = hv_tlb_is_rw(tag1) && hv_tlb_tag_va(tag1) == va;
+            if (r1 && !w1) {
+                const uint8_t *h1 = (const uint8_t *)(uintptr_t)(va + (uint64_t)e->addend);
+                HvRam *r_cp = ram_with(m, h1);
+                if (r_cp && !r_cp->readonly) {
+                    uint64_t pg1 = (uint64_t)(h1 - r_cp->host) >> HV_TLB_PAGE_BITS;
+                    if (__atomic_load_n(&r_cp->code_pages[pg1], __ATOMIC_ACQUIRE)) {
+                        HvWalk wk;
+                        hv_mmu_walk(cpu, va, HV_ACC_WRITE, 0, &wk);
+                        if (!wk.fsc && wk.w && wk.block_size >= WPAGE) {
+                            if (hv_invalidate_code_trylock(m, r_cp->pa + (pg1 << HV_TLB_PAGE_BITS)))
+                                hv_tlb_refill(cpu, va, 1u);
+                        }
+                    }
+                }
+            }
+        }
     }
     slab_lock(s);
     uint64_t tag = e->tag;
@@ -3219,6 +3242,29 @@ int hv_window_signal(HvMachine *m, siginfo_t *info, void *ctx) {
         int r0 = hv_tlb_is_r(tag0) && hv_tlb_tag_va(tag0) == va;
         int w0 = hv_tlb_is_rw(tag0) && hv_tlb_tag_va(tag0) == va;
         if (!(write ? w0 : r0)) hv_tlb_refill(cpu, va, (uint32_t)(write ? 1 : 0));
+        /* If a guest store hits a writable JIT/code page (e.g. JSC emitting code into its RWX pool),
+           invalidate the page's stale code once via deadlock-free trylock so win1 can upgrade it to RW,
+           eliminating 100K/s repeated SIGBUS traps on subsequent 4-byte stores to the same page. */
+        if (write) {
+            uint64_t tag1 = e->tag;
+            int r1 = hv_tlb_is_r(tag1) && hv_tlb_tag_va(tag1) == va;
+            int w1 = hv_tlb_is_rw(tag1) && hv_tlb_tag_va(tag1) == va;
+            if (r1 && !w1) {
+                const uint8_t *h1 = (const uint8_t *)(uintptr_t)(va + (uint64_t)e->addend);
+                HvRam *r_cp = ram_with(m, h1);
+                if (r_cp && !r_cp->readonly) {
+                    uint64_t pg1 = (uint64_t)(h1 - r_cp->host) >> HV_TLB_PAGE_BITS;
+                    if (__atomic_load_n(&r_cp->code_pages[pg1], __ATOMIC_ACQUIRE)) {
+                        HvWalk wk;
+                        hv_mmu_walk(cpu, va, HV_ACC_WRITE, 0, &wk);
+                        if (!wk.fsc && wk.w && wk.block_size >= WPAGE) {
+                            if (hv_invalidate_code_trylock(m, r_cp->pa + (pg1 << HV_TLB_PAGE_BITS)))
+                                hv_tlb_refill(cpu, va, 1u);
+                        }
+                    }
+                }
+            }
+        }
     }
     win_lock(w);
     uint64_t tag = e->tag;

@@ -535,6 +535,7 @@ static inline void hv_slot_trash_push(HvMachine *m, uint32_t idx) {
 
 /* Drop the translations made from the RAM page holding pa (it was written, or the guest invalidated it). */
 void hv_invalidate_code(HvMachine *m, uint64_t pa);
+int hv_invalidate_code_trylock(HvMachine *m, uint64_t pa);
 /* Drop only the 2 KB slice(s) overlapping [pa, pa + len) when no straddling block covers them. */
 void hv_invalidate_code_range(HvMachine *m, uint64_t pa, uint64_t len);
 void hv_ret_clear(HvCpu *cpu);

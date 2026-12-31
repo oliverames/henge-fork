@@ -724,18 +724,27 @@ static inline uint64_t code_sub_mask(uint64_t off, uint64_t len) {
     return mask;
 }
 
-static void invalidate_code_impl(HvMachine *m, uint64_t pa, int slice) {
+static int invalidate_code_impl(HvMachine *m, uint64_t pa, int slice, int try_only) {
     HvRam *r = hv_ram_lookup(m, pa);
-    if (!r) return;
+    if (!r) return 0;
     uint64_t pg = (pa - r->pa) >> HV_TLB_PAGE_BITS;
-    if (!__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) return;
+    if (!__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) return 1;
     /* Blocks remember the generation they were made under; a stale one is
        retranslated the next time it is looked up. Under tr_mu so code_sub
        resets serialize cleanly with lookup() publishing new blocks. */
-    pthread_mutex_lock(&m->tr_mu);
+    if (try_only) {
+        if (__atomic_load_n(&m->stw_active, __ATOMIC_ACQUIRE)) return 0;
+        if (pthread_mutex_trylock(&m->tr_mu) != 0) return 0;
+        if (__atomic_load_n(&m->stw_active, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(&m->tr_mu);
+            return 0;
+        }
+    } else {
+        pthread_mutex_lock(&m->tr_mu);
+    }
     if (!r->code_pages[pg]) {
         pthread_mutex_unlock(&m->tr_mu);
-        return;
+        return 1;
     }
     int partial = (slice >= 0 && slice < 8 && !(r->straddle_sub[pg] & (1u << slice)));
     if (partial) {
@@ -795,14 +804,19 @@ static void invalidate_code_impl(HvMachine *m, uint64_t pa, int slice) {
                 uint32_t insn = 0x14000000u | (uint32_t)((hv_slot_dec(m, m->slot_stub[idx]) - site) & 0x3ffffff); /* back to its stub */
                 hv_jit_write(&m->jit, site, &insn, 4);
                 if (nsites == sites_cap) {
-                    size_t ncap = sites_cap * 2;
-                    uint32_t **nw = sites == sites_stack ? malloc(ncap * sizeof *nw) : realloc(sites, ncap * sizeof *nw);
-                    if (nw) {
-                        if (sites == sites_stack) memcpy(nw, sites_stack, nsites * sizeof *nw);
-                        sites = nw, sites_cap = ncap;
-                    } else {
+                    if (try_only) {
                         hv_jit_finish_words(&m->jit, sites, nsites);
                         nsites = 0;
+                    } else {
+                        size_t ncap = sites_cap * 2;
+                        uint32_t **nw = sites == sites_stack ? malloc(ncap * sizeof *nw) : realloc(sites, ncap * sizeof *nw);
+                        if (nw) {
+                            if (sites == sites_stack) memcpy(nw, sites_stack, nsites * sizeof *nw);
+                            sites = nw, sites_cap = ncap;
+                        } else {
+                            hv_jit_finish_words(&m->jit, sites, nsites);
+                            nsites = 0;
+                        }
                     }
                 }
                 sites[nsites++] = site;
@@ -849,20 +863,25 @@ static void invalidate_code_impl(HvMachine *m, uint64_t pa, int slice) {
         if (hv_self) hv_cpu_kick(hv_self);
         else hv_machine_kick_all(m);
     }
+    return 1;
 }
 
 void hv_invalidate_code(HvMachine *m, uint64_t pa) {
-    invalidate_code_impl(m, pa, -1);
+    (void)invalidate_code_impl(m, pa, -1, 0);
+}
+
+int hv_invalidate_code_trylock(HvMachine *m, uint64_t pa) {
+    return invalidate_code_impl(m, pa, -1, 1);
 }
 
 void hv_invalidate_code_range(HvMachine *m, uint64_t pa, uint64_t len) {
     if (!len) {
-        invalidate_code_impl(m, pa, -1);
+        (void)invalidate_code_impl(m, pa, -1, 0);
         return;
     }
     uint32_t s0 = (uint32_t)((pa & ((1u << HV_TLB_PAGE_BITS) - 1u)) >> 11);
     uint32_t s1 = (uint32_t)(((pa + len - 1u) & ((1u << HV_TLB_PAGE_BITS) - 1u)) >> 11);
-    invalidate_code_impl(m, pa, s0 == s1 ? (int)s0 : -1);
+    (void)invalidate_code_impl(m, pa, s0 == s1 ? (int)s0 : -1, 0);
 }
 
 void hv_dma_written(HvMachine *m, uint64_t pa, uint64_t len) {

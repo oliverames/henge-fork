@@ -2631,12 +2631,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 if (kw_tag != ~0ull && ((e->val_addr[op.rn] + (uint64_t)lo) >> kwin_shift) != kw_tag)
                     kwin_el1_ok = 0;
             }
-            int gwin_skip_store = (e->m && e->m->aot && grp->store && (!grp->need_slot || grp->has_slot) &&
-                                   !grp->has_align && len <= GROUP_SPAN &&
-                                   op.rn != 31 && op.rn != 29 &&
-                                   !(op.rn < 31 && ((e->sp_derived_mask >> op.rn) & 1u)));
             int gwin = (!e->in_cold && !e->flat)
-                     ? (!block_el1 && g_el == 0 && !gwin_skip_store && hv_window_has_primary(win_bits) ? 1 : kwin_el1_ok ? 2 : 0)
+                     ? (!block_el1 && g_el == 0 && hv_window_has_primary(win_bits) ? 1 : kwin_el1_ok ? 2 : 0)
                      : 0;
             grp->win = (uint8_t)gwin;
             if (gwin) {
@@ -3061,8 +3057,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         }
     }
     int swin_only = (win_bits == 1 || win_bits == 3);
-    int win1_skip_store = (e->m && e->m->aot && op.store && !sp_like && (literal || op.rn != 29));
-    int el0_win_ok = !block_el1 && g_el == 0 && !win1_skip_store &&
+    int el0_win_ok = !block_el1 && g_el == 0 &&
                      (hv_window_has_primary(win_bits) || (swin_only && !op.store && !rmw && !sp_like && addr != (int)HV_SCR1 && addr != (int)HV_SCR2));
     int win = !win_elig ? 0 : el0_win_ok ? 1 : kwin_el1_ok ? 2 : 0;
     /* Wave 80B: if compile-time const VA is known for an EL0 access and falls outside win1, swin, and win2,
@@ -5398,8 +5393,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
         if (kind != HV_INSN_MEMORY) break;
         HvMemOp op;
         if (get_memop(e, i, insn, &op) != 0) break;
-        int op_win = win_el0 && !((e->flags & HV_BLOCK_EL1) && (op.rn == 31 || op.rn == 29)) &&
-                     !(e->m && e->m->aot && !(e->flags & HV_BLOCK_EL1) && op.store && op.rn != 31 && op.rn != 29);
+        int op_win = win_el0 && !((e->flags & HV_BLOCK_EL1) && (op.rn == 31 || op.rn == 29));
         int64_t op_max_span = op_win ? WIN_GROUP_SPAN : GROUP_SPAN;
         if (group_op(&op, op_win)) {
             int b = op.rn;
@@ -5539,8 +5533,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
            and reload cpu->win_base, whereas EL1 groups may fall back to SW-TLB (out-of-kwin const VA, LDTR/STTR,
            or SP_TLB) and therefore require a real gaddend slot to avoid clobbering slot 0. */
         int is_win_el0 = !e->in_cold && !e->flat && !hv_knob[HV_K_TEST3] &&
-                         !(e->flags & HV_BLOCK_EL1) && hv_window_has_primary(hv_window_enabled()) &&
-                         !(e->m && e->m->aot && g->store && g->base != 31 && g->base != 29);
+                         !(e->flags & HV_BLOCK_EL1) && hv_window_has_primary(hv_window_enabled());
         if (!is_win_el0) g->live = 0;
         for (int s = 0; s < GROUP_SLOTS; s++)
             if (slot_free[s] <= g->first) {
