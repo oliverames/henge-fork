@@ -83,6 +83,19 @@ struct RootView: View {
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
             machines.collectImports()
+            // In Tap-and-go (Zero-JIT) mode, skip StikJIT/debugger attach and 1.5 GB JIT prewarm
+            // so launch is instant, needs zero pairing/VPN, and frees 1.56 GB RAM + 55 GB high-VA.
+            let env = ProcessInfo.processInfo.environment
+            let hasAOT = (Bundle.main.privateFrameworksURL.flatMap {
+                try? FileManager.default.contentsOfDirectory(atPath: $0.path)
+            })?.contains(where: { $0.hasPrefix("HengeAOT") && $0.hasSuffix(".framework") }) ?? false
+            let boostWanted = UserDefaults.standard.bool(forKey: "henge.boostMode")
+                || env["HV_BOOST"] != nil
+            let skipJIT = env["HV_NO_JIT"] != nil || env["HV_IPHONE_RULES"] != nil || (hasAOT && !boostWanted)
+            guard !skipJIT else {
+                HengeLog.log("jit", "Tap and go mode active: skipping JIT attach and prewarm (0 MB JIT)")
+                return
+            }
             jit.enableAtLaunchIfAsked()
             // StikDebug can launch Henge before it attaches. A task also runs
             // on the first appearance, when there may be no phase change.
