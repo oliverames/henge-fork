@@ -65,6 +65,7 @@
 #define ISLAND_OFF_DISPATCH 10u
 #define ISLAND_OFF_EXIT     14u
 #define ISLAND_WORDS        20u
+#define LLINT_STUB_WORDS    21u
 
 static inline int64_t sext(uint64_t v, int bits) {
     return (int64_t)(v << (64 - bits)) >> (64 - bits);
@@ -123,6 +124,7 @@ enum FixKind {
     FIX_LOCAL_HOT    = 1, /* branch to hot word offset in same page */
     FIX_LOCAL_COLD   = 2, /* branch to cold word offset in same page */
     FIX_ISLAND       = 3, /* B/BL to nearest trampoline island + island_sub */
+    FIX_LLINT_STUB   = 4, /* B to shared JSC LLInt direct jump-table stub */
 };
 
 typedef struct Fixup {
@@ -203,6 +205,11 @@ typedef struct Compiler {
     int no_el0_cross_page;
     int pic_mode;     /* --pic: ASLR-independent code keyed by (content_hash64, flags) */
     int64_t va_shift; /* --va-shift: signed byte shift applied to every manifest/input guest VA */
+    uint64_t llint_lo, llint_hi; /* --llint-range: JSC LLInt direct BR x17 jump table [lo, hi) */
+    uint32_t llint_shift;        /* power-of-two byte span >= (llint_hi - llint_lo) */
+    uint32_t llint_stub_word;    /* global word offset of L_aot_llint_stub */
+    uint32_t llint_br_hooks;     /* count of BR x17 sites lowered to 1-word direct jump table */
+    int has_llint_table;         /* 1 when at least 1 unique EL0 page lies in [llint_lo, llint_hi) */
     uint64_t *multi_vas;
     uint32_t nmulti_vas, cap_multi_vas;
     uint32_t hle_hooks;
@@ -1837,6 +1844,18 @@ static void aot_translate_branch_reg(Compiler *c, uint32_t insn, uint64_t pc) {
         return;
     }
 
+    /* JSC LLInt direct host jump table: 1 hot word `b L_aot_llint_stub` replaces 18-word IJC probe
+       on every BR x17 bytecode dispatch inside [llint_lo, llint_hi), keeping x13=win_base pinned! */
+    if (opc == 0u && rn == 17 && c->has_llint_table && !c->pic_mode &&
+        !(c->cur->flags & HV_BLOCK_EL1) && !c->cur->is_multi_hash &&
+        pc >= c->llint_lo && pc < c->llint_hi) {
+        uint32_t b_at = cur_pos(c);
+        emit(c, B_OP);
+        add_fixup(c, b_at, 0, FIX_LLINT_STUB, 0, 0, 0);
+        c->llint_br_hooks++;
+        return;
+    }
+
     /* BR / BLR / RET xN (N != 30): load target VA into x15. */
     if (rn == 31) emit(c, 0xd2800000u | HV_SCR2);
     else if (is_stolen(rn)) emit(c, LDR_X(HV_SCR2, HV_HOST_CPU, slot_of(rn)));
@@ -2431,6 +2450,10 @@ static void pass3_layout_and_patch(Compiler *c, IslandInfo **out_islands, uint32
     uint32_t cur_word = 0;
     isl[nisl++].global_word = cur_word;
     cur_word += ISLAND_WORDS;
+    if (c->has_llint_table) {
+        c->llint_stub_word = cur_word;
+        cur_word += LLINT_STUB_WORDS;
+    }
 
     for (uint32_t pi = 0; pi < c->npages; pi++) {
         AotPage *p = &c->pages[pi];
@@ -2472,6 +2495,9 @@ static void pass3_layout_and_patch(Compiler *c, IslandInfo **out_islands, uint32
                 break;
             case FIX_ISLAND:
                 dst_global = isl[p->island_idx].global_word + f->island_sub;
+                break;
+            case FIX_LLINT_STUB:
+                dst_global = c->llint_stub_word;
                 break;
             }
             int64_t delta = (int64_t)dst_global - (int64_t)src_global;
@@ -2555,7 +2581,44 @@ static void pass4_emit_asm(const Compiler *c, const IslandInfo *isl, uint32_t ni
     for (uint32_t pi = 0; pi < c->npages; pi++) {
         const AotPage *p = &c->pages[pi];
         while (next_isl < nisl && isl[next_isl].global_word < p->global_hot_word) {
-            emit_island_asm(out, next_isl++);
+            uint32_t idx = next_isl++;
+            emit_island_asm(out, idx);
+            if (idx == 0u && c->has_llint_table) {
+                uint64_t lo = c->llint_lo;
+                fprintf(out,
+                    "L_aot_llint_stub:\n"
+                    "    ldr  w12, [x14, #0x600]\n"
+                    "    cbnz w12, 1f\n"
+                    "    movz x12, #0x%x\n"
+                    "    movk x12, #0x%x, lsl #16\n"
+                    "    movk x12, #0x%x, lsl #32\n"
+                    "    sub  x12, x17, x12\n"
+                    "    extr x15, x12, x12, #2\n"
+                    "    lsr  x15, x15, #%u\n"
+                    "    cbnz x15, 2f\n"
+                    "    adrp x15, L_aot_llint_tab@PAGE\n"
+                    "    add  x15, x15, L_aot_llint_tab@PAGEOFF\n"
+                    "    ldr  w12, [x15, x12]\n"
+                    "    cbz  w12, 2f\n"
+                    "    adrp x15, L_aot_text_base@PAGE\n"
+                    "    add  x15, x15, L_aot_text_base@PAGEOFF\n"
+                    "    add  x12, x15, x12\n"
+                    "    br   x12\n"
+                    "1:  mov  x15, x17\n"
+                    "    b    L_aot_island_0 + %u\n"
+                    "2:  mov  x15, x17\n"
+                    "    b    L_aot_island_0 + %u\n"
+                    "    .if (. - L_aot_llint_stub) != %u\n"
+                    "    .error \"AOT LLInt stub size mismatch\"\n"
+                    "    .endif\n",
+                    (unsigned)(lo & 0xffffu),
+                    (unsigned)((lo >> 16) & 0xffffu),
+                    (unsigned)((lo >> 32) & 0xffffu),
+                    c->llint_shift - 2u,
+                    ISLAND_OFF_EXIT * 4u,
+                    ISLAND_OFF_DISPATCH * 4u,
+                    LLINT_STUB_WORDS * 4u);
+            }
         }
         fprintf(out, "// Page %u: va=0x%" PRIx64 " flags=0x%x ninsns=%u hot=%u cold=%u\n",
                 pi, p->guest_va, p->flags, p->ninsns, p->hot.len, p->cold.len);
@@ -2601,6 +2664,36 @@ static void pass4_emit_asm(const Compiler *c, const IslandInfo *isl, uint32_t ni
             fputc('\n', out);
             i += chunk;
         }
+    }
+
+    if (c->has_llint_table) {
+        uint32_t nent = 1u << (c->llint_shift - 2u);
+        uint32_t *tab = calloc(nent, sizeof *tab);
+        if (!tab) { perror("calloc"); exit(1); }
+        for (uint32_t pi = 0; pi < c->npages; pi++) {
+            const AotPage *p = &c->pages[pi];
+            if ((p->flags & HV_BLOCK_EL1) || p->is_multi_hash) continue;
+            if (p->guest_va < c->llint_lo || p->guest_va >= c->llint_hi) continue;
+            uint32_t base_idx = (uint32_t)((p->guest_va - c->llint_lo) >> 2);
+            for (uint32_t j = 0; j < p->ninsns && base_idx + j < nent; j++) {
+                if (!p->insn_clean[j]) continue;
+                tab[base_idx + j] = (p->global_hot_word + p->hot_off[j]) * 4u;
+            }
+        }
+        fprintf(out, "\n    .p2align 2\n");
+        fprintf(out, "L_aot_llint_tab:\n");
+        for (uint32_t i = 0; i < nent; ) {
+            uint32_t chunk = nent - i;
+            if (chunk > 8u) chunk = 8u;
+            fputs("    .long ", out);
+            for (uint32_t k = 0; k < chunk; k++) {
+                if (k) fputs(", ", out);
+                fprintf(out, "0x%x", tab[i + k]);
+            }
+            fputc('\n', out);
+            i += chunk;
+        }
+        free(tab);
     }
 
     fprintf(out, "\n    .p2align 3\n");
@@ -2922,6 +3015,12 @@ int main(int argc, char **argv) {
             load_multi_hash_file(&c, argv[++i]);
         } else if (!strcmp(argv[i], "--va-shift") && i + 1 < argc) {
             c.va_shift = strtoll(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--llint-range") && i + 1 < argc) {
+            const char *arg = argv[++i];
+            const char *colon = strchr(arg, ':');
+            if (!colon) { fprintf(stderr, "henge_aot: --llint-range expects lo:hi\n"); return 1; }
+            c.llint_lo = strtoull(arg, NULL, 0);
+            c.llint_hi = strtoull(colon + 1, NULL, 0);
         } else if (!strcmp(argv[i], "--pic")) {
             c.pic_mode = 1;
             c.no_el0_cross_page = 1;
@@ -2937,6 +3036,10 @@ int main(int argc, char **argv) {
     if (c.va_shift) {
         for (uint32_t i = 0; i < c.nhle_rules; i++)
             if (c.hle_rules[i].va_hint) c.hle_rules[i].va_hint = (uint64_t)((int64_t)c.hle_rules[i].va_hint + c.va_shift);
+        if (c.llint_hi > c.llint_lo) {
+            c.llint_lo = (uint64_t)((int64_t)c.llint_lo + c.va_shift);
+            c.llint_hi = (uint64_t)((int64_t)c.llint_hi + c.va_shift);
+        }
     }
     if (manifest) load_manifest(&c, manifest);
     for (int i = 0; i < nsegs; i++)
@@ -2953,6 +3056,22 @@ int main(int argc, char **argv) {
     }
 
     build_page_index(&c);
+    if (!c.pic_mode && c.llint_hi > c.llint_lo) {
+        uint64_t span = c.llint_hi - c.llint_lo;
+        uint32_t sh = 14u;
+        while ((1ull << sh) < span && sh < 22u) sh++;
+        if ((1ull << sh) >= span) {
+            for (uint32_t pi = 0; pi < c.npages; pi++) {
+                const AotPage *p = &c.pages[pi];
+                if (!(p->flags & HV_BLOCK_EL1) && !p->is_multi_hash &&
+                    p->guest_va >= c.llint_lo && p->guest_va < c.llint_hi) {
+                    c.has_llint_table = 1;
+                    c.llint_shift = sh;
+                    break;
+                }
+            }
+        }
+    }
     pass1_scan_targets(&c);
     pass2_translate_pages(&c);
 
@@ -3019,12 +3138,12 @@ int main(int argc, char **argv) {
                 if (!c.pages[pi].insn_clean[j]) tnoent++;
         }
         printf("henge_aot: mode=%s pages=%u insns=%" PRIu64 " hot_words=%" PRIu64 " (%.2f w/i) "
-               "cold_words=%" PRIu64 " (%.2f w/i) total_words=%u (%.2f w/i) no_entry=%" PRIu64 " (%.1f%%) slow_mem=%" PRIu64 " helpers=%" PRIu64 " hle_hooks=%u\n",
+               "cold_words=%" PRIu64 " (%.2f w/i) total_words=%u (%.2f w/i) no_entry=%" PRIu64 " (%.1f%%) slow_mem=%" PRIu64 " helpers=%" PRIu64 " hle_hooks=%u llint_br=%u\n",
                c.mem_mode == HV_AOT_MEM_WIN1 ? "win1" : "swtlb",
                c.npages, tinsns, thot, tinsns ? (double)thot / (double)tinsns : 0.0,
                tcold, tinsns ? (double)tcold / (double)tinsns : 0.0,
                total_words, tinsns ? (double)total_words / (double)tinsns : 0.0,
-               tnoent, tinsns ? 100.0 * (double)tnoent / (double)tinsns : 0.0, tsm, thlp, c.hle_hooks);
+               tnoent, tinsns ? 100.0 * (double)tnoent / (double)tinsns : 0.0, tsm, thlp, c.hle_hooks, c.llint_br_hooks);
     }
 
     for (uint32_t pi = 0; pi < c.npages; pi++) {
