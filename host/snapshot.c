@@ -29,6 +29,7 @@
 #include "pvg_lite.h"
 #include "sysreg.h"
 #include "vm.h"
+#include "window.h"
 
 #define SNAP_MAGIC "HENGESN1"
 #define SNAP_VERSION 1
@@ -748,6 +749,7 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
         HvCpu *c = hv_vm_cpu(i);
         cpu_put(c, &cs[i]);
         c->cntvoff = m->cntvoff;
+        hv_window_switch(c, 0, c->ttbr0_el1, (c->ttbr0_el1 & 0x0000ffffffffffffull) != 0, 0, 0, NULL, 0);
     }
     hv_pcie_rebuild_bars(b->pcie);
     hv_gicv3_update(b->gic);
