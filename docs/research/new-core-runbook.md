@@ -102,8 +102,19 @@
       - During Speedometer 3.0 (`t = 50–70 s`): **`aot_time = 88.4–93.1%`**, **`interp_time = 6.9–11.6%`** (`15–28M` insns/s), **`hash_mismatches = 0`**, `IPC = 2.61–3.52`, **`slow_mem = 1,008–1,373K/s` (`refill 506–528K/s`, `emul 503–881K/s`!)**, `dispatch = 945–1,481K/s` (`hits 539–871K/s`).
       - **`SPAWN_50` root cause (`20–24 ms` vs `8.84 ms` Ref JIT):** During `SPAWN_300` (`t = 20–35 s`), **`interp_time = 20.9–31.2%`** (`64–86M` insns/s, `600K–1,273K` interp calls/s) and **`100%` of top dispatch misses are `[4–6 GB)` ASLR binaries** (`/usr/lib/dyld` at `0x100110000–0x100270000`, `python3`, `WebContent`, `Safari`), bouncing `1.2–2.0M/s` between interpreter and signed AOT.
   - **Root-caused `--pic` `sshd` failure:** `find_target_in_module` (`tools/henge_aot.c:267`) did not disable cross-page direct branches in `pic_mode`, hard-wiring branches across independent ASLR binaries when a shard had unique capture VAs.
+- **2026-12-30 20:20–21:25:** **MILESTONE — Zero-JIT Signed AOT Swing 1 (`win1`) Beats Reference JIT by +27.3% (`+46%` Peak, `1.51×` Faster Sync!):**
+  - Fixed ASLR `--pic` live `sshd` failure (`core/dispatch.c:fast_resume` was inserting `--pic` entries into `ijc_tab`, leaving `cpu->aot_slide = 0` after `ERET`; `tools/henge_aot.c` now forbids cross-page direct branches in `pic_mode`). All 31 modules (`59,405` signed pages) load cleanly (`SSH_READY 6 s`, `aot_time = 99.8–99.9%`, `interp_time = 0.1–0.2%`, `PRE_SPAWN_50` cut from `24.06 ms -> 10.76 ms`).
+  - Added **Zero-NEON `HV_PRESERVE_MOST` fast paths** (`core/aot.c`, verified zero NEON instructions via `objdump`, `test_aot` 0 failures): `PRE_SPAWN_50 = 9.80 ms` (within `1.11×` of Reference JIT `8.84 ms`!), `swtlb` Speedometer 3.0 = `2.34 ± 0.12` (`211 s`, `Sync 9,976.8 ms`).
+  - Built & fixed **Swing 1 (`--mem win1 --win-bits 34`, `HV_EL0_WINDOW=34 HV_SHARED_KEEP=1`)**:
+    1. Shared-cache hot code dropped from **`3.45 w/i` -> `2.03–2.19 w/i`** (PIC `4.25 -> 2.54–2.97 w/i`).
+    2. Routed `rmw` (`CAS`/`LDADD`) and `vec_kind` (`LD1`/`ST1`) to inline SW-TLB in `win1` mode (`11c23a8`), cutting `slow_mem` **10×** (`1,848K/s -> 100–171K/s`) and `slow_mem emul` **23×** (`1,712K/s -> 37–82K/s`, `page end = 0`, `PRE_COPY_320MB = 18.57 ms` = `2.23×` faster than Reference JIT).
+    3. Fixed `hv_tlb_flush_local` / `hv_window_drop_cpu` (`1d10024`) so CPU-local `TLBI VMALLE1` (`crm=7`) drops only the issuing CPU's attached window instead of nuking all 16 pool windows (`SSH_READY 89 s -> 9 s`, `el0 window faults/s 65K/s -> 8–19K/s`, host kernel CPU `148% -> 23–33%`).
+  - **Headline Mac Result (`zerojit_win1_v3_sp3`, 100% Zero-JIT `HV_IPHONE_RULES=1`, 0 bytes JIT, Safari JSC JIT OFF):**
+    - **Speedometer 3.0: `3.68 ± 0.30`** (`171 s`, steady-state iterations 2–9: `[3.77, 3.83, 3.85, 4.01, 3.76, 4.22, 3.40, 3.93]`, **peak `4.22`**) vs **Reference JIT (JSC JIT OFF) `2.89 ± 0.12`** (**`+27.3%` mean, `+46.0%` peak!**) and **Zero-JIT `swtlb` `2.34 ± 0.12`** (**`+57.3%`!**).
+    - **Sync / Async:** **`Sync = 5,618.0 ms (70.4%)`** vs Reference JIT **`8,462.2 ms`** (**`1.51×` faster Sync execution with zero JIT!**); `Async = 2,366.5 ms (29.6%)`.
+    - `TodoMVC-jQuery 1,177.9 ms` (vs `1,955.6 ms` `swtlb` = `1.66×`), `TodoMVC-React-Redux 761.4 ms` (vs `1,454.6 ms` = `1.91×`), `React-Stockcharts-SVG 748.1 ms` (vs `1,405.0 ms` = `1.88×`).
 - **Next (in order):**
-  1. Fix `--pic` (`|| c->pic_mode` in `find_target_in_module`), recompile `aot_pic_v5`, and verify live `sshd` + `SPAWN_50` + Zero-JIT Speedometer 3.0 with `[4–6 GB)` in signed AOT.
-  2. Rebuild **Swing 1 (`win1`)** (`--mem win1 --win-bits 34`) with the multi-hash fix + inline `EXCL`/sysregs + `HV_SHARED_KEEP=1` (keeping `[6–14 GB)` shared-cache mappings warm across spawns) and benchmark Speedometer 3.0 + `SPAWN_50` + `JSC_20M_LLINT`.
-  3. Inline the `503–881K/s` `slow_mem emul` culprit + enable safe single-hash cross-page chaining inside `[6–14 GB)` shared cache.
-  4. Finish Display 1440p/4K Fixes #2/#3 and check iOS Xcode build.
+  1. Fix **`win1`'s `HV_AOT_NO_ENTRY` misses** (`interp_time` jumped `0.1% -> 11–15%` in `win1` because `insn_clean[i]` was cleared whenever `pin_win == 1`!) — eliminating that `12–15%` interpreter fallback should push Zero-JIT past **`4.3+`** immediately!
+  2. Add **Swing 1 `win2` (`[448–512 GB)` Gigacage/heap hardware window)** inside `win1`'s cold path so JS/DOM object accesses stop taking 12-word `cold_swtlb` + `140K/s` refills!
+  3. Investigate `fffffe0020427a54` (`126–226/s` local `TLBI VMALLE1`) and `SPAWN_50` (`34 ms` in `win1` vs `9.8 ms` in `swtlb`).
+  4. Land Display 1440p/4K Fix #3 (`op == 0x3f` `MTLPurgeableStateVolatile`) & Fix #2 (cursor overlay `CALayer`), and verify iOS arm64 Xcode build.
