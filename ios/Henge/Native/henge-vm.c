@@ -229,6 +229,7 @@ int henge_vm_continue(void) {
 /* Discover embedded signed AOT frameworks under <AppBundle>/Frameworks/HengeAOT*.framework
    and populate HV_AOT if not already configured via environment. Returns count discovered. */
 static int discover_bundled_aot(void) {
+    if (getenv("HV_NO_AOT")) return 0;
     const char *existing = getenv("HV_AOT");
     if (existing && existing[0]) return 1;
     char exe[1024];
