@@ -650,9 +650,12 @@ int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errl
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+    HvCpu *c0 = hv_vm_cpu(0);
     fprintf(stderr, "hengevm: snapshot: saved %d CPUs and %llu MB of RAM (%llu pages with data) in %llu MB, %.2f s "
-                    "(compressing %.2f s alongside writing %.2f s; %.2f s waiting for compression)\n", ncpus, (unsigned long long)(b->ram_size >> 20),
-            (unsigned long long)stored, (unsigned long long)(t.total >> 20), secs, pack_secs, write_secs, wait_secs);
+                    "(compressing %.2f s alongside writing %.2f s; %.2f s waiting for compression) cpu0 vbar_el1=%#llx\n",
+            ncpus, (unsigned long long)(b->ram_size >> 20),
+            (unsigned long long)stored, (unsigned long long)(t.total >> 20), secs, pack_secs, write_secs, wait_secs,
+            c0 ? (unsigned long long)c0->vbar_el1 : 0ull);
     return 0;
 }
 
@@ -755,8 +758,9 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
     hv_gicv3_update(b->gic);
     if (b->snd) hv_virtio_snd_resume(b->snd);
     clock_gettime(CLOCK_MONOTONIC, &t1);
-    fprintf(stderr, "hengevm: snapshot: restored a Mac saved %lld s ago, in %.2f s (reading RAM %.2f s, decompressing %.2f s alongside)\n",
+    HvCpu *c0 = hv_vm_cpu(0);
+    fprintf(stderr, "hengevm: snapshot: restored a Mac saved %lld s ago, in %.2f s (reading RAM %.2f s, decompressing %.2f s alongside) cpu0 vbar_el1=%#llx\n",
             (long long)(time(NULL) - h.saved_at), (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9,
-            read_secs, unpack_secs);
+            read_secs, unpack_secs, c0 ? (unsigned long long)c0->vbar_el1 : 0ull);
     return 0;
 }
