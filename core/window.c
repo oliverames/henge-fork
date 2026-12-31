@@ -2210,10 +2210,19 @@ void hv_window_drop_asid(HvCpu *cpu, int asid) {
     pool_lock(pool);
     for (int i = 0; i < pool->nwin; i++) {
         HvWindow *w = pool->win[i];
-        if (asid < 0 || !w->ttbr0 || (int)(w->ttbr0 >> 48) == asid) {
+        if (asid < 0 || (w->ttbr0 && (int)(w->ttbr0 >> 48) == asid)) {
             int idle = (w->refcount == 0);
             win_lock(w);
-            drop_all_locked(w);
+            int keep_shared = (asid >= 0 && idle && hv_knob[HV_K_SHAREDKEEP] && w->n &&
+                               (w->shared_mask[0] | w->shared_mask[1] | w->shared_mask[2] | w->shared_mask[3]));
+            if (keep_shared) {
+                /* Process teardown (TLBI ASIDE1): keep verified [6,14 GB) RO shared-cache pages warm in
+                   this idle window so the next spawned process inherits them via L2-descriptor check in
+                   hv_window_switch instead of re-SIGBUSing 400+ shared-cache pages per fork/exec! */
+                drop_except_locked(w, WIN_SHARED_LO, w->shared_mask, WIN_SHARED_CHUNKS);
+            } else {
+                drop_all_locked(w);
+            }
             w->swin_ok_gen = 0;
             w->swin_eligible = 0;
             if (idle) {
