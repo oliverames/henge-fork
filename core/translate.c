@@ -2631,7 +2631,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 if (kw_tag != ~0ull && ((e->val_addr[op.rn] + (uint64_t)lo) >> kwin_shift) != kw_tag)
                     kwin_el1_ok = 0;
             }
-            int gwin_skip_store = (e->m && e->m->aot && grp->store && !grp->has_align && len <= GROUP_SPAN &&
+            int gwin_skip_store = (e->m && e->m->aot && grp->store && (!grp->need_slot || grp->has_slot) &&
+                                   !grp->has_align && len <= GROUP_SPAN &&
                                    op.rn != 31 && op.rn != 29 &&
                                    !(op.rn < 31 && ((e->sp_derived_mask >> op.rn) & 1u)));
             int gwin = (!e->in_cold && !e->flat)
@@ -5538,7 +5539,8 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
            and reload cpu->win_base, whereas EL1 groups may fall back to SW-TLB (out-of-kwin const VA, LDTR/STTR,
            or SP_TLB) and therefore require a real gaddend slot to avoid clobbering slot 0. */
         int is_win_el0 = !e->in_cold && !e->flat && !hv_knob[HV_K_TEST3] &&
-                         !(e->flags & HV_BLOCK_EL1) && hv_window_has_primary(hv_window_enabled());
+                         !(e->flags & HV_BLOCK_EL1) && hv_window_has_primary(hv_window_enabled()) &&
+                         !(e->m && e->m->aot && g->store && g->base != 31 && g->base != 29);
         if (!is_win_el0) g->live = 0;
         for (int s = 0; s < GROUP_SLOTS; s++)
             if (slot_free[s] <= g->first) {
