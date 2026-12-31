@@ -3381,12 +3381,8 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
         return 2;
     }
     uint32_t flags = cpu->el ? HV_BLOCK_EL1 : 0u;
-    if (cpu->el) {
-        if (cpu->spsel) flags |= HV_BLOCK_SPX;
-        if (cpu->pstate_extra & HV_PSTATE_PAN) flags |= HV_BLOCK_PAN;
-    } else if (cpu->sctlr_el1 & (1ull << 31)) {
-        flags |= HV_BLOCK_ENIA;
-    }
+    if (cpu->el && cpu->spsel) flags |= HV_BLOCK_SPX;
+    if (cpu->el && (cpu->pstate_extra & HV_PSTATE_PAN)) flags |= HV_BLOCK_PAN;
     uint32_t fpen = (uint32_t)((cpu->cpacr_el1 >> 20) & 3u);
     if (fpen == 0 || fpen == 2 || (fpen == 1 && cpu->el == 0)) flags |= HV_BLOCK_FPOFF;
     int kernel = (flags & HV_BLOCK_EL1) != 0;

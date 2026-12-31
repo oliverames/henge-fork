@@ -1557,7 +1557,8 @@ static void aot_translate_mem(Compiler *c, uint32_t insn, uint64_t pc) {
     uint32_t join_w = cur_pos(c);
     int can_refill = (op.bytes <= 64u);
     uint32_t align_bit = (op.align && op.bytes > 1u) ? (1u << 10) : 0u;
-    uint32_t rflags = (can_refill ? (HV_AOT_SLOW_CAN_REFILL | (1u << 9) | align_bit) : 0u) |
+    uint32_t rflags = (is_el0_win1(c) ? HV_AOT_SLOW_RELOAD_WIN : 0u) |
+                      (can_refill ? (HV_AOT_SLOW_CAN_REFILL | (1u << 9) | align_bit) : 0u) |
                       (op.store ? 1u : 0u) | ((uint32_t)el_idx << 1) | ((op.bytes - 1u) << 3);
     add_slow_mem(c, ret_w, retry_w, join_w, fault_w, pc, insn, rflags);
 }

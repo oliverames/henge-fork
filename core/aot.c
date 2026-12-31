@@ -271,12 +271,8 @@ __asm__(
 
 static uint32_t aot_block_flags(const HvCpu *cpu) {
     uint32_t flags = cpu->el ? HV_BLOCK_EL1 : 0;
-    if (cpu->el) {
-        if (cpu->spsel) flags |= HV_BLOCK_SPX;
-        if (cpu->pstate_extra & HV_PSTATE_PAN) flags |= HV_BLOCK_PAN;
-    } else if (cpu->sctlr_el1 & (1ull << 31)) {
-        flags |= HV_BLOCK_ENIA;
-    }
+    if (cpu->el && cpu->spsel) flags |= HV_BLOCK_SPX;
+    if (cpu->el && (cpu->pstate_extra & HV_PSTATE_PAN)) flags |= HV_BLOCK_PAN;
     uint32_t fpen = (cpu->cpacr_el1 >> 20) & 3;
     if (fpen == 0 || fpen == 2 || (fpen == 1 && cpu->el == 0)) flags |= HV_BLOCK_FPOFF;
     return flags;
