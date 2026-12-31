@@ -394,9 +394,6 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
             }
         }
         free(copy);
-        /* AOT inline IJC probes cpu->ijc_salt[kernel]; disable separate shared_ijc_salt so 100% of
-           AOT IJC fills hit inline on the first probe. */
-        hv_knob[HV_K_SHAREDIJC] = 0;
         fprintf(stderr, "hengevm: HV_AOT: %u module(s) active, %u total pages indexed\n",
                 m.aot->nmodules, m.aot->ht_count);
     }
