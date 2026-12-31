@@ -203,6 +203,8 @@ typedef struct Compiler {
     uint32_t kwin_shift;
     int el0_has_multi_hash;
     int no_el0_cross_page;
+    int win1_safe_stores; /* --win1-safe-stores: route EL0 non-stack stores to SW-TLB (avoids code_pages/COW SIGBUS) */
+    int force_enia;       /* --force-enia: tag non-EL1 pages with HV_BLOCK_ENIA (arm64e-only safe cross-page) */
     int pic_mode;     /* --pic: ASLR-independent code keyed by (content_hash64, flags) */
     int64_t va_shift; /* --va-shift: signed byte shift applied to every manifest/input guest VA */
     uint64_t llint_lo, llint_hi; /* --llint-range: JSC LLInt direct BR x17 jump table [lo, hi) */
@@ -1015,7 +1017,8 @@ static void aot_translate_mem(Compiler *c, uint32_t insn, uint64_t pc) {
                   ((op.mode == HV_ADDR_OFFSET || op.mode == HV_ADDR_PRE) && op.imm == 0));
 
     /* ---- Mode 1: Swing 1 Direct Hardware-Window Fast Path (--mem=win1) ---- */
-    int win_use_el0 = (c->mem_mode == HV_AOT_MEM_WIN1) && !block_el1 && el_idx == 0;
+    int win_use_el0 = (c->mem_mode == HV_AOT_MEM_WIN1) && !block_el1 && el_idx == 0 &&
+                      !(c->win1_safe_stores && op.store && (literal || (op.rn != 31 && op.rn != 29)));
     int win_use_el1 = (c->mem_mode == HV_AOT_MEM_WIN1) && block_el1 && el_idx >= 1;
     int win_ok_mode = (win_use_el0 || win_use_el1) &&
                       !rmw && !vec_kind &&
@@ -1904,7 +1907,7 @@ static void emit_store_cpu_field(Compiler *c, int rt, uint32_t off) {
 
 static int aot_translate_sysreg_inline(Compiler *c, uint32_t insn) {
     int el1 = (c->cur->flags & HV_BLOCK_EL1) != 0;
-    int spx = (c->cur->flags & HV_BLOCK_SPX) != 0;
+    int spx = el1 && (c->cur->flags & HV_BLOCK_SPX) != 0;
     int fp_ok = !(c->cur->flags & HV_BLOCK_FPOFF);
     int imm_form = (((insn >> 19) & 3u) == 0u);
 
@@ -2768,6 +2771,7 @@ static uint32_t parse_flags(const char *s) {
     uint32_t f = 0;
     if (strstr(s, "el1") || strstr(s, "EL1")) f |= HV_BLOCK_EL1;
     if (strstr(s, "spx") || strstr(s, "SPX")) f |= HV_BLOCK_SPX;
+    if (!(f & HV_BLOCK_EL1) && (strstr(s, "enia") || strstr(s, "ENIA"))) f |= HV_BLOCK_ENIA;
     if (strstr(s, "pan") || strstr(s, "PAN")) f |= HV_BLOCK_PAN;
     if (strstr(s, "fpoff") || strstr(s, "FPOFF")) f |= HV_BLOCK_FPOFF;
     return f;
@@ -3018,6 +3022,10 @@ int main(int argc, char **argv) {
             install_name = argv[++i];
         } else if (!strcmp(argv[i], "--no-el0-cross-page")) {
             c.no_el0_cross_page = 1;
+        } else if (!strcmp(argv[i], "--win1-safe-stores")) {
+            c.win1_safe_stores = 1;
+        } else if (!strcmp(argv[i], "--force-enia")) {
+            c.force_enia = 1;
         } else if (!strcmp(argv[i], "--multi-hash-file") && i + 1 < argc) {
             load_multi_hash_file(&c, argv[++i]);
         } else if (!strcmp(argv[i], "--va-shift") && i + 1 < argc) {
@@ -3051,6 +3059,10 @@ int main(int argc, char **argv) {
     if (manifest) load_manifest(&c, manifest);
     for (int i = 0; i < nsegs; i++)
         add_segment_pages(&c, segs[i].path, segs[i].va, segs[i].flags, 0, 0, segs[i].pages);
+    if (c.force_enia) {
+        for (uint32_t i = 0; i < c.npages; i++)
+            if (!(c.pages[i].flags & HV_BLOCK_EL1)) c.pages[i].flags |= HV_BLOCK_ENIA;
+    }
 
     if (c.npages == 0) {
         fprintf(stderr, "henge_aot: no input pages specified\n");

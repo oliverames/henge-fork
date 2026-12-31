@@ -85,18 +85,35 @@ int main(void) {
     assert(hv_hle_exec(cpu, HV_HLE_STRLEN) == 1);
     assert(cpu->x[0] == 0x500);
 
-    /* 5. Code-page write protection: MUST refuse and leave memory untouched! */
+    /* 5a. Code-page write: succeeds natively AND triggers Dekker-safe SMC invalidation! */
     uint64_t code_pg = 0x60000 >> HV_TLB_PAGE_BITS;
     m.ram[0].code_pages[code_pg] = 1;
+    m.ram[0].code_sub[code_pg] = 1ull;
+    uint32_t wseq0 = m.ram[0].write_seq[code_pg];
     ram[0x5fff0] = 0x55;
     ram[0x60000] = 0x77;
     cpu->x[0] = base + 0x5fff0;
     cpu->x[1] = 0xFF;
     cpu->x[2] = 0x40;
-    cpu->pc = 0x42424242ull;
-    assert(hv_hle_exec(cpu, HV_HLE_MEMSET) == 0);
-    assert(ram[0x5fff0] == 0x55 && ram[0x60000] == 0x77); /* zero partial mutation */
+    cpu->x[30] = 0x42424242ull;
+    assert(hv_hle_exec(cpu, HV_HLE_MEMSET) == 1);
+    assert(ram[0x5fff0] == 0xFF && ram[0x60000] == 0xFF && ram[0x6002f] == 0xFF);
+    assert(m.ram[0].write_seq[code_pg] > wseq0);
+    assert(m.ram[0].code_sub[code_pg] == 0 && m.ram[0].code_pages[code_pg] == 0);
     assert(cpu->pc == 0x42424242ull);
+
+    /* 5b. Watchpoint active: MUST refuse and leave memory untouched! */
+    m.watch_va = base + 0x60000;
+    ram[0x5fff0] = 0x55;
+    ram[0x60000] = 0x77;
+    cpu->x[0] = base + 0x5fff0;
+    cpu->x[1] = 0xAA;
+    cpu->x[2] = 0x40;
+    cpu->pc = 0x43434343ull;
+    assert(hv_hle_exec(cpu, HV_HLE_MEMSET) == 0);
+    assert(ram[0x5fff0] == 0x55 && ram[0x60000] == 0x77);
+    assert(cpu->pc == 0x43434343ull);
+    m.watch_va = 0;
 
     /* 6. EL1 kernel HLE: bzero_phys, fillPage, memcmp_zero_ptr_aligned */
     cpu->el = 1;

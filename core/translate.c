@@ -2417,7 +2417,7 @@ static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
     int computed_goto = (opc == 0) && rn < 31 && ((e->dispatch_mask >> rn) & 1u);
     if ((opc == 0 || opc == 1) && !computed_goto && !e->no_ijc && !hv_knob[HV_K_NOPIC] && !hv_knob[HV_K_TEST3] &&
         (src != (int)HV_SCR2 || compact(e)) &&
-        (e->flags == 0 || e->flags == (HV_BLOCK_EL1 | HV_BLOCK_SPX | HV_BLOCK_PAN))) {
+        ((e->flags & ~HV_BLOCK_ENIA) == 0 || e->flags == (HV_BLOCK_EL1 | HV_BLOCK_SPX | HV_BLOCK_PAN))) {
         put_pic_ijc_jump_reg(e, 1, src, pc);
         return;
     }
@@ -2631,8 +2631,11 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                 if (kw_tag != ~0ull && ((e->val_addr[op.rn] + (uint64_t)lo) >> kwin_shift) != kw_tag)
                     kwin_el1_ok = 0;
             }
+            int gwin_skip_store = (e->m && e->m->aot && grp->store && !grp->has_align && len <= GROUP_SPAN &&
+                                   op.rn != 31 && op.rn != 29 &&
+                                   !(op.rn < 31 && ((e->sp_derived_mask >> op.rn) & 1u)));
             int gwin = (!e->in_cold && !e->flat)
-                     ? (!block_el1 && g_el == 0 && hv_window_has_primary(win_bits) ? 1 : kwin_el1_ok ? 2 : 0)
+                     ? (!block_el1 && g_el == 0 && !gwin_skip_store && hv_window_has_primary(win_bits) ? 1 : kwin_el1_ok ? 2 : 0)
                      : 0;
             grp->win = (uint8_t)gwin;
             if (gwin) {
@@ -3057,7 +3060,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         }
     }
     int swin_only = (win_bits == 1 || win_bits == 3);
-    int el0_win_ok = !block_el1 && g_el == 0 &&
+    int win1_skip_store = (e->m && e->m->aot && op.store && !sp_like && (literal || op.rn != 29));
+    int el0_win_ok = !block_el1 && g_el == 0 && !win1_skip_store &&
                      (hv_window_has_primary(win_bits) || (swin_only && !op.store && !rmw && !sp_like && addr != (int)HV_SCR1 && addr != (int)HV_SCR2));
     int win = !win_elig ? 0 : el0_win_ok ? 1 : kwin_el1_ok ? 2 : 0;
     /* Wave 80B: if compile-time const VA is known for an EL0 access and falls outside win1, swin, and win2,
@@ -4086,7 +4090,7 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
     if (((insn >> 19) & 3) == 0 || e->m->log >= 3) return 0; /* MSR (immediate) or sysreg trace */
     int read = (insn >> 21) & 1, rt = insn & 0x1f;
     uint32_t reg = (insn >> 5) & 0xffff;
-    int el1 = (e->flags & HV_BLOCK_EL1) != 0, spx = (e->flags & HV_BLOCK_SPX) != 0;
+    int el1 = (e->flags & HV_BLOCK_EL1) != 0, spx = el1 && (e->flags & HV_BLOCK_SPX) != 0;
     int fp_ok = !(e->flags & HV_BLOCK_FPOFF);
     switch (reg) {
     case SR(3, 3, 14, 0, 2): /* CNTVCT_EL0 */
@@ -5393,7 +5397,8 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
         if (kind != HV_INSN_MEMORY) break;
         HvMemOp op;
         if (get_memop(e, i, insn, &op) != 0) break;
-        int op_win = win_el0 && !((e->flags & HV_BLOCK_EL1) && (op.rn == 31 || op.rn == 29));
+        int op_win = win_el0 && !((e->flags & HV_BLOCK_EL1) && (op.rn == 31 || op.rn == 29)) &&
+                     !(e->m && e->m->aot && !(e->flags & HV_BLOCK_EL1) && op.store && op.rn != 31 && op.rn != 29);
         int64_t op_max_span = op_win ? WIN_GROUP_SPAN : GROUP_SPAN;
         if (group_op(&op, op_win)) {
             int b = op.rn;

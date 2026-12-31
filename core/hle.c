@@ -68,9 +68,11 @@ void hv_hle_get_stats(HvHleStats *out) {
    - no active watchpoints on the machine
    - valid RAM backing (never MMIO)
    - write permission when write==1
-   - NOT a translated code page when write==1 (so SMC protection stays 100% intact)
-   Returns NULL on any miss or special case so the caller falls back untouched. */
-static uint8_t *resolve_ram_page(HvCpu *cpu, uint64_t va, int write) {
+   When allow_code != 0 on write, pages with code_pages[pg] != 0 are still resolved and flagged in
+   *out_is_code (with *out_ram / *out_pa set) so callers perform Dekker-safe SMC invalidation. */
+static uint8_t *resolve_ram_page_ex(HvCpu *cpu, uint64_t va, int write, int allow_code,
+                                    HvRam **out_ram, uint64_t *out_pa, int *out_is_code) {
+    if (out_is_code) *out_is_code = 0;
     HvMachine *m = cpu->m;
     if (!m || m->watch_va || m->watch_pa) return NULL;
     int el = (int)cpu->el;
@@ -80,17 +82,32 @@ static uint8_t *resolve_ram_page(HvCpu *cpu, uint64_t va, int write) {
     uint64_t tag = e->tag;
     int ok = write ? (hv_tlb_is_rw(tag) && hv_tlb_tag_va(tag) == page)
                    : (hv_tlb_is_r(tag) && hv_tlb_tag_va(tag) == page);
+    uint8_t *host = NULL;
+    HvRam *r = NULL;
     if (!ok) {
         uint32_t rflags = (uint32_t)(write ? 1 : 0) | ((uint32_t)tbl << 1);
         hv_tlb_refill(cpu, va, rflags);
         tag = e->tag;
         ok = write ? (hv_tlb_is_rw(tag) && hv_tlb_tag_va(tag) == page)
                    : (hv_tlb_is_r(tag) && hv_tlb_tag_va(tag) == page);
-        if (!ok) return NULL;
+        if (!ok) {
+            if (!write || !allow_code) return NULL;
+            /* Code-protected writable pages are kept RO in the SW-TLB; verify architectural write perm. */
+            uint64_t pa = 0;
+            if (hv_mmu_access(cpu, va, HV_ACC_WRITE, el, &pa) != 0) return NULL;
+            r = hv_ram_lookup(m, pa);
+            if (!r || r->readonly) return NULL;
+            host = r->host + (pa - r->pa);
+            uint64_t pg = (pa - r->pa) >> HV_TLB_PAGE_BITS;
+            if (out_ram) *out_ram = r;
+            if (out_pa) *out_pa = pa;
+            if (out_is_code) *out_is_code = __atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE) ? 1 : 0;
+            return host;
+        }
     }
-    uint8_t *host = (uint8_t *)(uintptr_t)(va + (uint64_t)e->addend);
+    host = (uint8_t *)(uintptr_t)(va + (uint64_t)e->addend);
     /* Verify the host pointer lies inside main RAM (and not code-protected if writing). */
-    HvRam *r = m->main_ram;
+    r = m->main_ram;
     if (!r || host < r->host || host >= r->host + r->size) {
         r = NULL;
         for (int i = 0; i < m->nram; i++) {
@@ -104,9 +121,38 @@ static uint8_t *resolve_ram_page(HvCpu *cpu, uint64_t va, int write) {
     if (write) {
         if (r->readonly) return NULL;
         uint64_t pg = (uint64_t)(host - r->host) >> HV_TLB_PAGE_BITS;
-        if (__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) return NULL;
+        if (__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) {
+            if (!allow_code) return NULL;
+            if (out_ram) *out_ram = r;
+            if (out_pa) *out_pa = r->pa + (uint64_t)(host - r->host);
+            if (out_is_code) *out_is_code = 1;
+        }
     }
     return host;
+}
+
+static inline uint8_t *resolve_ram_page(HvCpu *cpu, uint64_t va, int write) {
+    return resolve_ram_page_ex(cpu, va, write, 0, NULL, NULL, NULL);
+}
+
+static void hle_smc_pre(HvRam *r, uint64_t pa, uint32_t bytes) {
+    uint64_t off = pa - r->pa;
+    uint64_t pg = off >> HV_TLB_PAGE_BITS;
+    (void)bytes;
+    __atomic_add_fetch(&r->write_seq[pg], 1, __ATOMIC_SEQ_CST);
+}
+
+static void hle_smc_post(HvMachine *m, HvRam *r, uint64_t pa, uint32_t bytes) {
+    uint64_t off = pa - r->pa;
+    uint64_t pg = off >> HV_TLB_PAGE_BITS;
+    if (!__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) return;
+    uint64_t lo = (off & ((1ull << HV_TLB_PAGE_BITS) - 1)) >> 8;
+    uint64_t hi = ((off + (bytes ? bytes - 1 : 0)) & ((1ull << HV_TLB_PAGE_BITS) - 1)) >> 8;
+    uint64_t smask = 0;
+    for (uint64_t c = lo; c <= hi; c++) smask |= 1ull << (c & 63u);
+    __atomic_add_fetch(&r->write_seq[pg], 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&r->code_sub[pg], __ATOMIC_SEQ_CST) & smask)
+        hv_invalidate_code_range(m, pa, bytes);
 }
 
 /* Single-pass page resolution with contiguous host-RAM coalescing for native DRAM speed. */
@@ -120,15 +166,28 @@ static int hle_memset_impl(HvCpu *cpu, uint64_t dst, int c, uint64_t n, int ret_
     if (n > (128ull << 20)) return 0; /* cap single HLE call so interrupts/watchdogs aren't delayed */
     uint8_t *ptrs_stack[HLE_STACK_CHUNKS];
     uint32_t lens_stack[HLE_STACK_CHUNKS];
-    uint32_t nchunks = 0;
+    HvRam *code_ram[HLE_STACK_CHUNKS];
+    uint64_t code_pa[HLE_STACK_CHUNKS];
+    uint32_t code_len[HLE_STACK_CHUNKS];
+    uint32_t nchunks = 0, ncode = 0;
     uint64_t cur = dst, rem = n;
     int overflow = 0;
     /* Pre-check every page once, coalescing physically contiguous host runs into ptrs_stack. */
     while (rem > 0) {
         uint64_t chunk = HLE_PAGE_SZ - (cur & HLE_PAGE_MASK);
         if (chunk > rem) chunk = rem;
-        uint8_t *h = resolve_ram_page(cpu, cur, 1);
+        HvRam *cr = NULL;
+        uint64_t cpa = 0;
+        int is_code = 0;
+        uint8_t *h = resolve_ram_page_ex(cpu, cur, 1, 1, &cr, &cpa, &is_code);
         if (!h) return 0;
+        if (is_code) {
+            if (ncode >= HLE_STACK_CHUNKS) return 0;
+            code_ram[ncode] = cr;
+            code_pa[ncode] = cpa;
+            code_len[ncode] = (uint32_t)chunk;
+            ncode++;
+        }
         if (!overflow) {
             if (nchunks > 0 && ptrs_stack[nchunks - 1] + lens_stack[nchunks - 1] == h &&
                 lens_stack[nchunks - 1] <= (UINT32_MAX - (uint32_t)chunk)) {
@@ -144,6 +203,9 @@ static int hle_memset_impl(HvCpu *cpu, uint64_t dst, int c, uint64_t n, int ret_
         cur += chunk;
         rem -= chunk;
     }
+    if (overflow && ncode > 0) return 0;
+    for (uint32_t i = 0; i < ncode; i++)
+        hle_smc_pre(code_ram[i], code_pa[i], code_len[i]);
     if (!overflow) {
         for (uint32_t i = 0; i < nchunks; i++)
             memset(ptrs_stack[i], c & 0xff, lens_stack[i]);
@@ -160,6 +222,11 @@ static int hle_memset_impl(HvCpu *cpu, uint64_t dst, int c, uint64_t n, int ret_
             rem -= chunk;
         }
     }
+    if (ncode > 0) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        for (uint32_t i = 0; i < ncode; i++)
+            hle_smc_post(cpu->m, code_ram[i], code_pa[i], code_len[i]);
+    }
     if (ret_dst) cpu->x[0] = dst;
     g_stats.bytes_moved += n;
     return 1;
@@ -175,7 +242,10 @@ static int hle_memmove_impl(HvCpu *cpu, uint64_t dst, uint64_t src, uint64_t n) 
     uint8_t *src_stack[HLE_STACK_CHUNKS];
     uint8_t *dst_stack[HLE_STACK_CHUNKS];
     uint32_t len_stack[HLE_STACK_CHUNKS];
-    uint32_t nchunks = 0;
+    HvRam *code_ram[HLE_STACK_CHUNKS];
+    uint64_t code_pa[HLE_STACK_CHUNKS];
+    uint32_t code_len[HLE_STACK_CHUNKS];
+    uint32_t nchunks = 0, ncode = 0;
     int overflow = 0;
     /* Pre-validate all source and destination pages once, caching & coalescing contiguous host runs. */
     for (uint64_t off = 0; off < n; ) {
@@ -184,8 +254,18 @@ static int hle_memmove_impl(HvCpu *cpu, uint64_t dst, uint64_t src, uint64_t n) 
         uint64_t step = s_rem < d_rem ? s_rem : d_rem;
         if (step > n - off) step = n - off;
         uint8_t *hs = resolve_ram_page(cpu, src + off, 0);
-        uint8_t *hd = resolve_ram_page(cpu, dst + off, 1);
+        HvRam *cr = NULL;
+        uint64_t cpa = 0;
+        int is_code = 0;
+        uint8_t *hd = resolve_ram_page_ex(cpu, dst + off, 1, 1, &cr, &cpa, &is_code);
         if (!hs || !hd) return 0;
+        if (is_code) {
+            if (ncode >= HLE_STACK_CHUNKS) return 0;
+            code_ram[ncode] = cr;
+            code_pa[ncode] = cpa;
+            code_len[ncode] = (uint32_t)step;
+            ncode++;
+        }
         if (!overflow) {
             if (nchunks > 0 &&
                 src_stack[nchunks - 1] + len_stack[nchunks - 1] == hs &&
@@ -203,6 +283,9 @@ static int hle_memmove_impl(HvCpu *cpu, uint64_t dst, uint64_t src, uint64_t n) 
         }
         off += step;
     }
+    if (overflow && ncode > 0) return 0;
+    for (uint32_t i = 0; i < ncode; i++)
+        hle_smc_pre(code_ram[i], code_pa[i], code_len[i]);
     if (!overflow) {
         if (!backwards) {
             for (uint32_t i = 0; i < nchunks; i++)
@@ -239,6 +322,11 @@ static int hle_memmove_impl(HvCpu *cpu, uint64_t dst, uint64_t src, uint64_t n) 
             if (!hs || !hd) return 0;
             memmove(hd, hs, (size_t)step);
         }
+    }
+    if (ncode > 0) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        for (uint32_t i = 0; i < ncode; i++)
+            hle_smc_post(cpu->m, code_ram[i], code_pa[i], code_len[i]);
     }
     cpu->x[0] = dst;
     g_stats.bytes_moved += n;

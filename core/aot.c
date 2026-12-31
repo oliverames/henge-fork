@@ -271,8 +271,12 @@ __asm__(
 
 static uint32_t aot_block_flags(const HvCpu *cpu) {
     uint32_t flags = cpu->el ? HV_BLOCK_EL1 : 0;
-    if (cpu->el && cpu->spsel) flags |= HV_BLOCK_SPX;
-    if (cpu->el && (cpu->pstate_extra & HV_PSTATE_PAN)) flags |= HV_BLOCK_PAN;
+    if (cpu->el) {
+        if (cpu->spsel) flags |= HV_BLOCK_SPX;
+        if (cpu->pstate_extra & HV_PSTATE_PAN) flags |= HV_BLOCK_PAN;
+    } else if (cpu->sctlr_el1 & (1ull << 31)) {
+        flags |= HV_BLOCK_ENIA;
+    }
     uint32_t fpen = (cpu->cpacr_el1 >> 20) & 3;
     if (fpen == 0 || fpen == 2 || (fpen == 1 && cpu->el == 0)) flags |= HV_BLOCK_FPOFF;
     return flags;
@@ -1565,7 +1569,12 @@ int hv_aot_capture_open(const char *dir) {
 }
 
 static const char *cap_flags_str(uint32_t fl, char buf[64]) {
-    if (!(fl & HV_BLOCK_EL1)) return (fl & HV_BLOCK_FPOFF) ? "fpoff" : "el0";
+    if (!(fl & HV_BLOCK_EL1)) {
+        snprintf(buf, 64, "el0%s%s",
+                 (fl & HV_BLOCK_ENIA) ? "+enia" : "",
+                 (fl & HV_BLOCK_FPOFF) ? "+fpoff" : "");
+        return buf;
+    }
     snprintf(buf, 64, "el1%s%s%s",
              (fl & HV_BLOCK_SPX) ? "+spx" : "",
              (fl & HV_BLOCK_PAN) ? "+pan" : "",
