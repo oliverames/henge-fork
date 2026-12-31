@@ -90,7 +90,7 @@ struct RootView: View {
                 try? FileManager.default.contentsOfDirectory(atPath: $0.path)
             })?.contains(where: { $0.hasPrefix("HengeAOT") && $0.hasSuffix(".framework") }) ?? false
             let boostWanted = UserDefaults.standard.bool(forKey: "henge.boostMode")
-                || env["HV_BOOST"] != nil
+                || env["HV_BOOST"] != nil || env["HV_NO_AOT"] != nil
             let skipJIT = env["HV_NO_JIT"] != nil || env["HV_IPHONE_RULES"] != nil || (hasAOT && !boostWanted)
             guard !skipJIT else {
                 HengeLog.log("jit", "Tap and go mode active: skipping JIT attach and prewarm (0 MB JIT)")
