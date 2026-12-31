@@ -904,9 +904,8 @@ static void aot_translate_mem(Compiler *c, uint32_t insn, uint64_t pc) {
     int win_use_el0 = (c->mem_mode == HV_AOT_MEM_WIN1) && !block_el1 && el_idx == 0;
     int win_use_el1 = (c->mem_mode == HV_AOT_MEM_WIN1) && block_el1 && el_idx >= 1;
     int win_ok_mode = (win_use_el0 || win_use_el1) &&
-                      !(rmw && (is_stolen(op.rt) || is_stolen(op.rs))) &&
-                      !(pair && !op.vec && is_stolen(op.rt) && is_stolen(op.rt2) && op.rt != op.rt2) &&
-                      !(vec_kind && op.mode == HV_ADDR_POST && op.rm != 31);
+                      !rmw && !vec_kind &&
+                      !(pair && !op.vec && is_stolen(op.rt) && is_stolen(op.rt2) && op.rt != op.rt2);
 
     if (win_ok_mode) {
         int want_pin = win_use_el1 ? 2 : 1;
