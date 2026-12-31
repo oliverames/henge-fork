@@ -35,9 +35,14 @@ extern void hv_aot_helper_thunk(void);
 extern void hv_aot_dispatch_thunk(void);
 
 /* C handlers called by the assembly thunks above. */
+HV_PRESERVE_MOST uint64_t hv_aot_slow_mem_fast(HvCpu *cpu, const HvAotImports *imp, uintptr_t stub_ret_addr, uint64_t va);
+HV_PRESERVE_MOST uint64_t hv_aot_dispatch_fast(HvCpu *cpu, const HvAotImports *imp, uint64_t target_va);
 uint64_t hv_aot_slow_mem_c(HvCpu *cpu, const HvAotImports *imp, uintptr_t stub_ret_addr, uint64_t va);
 uint64_t hv_aot_helper_c(HvCpu *cpu, const HvAotImports *imp, uintptr_t stub_ret_addr);
 uint64_t hv_aot_dispatch_c(HvCpu *cpu, const HvAotImports *imp, uint64_t target_va);
+
+#define HV_AOT_FAST_ESCALATE_FULL 1ull
+#define HV_AOT_FAST_DO_FAST_MEM   2ull
 
 #if defined(__aarch64__) && defined(__APPLE__)
 #define STR1(x) #x
@@ -50,26 +55,59 @@ __asm__(
     ".globl _hv_aot_helper_thunk\n"
     ".globl _hv_aot_dispatch_thunk\n"
 
-    ".macro AOT_SAVE_GUEST\n"
+    /* Zero-NEON fast save/restore matching Apple Clang arm64 preserve_most (preserves x9..x15, x19..x29, q0..q31). */
+    ".macro AOT_SAVE_FAST\n"
     "    stp x0, x1, [x14, #0]\n"
     "    stp x2, x3, [x14, #16]\n"
     "    stp x4, x5, [x14, #32]\n"
     "    stp x6, x7, [x14, #48]\n"
-    "    stp x8, x9, [x14, #64]\n"
-    "    stp x10, x11, [x14, #80]\n"
+    "    str x8, [x14, #64]\n"
     "    stp x16, x17, [x14, #128]\n"
-    "    stp x19, x20, [x14, #152]\n"
-    "    stp x21, x22, [x14, #168]\n"
-    "    stp x23, x24, [x14, #184]\n"
-    "    stp x25, x26, [x14, #200]\n"
-    "    stp x27, x28, [x14, #216]\n"
-    "    str x29, [x14, #232]\n"
     "    mrs x0, nzcv\n"
     "    str x0, [x14, #0x108]\n"
     "    mov x0, sp\n"
     "    str x0, [x14, #0xf8]\n"
     "    ldr x0, [x14, #0x4a0]\n"
     "    mov sp, x0\n"
+    ".endm\n"
+
+    ".macro AOT_LOAD_FAST_NO_X0\n"
+    "    ldr x0, [x14, #0x108]\n"
+    "    msr nzcv, x0\n"
+    "    ldr x0, [x14, #0xf8]\n"
+    "    mov sp, x0\n"
+    "    ldr x1, [x14, #8]\n"
+    "    ldp x2, x3, [x14, #16]\n"
+    "    ldp x4, x5, [x14, #32]\n"
+    "    ldp x6, x7, [x14, #48]\n"
+    "    ldr x8, [x14, #64]\n"
+    "    ldp x16, x17, [x14, #128]\n"
+    "    ldr x30, [x14, #240]\n"
+    ".endm\n"
+
+    ".macro AOT_SAVE_REST_GPRS\n"
+    "    str x9, [x14, #72]\n"
+    "    stp x10, x11, [x14, #80]\n"
+    "    stp x19, x20, [x14, #152]\n"
+    "    stp x21, x22, [x14, #168]\n"
+    "    stp x23, x24, [x14, #184]\n"
+    "    stp x25, x26, [x14, #200]\n"
+    "    stp x27, x28, [x14, #216]\n"
+    "    str x29, [x14, #232]\n"
+    ".endm\n"
+
+    ".macro AOT_LOAD_REST_GPRS\n"
+    "    ldr x9, [x14, #72]\n"
+    "    ldp x10, x11, [x14, #80]\n"
+    "    ldp x19, x20, [x14, #152]\n"
+    "    ldp x21, x22, [x14, #168]\n"
+    "    ldp x23, x24, [x14, #184]\n"
+    "    ldp x25, x26, [x14, #200]\n"
+    "    ldp x27, x28, [x14, #216]\n"
+    "    ldr x29, [x14, #232]\n"
+    ".endm\n"
+
+    ".macro AOT_SAVE_FP_ONLY\n"
     "    stp q0, q1, [x14, #512]\n"
     "    stp q2, q3, [x14, #544]\n"
     "    stp q4, q5, [x14, #576]\n"
@@ -86,6 +124,12 @@ __asm__(
     "    stp q26, q27, [x14, #928]\n"
     "    stp q28, q29, [x14, #960]\n"
     "    stp q30, q31, [x14, #992]\n"
+    ".endm\n"
+
+    ".macro AOT_SAVE_GUEST\n"
+    "    AOT_SAVE_FAST\n"
+    "    AOT_SAVE_REST_GPRS\n"
+    "    AOT_SAVE_FP_ONLY\n"
     ".endm\n"
 
     ".macro AOT_LOAD_GUEST_NO_X0\n"
@@ -105,27 +149,65 @@ __asm__(
     "    ldp q26, q27, [x14, #928]\n"
     "    ldp q28, q29, [x14, #960]\n"
     "    ldp q30, q31, [x14, #992]\n"
-    "    ldr x0, [x14, #0x108]\n"
-    "    msr nzcv, x0\n"
-    "    ldr x0, [x14, #0xf8]\n"
-    "    mov sp, x0\n"
-    "    ldr x1, [x14, #8]\n"
-    "    ldp x2, x3, [x14, #16]\n"
-    "    ldp x4, x5, [x14, #32]\n"
-    "    ldp x6, x7, [x14, #48]\n"
-    "    ldp x8, x9, [x14, #64]\n"
-    "    ldp x10, x11, [x14, #80]\n"
-    "    ldp x16, x17, [x14, #128]\n"
-    "    ldp x19, x20, [x14, #152]\n"
-    "    ldp x21, x22, [x14, #168]\n"
-    "    ldp x23, x24, [x14, #184]\n"
-    "    ldp x25, x26, [x14, #200]\n"
-    "    ldp x27, x28, [x14, #216]\n"
-    "    ldp x29, x30, [x14, #232]\n"
+    "    AOT_LOAD_REST_GPRS\n"
+    "    AOT_LOAD_FAST_NO_X0\n"
     ".endm\n"
 
     "_hv_aot_slow_mem_thunk:\n"
-    "    AOT_SAVE_GUEST\n"
+    "    AOT_SAVE_FAST\n"
+    "    sub x0, x14, #" STR(HV_AOT_CPU_BASE_PAGES) ", lsl #12\n"
+    "    mov x1, x13\n"
+    "    mov x2, x15\n"
+    "    mov x3, x12\n"
+    "    bl _hv_aot_slow_mem_fast\n"
+    "    cmp x0, #2\n"
+    "    b.eq Laot_sm_fast_mem\n"
+    "    cmp x0, #1\n"
+    "    b.eq Laot_sm_full\n"
+    "    mov x15, x0\n"
+    "    AOT_LOAD_FAST_NO_X0\n"
+    "    cbz x15, Laot_do_exit\n"
+    "    tbz x15, #0, 1f\n"
+    "    ldr x13, [x14, #0x190]\n"
+    "1:  tbz x15, #1, 2f\n"
+    "    ldr x13, [x14, #0x158]\n"
+    "2:  bic x15, x15, #3\n"
+    "    ldr x0, [x14, #0]\n"
+    "    br x15\n"
+
+    "Laot_sm_fast_mem:\n"
+    "    AOT_SAVE_REST_GPRS\n"
+    "    mov x19, x14\n"
+    "    mov x20, x13\n"
+    "    mov x21, x15\n"
+    "    mov x22, x12\n"
+    "    sub x0, x19, #" STR(HV_AOT_CPU_BASE_PAGES) ", lsl #12\n"
+    "    bl _hv_fast_slow_mem\n"
+    "    mov x14, x19\n"
+    "    cbnz w0, Laot_sm_fast_mem_fail\n"
+    "    ldr x15, [x14, #0x5b8]\n"
+    "    AOT_LOAD_REST_GPRS\n"
+    "    AOT_LOAD_FAST_NO_X0\n"
+    "    tbz x15, #0, 1f\n"
+    "    ldr x13, [x14, #0x190]\n"
+    "1:  tbz x15, #1, 2f\n"
+    "    ldr x13, [x14, #0x158]\n"
+    "2:  bic x15, x15, #3\n"
+    "    ldr x0, [x14, #0]\n"
+    "    br x15\n"
+
+    "Laot_sm_fast_mem_fail:\n"
+    "    AOT_SAVE_FP_ONLY\n"
+    "    sub x0, x19, #" STR(HV_AOT_CPU_BASE_PAGES) ", lsl #12\n"
+    "    mov x1, x20\n"
+    "    mov x2, x21\n"
+    "    mov x3, x22\n"
+    "    bl _hv_aot_slow_mem_c\n"
+    "    b Laot_resume_or_exit\n"
+
+    "Laot_sm_full:\n"
+    "    AOT_SAVE_REST_GPRS\n"
+    "    AOT_SAVE_FP_ONLY\n"
     "    mov x19, x14\n"
     "    sub x0, x14, #" STR(HV_AOT_CPU_BASE_PAGES) ", lsl #12\n"
     "    mov x1, x13\n"
@@ -145,7 +227,22 @@ __asm__(
 
     "_hv_aot_dispatch_thunk:\n"
     "    str x30, [x14, #240]\n"
-    "    AOT_SAVE_GUEST\n"
+    "    AOT_SAVE_FAST\n"
+    "    sub x0, x14, #" STR(HV_AOT_CPU_BASE_PAGES) ", lsl #12\n"
+    "    mov x1, x13\n"
+    "    mov x2, x15\n"
+    "    bl _hv_aot_dispatch_fast\n"
+    "    cmp x0, #1\n"
+    "    b.eq Laot_disp_full\n"
+    "    mov x15, x0\n"
+    "    AOT_LOAD_FAST_NO_X0\n"
+    "    cbz x15, Laot_do_exit\n"
+    "    ldr x0, [x14, #0]\n"
+    "    br x15\n"
+
+    "Laot_disp_full:\n"
+    "    AOT_SAVE_REST_GPRS\n"
+    "    AOT_SAVE_FP_ONLY\n"
     "    mov x19, x14\n"
     "    sub x0, x14, #" STR(HV_AOT_CPU_BASE_PAGES) ", lsl #12\n"
     "    mov x1, x13\n"
@@ -646,6 +743,41 @@ static const HvAotHelperDesc *find_helper_by_ret(const HvAotModule *mod, uint32_
     return NULL;
 }
 
+HV_PRESERVE_MOST uint64_t hv_aot_slow_mem_fast(HvCpu *cpu, const HvAotImports *imp, uintptr_t stub_ret_addr, uint64_t va) {
+    HvAotRuntime *rt = (HvAotRuntime *)imp->aot_ctx;
+    const HvAotModule *mod = (const HvAotModule *)imp->module;
+    if (!rt || !mod) return HV_AOT_FAST_ESCALATE_FULL;
+    uint32_t ret_off = (uint32_t)(stub_ret_addr - (uintptr_t)mod->text_base);
+    const HvAotSlowMemDesc *d = find_slow_mem_by_ret(mod, ret_off);
+    if (!d || !(d->rflags & HV_AOT_SLOW_CAN_REFILL)) return HV_AOT_FAST_ESCALATE_FULL;
+    if ((d->rflags & HV_AOT_SLOW_WIN_CHECK) &&
+        !((cpu->el == 0) && mod->win_bits < 64u && ((va >> mod->win_bits) != 0ull))) {
+        return HV_AOT_FAST_ESCALATE_FULL;
+    }
+    int rr = hv_tlb_refill(cpu, va, d->rflags & HV_AOT_SLOW_REFILL_MASK);
+    if (rr == 0) {
+        __atomic_fetch_add(&rt->stats.slow_mem_calls, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&rt->stats.slow_mem_refills, 1u, __ATOMIC_RELAXED);
+        uint64_t rres = (uint64_t)((uintptr_t)mod->text_base + d->hot_retry_off);
+        if (d->rflags & HV_AOT_SLOW_RELOAD_WIN) rres |= HV_AOT_RES_RELOAD_WIN;
+        if (d->rflags & HV_AOT_SLOW_RELOAD_KWIN) rres |= HV_AOT_RES_RELOAD_KWIN;
+        return rres;
+    }
+    if (rr == 2 && !(d->rflags & (HV_AOT_SLOW_HAS_ADJ_PROVED | HV_AOT_SLOW_EXIT_AFTER))) {
+        uint64_t slide = (mod->mem_mode & HV_AOT_MOD_PIC) ? cpu->aot_slide : 0ull;
+        cpu->helper_info[0] = d->guest_pc + slide;
+        cpu->helper_info[1] = d->guest_insn;
+        uint64_t jres = (uint64_t)((uintptr_t)mod->text_base + d->hot_join_off);
+        if (d->rflags & HV_AOT_SLOW_RELOAD_WIN) jres |= HV_AOT_RES_RELOAD_WIN;
+        if (d->rflags & HV_AOT_SLOW_RELOAD_KWIN) jres |= HV_AOT_RES_RELOAD_KWIN;
+        cpu->helper_join = jres;
+        __atomic_fetch_add(&rt->stats.slow_mem_calls, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&rt->stats.slow_mem_emulates, 1u, __ATOMIC_RELAXED);
+        return HV_AOT_FAST_DO_FAST_MEM;
+    }
+    return HV_AOT_FAST_ESCALATE_FULL;
+}
+
 uint64_t hv_aot_slow_mem_c(HvCpu *cpu, const HvAotImports *imp, uintptr_t stub_ret_addr, uint64_t va) {
     HvAotRuntime *rt = (HvAotRuntime *)imp->aot_ctx;
     const HvAotModule *mod = (const HvAotModule *)imp->module;
@@ -781,6 +913,115 @@ uint64_t hv_aot_helper_c(HvCpu *cpu, const HvAotImports *imp, uintptr_t stub_ret
     if (d->flags & HV_AOT_HLP_RELOAD_WIN) res |= HV_AOT_RES_RELOAD_WIN;
     if (d->flags & HV_AOT_HLP_RELOAD_KWIN) res |= HV_AOT_RES_RELOAD_KWIN;
     return res;
+}
+
+HV_PRESERVE_MOST uint64_t hv_aot_dispatch_fast(HvCpu *cpu, const HvAotImports *imp, uint64_t target_va) {
+    HvAotRuntime *rt = (HvAotRuntime *)imp->aot_ctx;
+    HvMachine *m = cpu->m;
+    if (!rt || !m || (target_va & 3u)) return HV_AOT_FAST_ESCALATE_FULL;
+    if (target_va == m->stop_pc || target_va == m->stop_pc2 ||
+        __atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED) ||
+        cpu->halted) {
+        cpu->pc = target_va;
+        cpu->exit_reason = HV_EXIT_BRANCH;
+        return 0;
+    }
+    uint64_t pa = 0;
+    uint32_t avail = 0;
+    const uint32_t *code = hv_mmu_fetch(cpu, target_va, &pa, &avail);
+    if (!code) return 0; /* instruction abort raised */
+
+    HvRam *ram = hv_ram_lookup(m, pa);
+    if (!ram) return HV_AOT_FAST_ESCALATE_FULL;
+    uint64_t pg = (pa - ram->pa) >> HV_AOT_PAGE_SHIFT;
+    if (pg >= ram->npages) return HV_AOT_FAST_ESCALATE_FULL;
+    if (!__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) return HV_AOT_FAST_ESCALATE_FULL;
+    uint32_t ridx = (uint32_t)(ram - m->ram);
+    if (ridx >= HV_MAX_RAM) return HV_AOT_FAST_ESCALATE_FULL;
+    HvAotPageVerify *arr = __atomic_load_n(&rt->ram_cache[ridx], __ATOMIC_ACQUIRE);
+    if (!arr || pg >= rt->ram_cache_npages[ridx]) return HV_AOT_FAST_ESCALATE_FULL;
+    HvAotPageVerify *vc = &arr[pg];
+    uint32_t pgen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
+    uint32_t wseq = __atomic_load_n(&ram->write_seq[pg], __ATOMIC_ACQUIRE);
+    if (!__atomic_load_n(&vc->valid, __ATOMIC_ACQUIRE) || vc->page_gen != pgen || vc->write_seq != wseq)
+        return HV_AOT_FAST_ESCALATE_FULL;
+
+    uint64_t actual_hash = vc->hash64;
+    uint32_t flags = aot_block_flags(cpu);
+    uint64_t pva = target_va & ~((uint64_t)HV_AOT_PAGE_SIZE - 1ull);
+    const HvAotModule *mod = NULL;
+    const HvAotPageDesc *pd = NULL;
+    int is_pic = 0;
+
+    if (rt->ht_cap) {
+        uint32_t mask = rt->ht_cap - 1u;
+        uint32_t probe = aot_page_hash(pva, flags) & mask;
+        for (;;) {
+            const HvAotHashSlot *s = &rt->ht[probe];
+            if (!s->mod_idx) break;
+            if (s->page_va == pva && s->flags == flags) {
+                const HvAotModule *cm = rt->modules[s->mod_idx - 1u];
+                const HvAotPageDesc *cp = &cm->pages[s->page_idx];
+                if (cp->content_hash64 == actual_hash) {
+                    mod = cm;
+                    pd = cp;
+                    break;
+                }
+            }
+            probe = (probe + 1u) & mask;
+        }
+    }
+    if ((!mod || !pd) && rt->pic_ht_cap) {
+        uint32_t pmask = rt->pic_ht_cap - 1u;
+        uint32_t ps = aot_pic_hash(actual_hash, flags) & pmask;
+        for (;;) {
+            const HvAotPicSlot *s = &rt->pic_ht[ps];
+            if (!s->mod_idx) break;
+            if (s->content_hash64 == actual_hash && s->flags == flags) {
+                mod = rt->modules[s->mod_idx - 1u];
+                pd = &mod->pages[s->page_idx];
+                is_pic = 1;
+                break;
+            }
+            ps = (ps + 1u) & pmask;
+        }
+    }
+    if (!mod || !pd) {
+        __atomic_fetch_add(&rt->stats.lookups, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&rt->stats.hash_cache_hits, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&rt->stats.dispatch_calls, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&rt->stats.misses, 1u, __ATOMIC_RELAXED);
+        cpu->pc = target_va;
+        cpu->exit_reason = HV_EXIT_BRANCH;
+        return 0;
+    }
+    uint32_t insn_idx = (uint32_t)((target_va & (HV_AOT_PAGE_SIZE - 1u)) >> 2);
+    if (insn_idx >= pd->ninsns) return HV_AOT_FAST_ESCALATE_FULL;
+    uint32_t rel_off = mod->pc_map[pd->map_off + insn_idx];
+    if (rel_off == HV_AOT_NO_ENTRY) return HV_AOT_FAST_ESCALATE_FULL;
+
+    void *entry = (void *)((const uint8_t *)mod->text_base + pd->entry_off_base + rel_off);
+    cpu->aot_slide = is_pic ? (pva - pd->guest_va) : 0ull;
+    __atomic_fetch_add(&rt->stats.lookups, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&rt->stats.hash_cache_hits, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&rt->stats.hits, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&rt->stats.dispatch_calls, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&rt->stats.dispatch_hits, 1u, __ATOMIC_RELAXED);
+
+    if (!is_pic && cpu->pc_state && cpu->pc_state->ijc) {
+        HvBlock tb = {
+            .va = target_va,
+            .pa = pa,
+            .flags = (uint16_t)flags,
+            .sub_idx = 8u,
+            .gen = pgen,
+            .ram = ram,
+            .pg = pg,
+            .code = (uint32_t *)entry,
+        };
+        hv_ijc_fill_checked(cpu, &tb);
+    }
+    return (uint64_t)(uintptr_t)entry;
 }
 
 uint64_t hv_aot_dispatch_c(HvCpu *cpu, const HvAotImports *imp, uint64_t target_va) {
