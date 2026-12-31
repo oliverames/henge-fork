@@ -118,12 +118,44 @@ static void keepMounted(void) {
     [task launchAndReturnError:NULL];
 }
 
+// Automatically sync Safari's JSC JIT setting with Henge's host mode ("boost" -> on, "tap-and-go" -> off).
+static void syncExecutionMode(void) {
+    static NSString *lastMode;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        int status = 0;
+        NSData *body = request(@"GET", @"/.henge-mode", nil, &status, NULL);
+        if (!body || status != 200) return;
+        NSString *mode = [[[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!mode.length || [mode isEqualToString:lastMode]) return;
+        BOOL jitOn = [mode isEqualToString:@"boost"];
+        if (!jitOn && ![mode isEqualToString:@"tap-and-go"]) return;
+        lastMode = mode;
+        NSString *bval = jitOn ? @"true" : @"false";
+        NSString *ldm = jitOn ? @"false" : @"true";
+        NSString *cmd = [NSString stringWithFormat:
+            @"defaults write com.apple.Safari WebKitPreferences.javaScriptJITEnabled -bool %@ && "
+             "defaults write com.apple.Safari com.apple.Safari.ContentPageGroupIdentifier.WebKit2JavaScriptJITEnabled -bool %@ && "
+             "defaults write com.apple.Safari LockdownModeEnabled -bool %@ && "
+             "defaults write -g LDMGlobalEnabled -bool %@",
+            bval, bval, ldm, ldm];
+        NSTask *t = [NSTask new];
+        t.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
+        t.arguments = @[ @"-c", cmd ];
+        t.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+        t.standardError = NSFileHandle.fileHandleWithNullDevice;
+        [t launchAndReturnError:NULL];
+    });
+}
+
 int main(void) {
     @autoreleasepool {
         lastChange = NSPasteboard.generalPasteboard.changeCount;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ followDevice(); });
         keepMounted();
+        syncExecutionMode();
         [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) { (void)timer; checkClipboard(); }];
+        [NSTimer scheduledTimerWithTimeInterval:10 repeats:YES block:^(NSTimer *timer) { (void)timer; syncExecutionMode(); }];
         [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *timer) { (void)timer; keepMounted(); }];
         [NSRunLoop.mainRunLoop run];
     }

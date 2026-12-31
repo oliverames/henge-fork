@@ -200,6 +200,27 @@ enum Autopilot {
             for line in text.prefix(4000).split(separator: "\n").prefix(40) { HengeLog.log("tl-out", String(line)) }
         case "log": // already in the log; the wall clock too, to line it up with things measured elsewhere
             HengeLog.log("autopilot", String(format: "at %.3f", Date().timeIntervalSince1970))
+        case "instantresume":
+            let on = (arg == "on" || arg == "1" || arg == "true")
+            UserDefaults.standard.set(on, forKey: InstantResume.key)
+            HengeLog.log("autopilot", "instantresume \(on ? "on" : "off")")
+        case "suspend":
+            let all: [VirtualMac] = Machines.shared.all
+            if let mac = all.max(by: { ($0.lastUsed ?? $0.added) < ($1.lastUsed ?? $1.added) }) {
+                let cpus = max(1, UserDefaults.standard.integer(forKey: "henge.cpus"))
+                let path = InstantResume.file(for: mac).path
+                let ident = InstantResume.ident(for: mac, ramMB: mac.ramMB, cpus: cpus)
+                let t0 = Date()
+                var buf = [CChar](repeating: 0, count: 256)
+                let rc = henge_vm_suspend(path, ident, &buf, buf.count)
+                let took = String(format: "%.2f", Date().timeIntervalSince(t0))
+                if rc == 0 {
+                    let bytes = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
+                    HengeLog.log("autopilot", "suspend OK in \(took)s (\(ByteText.string(UInt64(max(bytes, 0)))))")
+                } else {
+                    HengeLog.log("autopilot", "suspend FAIL in \(took)s: \(String(cString: buf))")
+                }
+            }
         case "stop":
             henge_vm_stop()
         case "exit":

@@ -161,8 +161,9 @@ private struct MacHero: View {
     let turnOnJIT: () -> Void
     let jitNote: String?
     @AppStorage("henge.cpus") private var cpus = 4
+    @AppStorage("henge.boostMode") private var boostMode = false
 
-    /// True when signed AOT frameworks are bundled in the app, enabling Zero-JIT launch with no debugger.
+    /// True when signed AOT frameworks are bundled in the app, enabling Tap and go with no debugger.
     static var hasBundledAOT: Bool {
         if let fwURL = Bundle.main.privateFrameworksURL,
            let items = try? FileManager.default.contentsOfDirectory(atPath: fwURL.path) {
@@ -172,9 +173,33 @@ private struct MacHero: View {
             || ProcessInfo.processInfo.environment["HV_NO_JIT"] != nil
     }
 
+    private func applyExecutionMode(aotReady: Bool) {
+        let effectiveBoost = boostMode && jitReady
+        if aotReady {
+            if effectiveBoost {
+                unsetenv("HV_NO_JIT")
+                unsetenv("HV_IPHONE_RULES")
+                if getenv("HV_JIT_CAP") == nil { setenv("HV_JIT_CAP", "256", 1) }
+            } else {
+                setenv("HV_NO_JIT", "1", 1)
+                setenv("HV_IPHONE_RULES", "1", 1)
+            }
+            if getenv("HV_EL0_WINDOW") == nil { setenv("HV_EL0_WINDOW", "34", 1) }
+            if getenv("HV_SHARED_KEEP") == nil { setenv("HV_SHARED_KEEP", "1", 1) }
+        }
+        /* Communicate mode to guest Safari helper via the shared folder (boost -> JSC JIT on, tap-and-go -> off). */
+        let shared = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Shared", isDirectory: true)
+        try? FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
+        let modeText = (effectiveBoost || !aotReady) ? "boost\n" : "tap-and-go\n"
+        try? modeText.write(to: shared.appendingPathComponent(".henge-mode"), atomically: true, encoding: .utf8)
+    }
+
     var body: some View {
         let aotReady = Self.hasBundledAOT
+        let effectiveBoost = boostMode && jitReady
         let canStart = jitReady || aotReady
+        let badgeText = aotReady ? (effectiveBoost ? "Boost" : "Tap and go") : (jitReady ? "JIT on" : "JIT off")
         VStack(spacing: 0) {
             NavigationLink(value: mac) {
                 VStack(spacing: 0) {
@@ -182,7 +207,7 @@ private struct MacHero: View {
                     HStack {
                         Text(mac.name).font(.system(size: 24, weight: .bold)).foregroundStyle(Desk.text).lineLimit(1)
                         Spacer()
-                        Text(jitReady ? "JIT on" : (aotReady ? "AOT" : "JIT off"))
+                        Text(badgeText)
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(canStart ? Desk.good : Desk.warn)
                             .padding(.horizontal, 11)
@@ -201,8 +226,30 @@ private struct MacHero: View {
                 }
             }
             .buttonStyle(.plain)
+            if aotReady {
+                Picker("Mode", selection: $boostMode) {
+                    Text("Tap and go").tag(false)
+                    Text("Boost").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .padding(.top, 12)
+                if boostMode && !jitReady {
+                    HStack {
+                        Text("Pairing needed for Boost; starting now uses Tap and go.")
+                            .font(.system(size: 12)).foregroundStyle(Desk.dim)
+                        Spacer()
+                        Button("Pair", action: turnOnJIT)
+                            .font(.system(size: 12, weight: .semibold)).foregroundStyle(Desk.accentLight)
+                    }
+                    .padding(.horizontal, 5)
+                    .padding(.top, 8)
+                }
+            }
             if canStart {
-                Button(action: start) {
+                Button {
+                    applyExecutionMode(aotReady: aotReady)
+                    start()
+                } label: {
                     if InstantResume.enabled && InstantResume.hasSave(for: mac) {
                         Label("Resume", systemImage: "play.fill")
                     } else {
