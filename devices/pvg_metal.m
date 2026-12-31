@@ -172,7 +172,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     id<MTLBuffer> heap_whole;
     /* A heap's or a private texture's copy in guest memory, and which side has the newest bytes. */
     id<MTLBuffer> guest_copy;
-    BOOL host_valid, guest_stale;
+    BOOL host_valid, guest_stale, host_purgeable;
     /* What this one is made from, kept for as long as it lives. */
     HvObject *parent;
     /* A multi-plane surface's key in the replay's planar table, while it counts as one of its users. */
@@ -2691,6 +2691,33 @@ static BOOL has_guest_pages(HvObject *o) {
     }
 }
 
+/* Guest marks private GPU resources purgeable (0x3e / 0x3f): {task, count, refs}.
+   Only standalone MTLStorageModePrivate resources/heaps (never guest-RAM NoCopy buffers or
+   sub-allocated heap resources) are marked volatile, and exec: re-pins them before use. */
+- (void)discard:(const uint32_t *)a length:(uint32_t)n {
+    if (n < 8 || n < 8 + a[1] * 4ull) return;
+    HvTaskTable *objs = replay_task_table(self, a[0], NO);
+    if (!objs) return;
+    for (uint32_t i = 0; i < a[1]; i++) {
+        HvObject *o = task_table_get(objs, a[2 + i]);
+        if (!o || o->host_purgeable || o->mapped || o->direct_ram || o->iosurface || o->parent || !o->object) continue;
+        if (o->object == screen_tex) continue;
+        if ([o->object conformsToProtocol:@protocol(MTLResource)]) {
+            id<MTLResource> res = (id<MTLResource>)o->object;
+            if (!res.heap && res.storageMode == MTLStorageModePrivate) {
+                [res setPurgeableState:MTLPurgeableStateVolatile];
+                o->host_purgeable = YES;
+            }
+        } else if ([o->object conformsToProtocol:@protocol(MTLHeap)]) {
+            id<MTLHeap> heap = (id<MTLHeap>)o->object;
+            if (heap.storageMode == MTLStorageModePrivate) {
+                [heap setPurgeableState:MTLPurgeableStateVolatile];
+                o->host_purgeable = YES;
+            }
+        }
+    }
+}
+
 /* {task, count, {ref, host invalid, host valid, guest invalid, guest valid}}. */
 - (void)invalidate:(const uint32_t *)a length:(uint32_t)n {
     if (n < 8 || n < 8 + a[1] * 8ull) return;
@@ -3830,6 +3857,24 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
         HvObject *o = [self object:res[i * 2] task:task];
         if (have_res_cache) res_objs[i] = o;
         if (!o) continue;
+        if (o->host_purgeable) {
+            MTLPurgeableState prev = MTLPurgeableStateNonVolatile;
+            if ([o->object conformsToProtocol:@protocol(MTLResource)])
+                prev = [(id<MTLResource>)o->object setPurgeableState:MTLPurgeableStateNonVolatile];
+            else if ([o->object conformsToProtocol:@protocol(MTLHeap)])
+                prev = [(id<MTLHeap>)o->object setPurgeableState:MTLPurgeableStateNonVolatile];
+            o->host_purgeable = NO;
+            if (prev == MTLPurgeableStateEmpty && o->guest_backed) o->host_valid = NO;
+        }
+        if (o->parent && o->parent->host_purgeable) {
+            MTLPurgeableState prev = MTLPurgeableStateNonVolatile;
+            if ([o->parent->object conformsToProtocol:@protocol(MTLHeap)])
+                prev = [(id<MTLHeap>)o->parent->object setPurgeableState:MTLPurgeableStateNonVolatile];
+            else if ([o->parent->object conformsToProtocol:@protocol(MTLResource)])
+                prev = [(id<MTLResource>)o->parent->object setPurgeableState:MTLPurgeableStateNonVolatile];
+            o->parent->host_purgeable = NO;
+            if (prev == MTLPurgeableStateEmpty && o->parent->guest_backed) o->parent->host_valid = NO;
+        }
         if (o->mapped) refresh_pages(self, task, o);
         uint32_t rflags = res[i * 2 + 1];
         if (o->surface && o->surface->synced_exec != exec_seq && !((rflags & 2) && !(rflags & 1))) {
@@ -5032,8 +5077,8 @@ static void replay_one_cmd(HvReplay *r, HvPvgLite *lite, uint32_t ch, uint32_t *
                 }
             } else [r complain:[NSString stringWithFormat:@"command 0x37 of %u bytes: %u resources, %u buffers do not fit", n, nres, nbuf]];
         } else if (op == 0x3f) {
-            /* "May be thrown away": Apple's host only marks it purgeable, and the bytes stay
-               until the system needs the memory. Here they just stay. */
+            if (r->batch_cb) [r flushBatchCb];
+            [r discard:args length:n];
         } else {
             /* Flush any open coalesced command buffer before object/task deletes, syncs, or invalidates.
                Keep batch_cb open across op == 8 so showOnLayer: encodes present_event onto it in one CB. */
@@ -5043,6 +5088,7 @@ static void replay_one_cmd(HvReplay *r, HvPvgLite *lite, uint32_t ch, uint32_t *
                 task_table_remove(replay_task_table(r, args[0], NO), ref);
             } else if (op == 0x35 || op == 0x3e) {
                 [r synchronize:args length:n];
+                if (op == 0x3e) [r discard:args length:n];
             } else if (op == 0x34) {
                 [r invalidate:args length:n];
             } else if (op == 0x20 && n >= 4) {
