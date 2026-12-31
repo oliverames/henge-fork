@@ -125,12 +125,17 @@
     - `SIGBUS Window + vm_map/mmap/mprotect` **`16.3%`** (`11–23K/s` faults at only `2.1–2.4 pg/fault` + `110/s` `fffffe0020427a54` local `TLBI VMALLE1` wiping `win1`),
     - `aot_kern_v5` (EL1 `swtlb`) **`14.6%`** (led by `0xfffffe002234c000` SIMD zero-page scan + `0xfffffe0022344000` syscall/exception trap frame saves),
     - `AOT dispatch/IJC` **`5.0%`**, `SlowMem/TLB` **`4.9%`**, `Helper/Sysreg/Switch` **`2.8%`**, `Other` **`1.6%`**, `HLE` **`0.6%`**, `PIC` **`0.5%`**, `Interpreter` **`0.0%`** (4 samples!).
+- **2026-12-30 22:50–2026-12-31 06:50:** **MILESTONE — Boost Hits `7.61` (Steady-State `8.20`, Peak `8.75`, Sync `<2.0 s`!) and Zero-JIT Tap-and-Go Hits `4.55` (Peak `4.82`, `+57.4%` Over Reference JIT)!**
+  - **`fca6362` (`x26b`):** Expanded `--pic` packed IJC slide to 20-bit signed (`±8 GB`), re-enabled inline `cold_swtlb` on `SP`-relative EL0 `win1` accesses, added direct `ret_tab` fast return on `HV_AOT_OP_HLE` (`55M` calls/run), and added lock-free `win_rw_mask` bitmap + ASID pre-filters in `core/window.c`.
+    - **Boost (`boost_x26b_sp3`):** **`7.12 ± 1.12`** (`103 s`, steady-state `7.90`, peak `8.27`, Sync `2,436.6 ms` / Async `1,241.1 ms`).
+    - **Tap and go (`tap_x26b_sp3`, 0 JIT):** **`4.11 ± 0.36`** (`134 s`, steady-state `4.32`, peak `4.46`).
+  - **Swing A1 (`x28`, Same-Base Consecutive `win1` + `cold_swtlb` Memory Coalescing in `tools/henge_aot.c`):** Coalesces `2..8` consecutive EL0 `win1` `HV_MEM_SINGLE`/`HV_MEM_PAIR` accesses off the same base register (`span <= 64 B`) into 1 range check + 1 base add + `1.00` hot word per access + single shared cold SW-TLB group fast path. `test_aot` `bench_mem_stream` sped up `2.4×` (`0.48 -> 0.21 ms`, `1.29×` faster than Reference JIT with 0 JIT), breaking `2.0 w/i` on LLInt (`1.90 w/i`) and shared cache (`1.94–2.12 w/i`).
+    - **Boost (`boost_x28_sp3`, `SETTLED=0`):** **`7.61 ± 0.81`** (`89 s`, steady-state iters 3–9 mean **`8.20`**, **peak `8.75`**!), **`Sync = 1,977.8 ms`** (`1.38×` faster than Reference JIT `win0` `2,736.5 ms`), `Async = 1,143.6 ms`, `Total = 3,121.4 ms`, `0` hash mismatches (`91.9%` AOT / `8.1%` JIT / `0.0%` interp).
+    - **Tap and go (`tap_x28_sp3`, `HV_IPHONE_RULES=1`, 0 bytes JIT, `SETTLED=0`):** **`4.55 ± 0.26`** (`122 s`, steady-state iters 2–9 mean **`4.70`**, **peak `4.82`**!), **`Sync = 5,069.2 ms`** (`1.67×` faster than Reference JIT JSC-JIT-OFF `8,462.2 ms`), `Async = 1,514.2 ms`, `0` hash mismatches (`99.7%` AOT / `0.0%` JIT / `0.3%` interp).
+  - **Boost `x25` 1,000 Hz `sample` X-Ray (`21,732` active samples):** AOT EL0 `39.3%`, Window/SIGBUS `20.6%` (`_sigtramp` + `__mmap` + `hv_window_drop_range_asid`), AOT EL1 Kernel `14.8%`, SlowMem/TLB/MMU `8.8%`, Dispatch/IJC `4.5%`, Helper/Sysreg `5.1%`, JIT (JSC) `3.2%`.
 - **Next (in order):**
-  1. Run Chickadee Priority Phone Checks #1–#5 (`signed AOT small + 200 MB with zero debugger`, `Zero-JIT VA budget`, `A20 Pro vm_remap/SIGBUS batch latency`, `8 GB snapshot save/resume`, `settled Hot 3-way Chickadee comparison`).
-  2. Shared speed-ups lifting BOTH Tap and go AND Boost:
-     - Permanently pin `x13 = cpu->win_base` in EL0 `win1` + drop `exit_req` on forward cross-page `B`/`BL`.
-     - Validate-once + direct cross-page `B`/`BL` for single-hash shared-cache pages sorted by VA (kills `50%` of COLD!).
-     - Fix `110/s` `fffffe0020427a54` local `TLBI VMALLE1` fallthrough + expand `win1` L3 neighbor prefault (`4 -> 32` pages) + shared RO `swin` for `[6–14 GB)` (slashes `16.3%` SIGBUS and fixes `SPAWN_50` `25 ms -> <9 ms`!).
-     - Attack EL1 (`14.6%`): verified XNU `page_is_zero`/`bzero`/`bcopy` HLE + EL1 `kwin`.
-     - Attack JSC LLInt (`0x1a4d14000` / `0x1a7010000` = `28%` of Tap-and-go): direct host jump table for LLInt bytecode dispatch + register caching for stolen `x12`/`x13`.
-     - System-scale correctness soak test + Display Fix #2 (cursor overlay `CALayer`) + Boost/Tap-and-go UI switch & automatic Safari JSC JIT setting.
+  1. **Zero-NEON `_hv_aot_helper_thunk` + Zero-NEON `Laot_sm_fast_mem` group drain (`core/aot.c`, `core/hle.c`):** Attack the **`798–878K/s` helper calls** (saving/restoring 1,024 B of Q0..Q31 on every `SVC`, `ERET`, `TLBI`, `MSR TTBR0`, and `55M` HLE calls!) and **`311–437K/s` `slow_mem emul`** — ZERO dylib rebuild needed!
+  2. **Fresh settled `golden2.snap` + quieted background daemons** so benchmarks settle in `<15 s` and stop dragging `iter[0]` down by `-30%`.
+  3. **Safe Cross-Page Direct `B`/`BL` + Hot-Before-Cold Section Split** (`tools/henge_aot.c` + `core/aot.c`): Cut `dispatch_sc` (`291–480K/s`) `5–10×` cleanly without demand-paged overlay hazards.
+  4. **Expand Swing A1 Coalescing + EL1 Kernel Attack (`14.8%`):** Pre/post-index `SP` prologue/epilogue coalescing, verified XNU EL1 HLE (`bcopy`/`copyin`/`copyout`/`bzero`), and safe EL1 `kwin`.
+  5. **Chickadee Priority Phone Checks #1–#5** as soon as Chickadee reconnects (`xcrun devicectl list devices`).

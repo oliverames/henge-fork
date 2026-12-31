@@ -2362,6 +2362,150 @@ static void pass1_scan_targets(Compiler *c) {
     }
 }
 
+/* Swing A1: Coalesce consecutive EL0 win1 loads/stores off the same base register into 1 range check
+   + 1 host base add + 1.00 hot word per access, with a single shared cold SW-TLB group fast path. */
+static int aot_can_group_mem(const Compiler *c, uint32_t insn, HvMemOp *out_op, int64_t *out_lo, int64_t *out_hi) {
+    if (c->mem_mode != HV_AOT_MEM_WIN1 || (c->cur->flags & (HV_BLOCK_EL1 | HV_BLOCK_FPOFF))) return 0;
+    HvInsnKind kind = hv_classify(insn);
+    if (kind != HV_INSN_MEMORY) return 0;
+    HvMemOp op;
+    if (hv_mem_decode(insn, &op) != 0) return 0;
+    if (op.kind != HV_MEM_SINGLE && op.kind != HV_MEM_PAIR) return 0;
+    if (op.mode != HV_ADDR_OFFSET && op.mode != HV_ADDR_BASE) return 0;
+    if (op.align || op.unpriv) return 0;
+    if (op.rn < 31 && is_stolen(op.rn)) return 0;
+    if (!op.vec && is_stolen(op.rt)) return 0;
+    if (op.kind == HV_MEM_PAIR && !op.vec && is_stolen(op.rt2)) return 0;
+    if (c->win1_safe_stores && op.store && op.rn != 31 && op.rn != 29) return 0;
+    int64_t imm = (op.mode == HV_ADDR_OFFSET) ? op.imm : 0;
+    int64_t scale = 1ll << op.size;
+    int fits = 0;
+    if (op.kind == HV_MEM_PAIR) {
+        fits = (imm % scale == 0) && (imm / scale >= -64) && (imm / scale < 64);
+    } else {
+        fits = ((imm >= 0 && (imm % scale == 0) && (imm >> op.size) < 4096) || (imm >= -256 && imm < 256));
+    }
+    if (!fits) return 0;
+    *out_op = op;
+    *out_lo = imm;
+    *out_hi = imm + (int64_t)op.bytes;
+    return 1;
+}
+
+static uint32_t aot_encode_group_mem(const HvMemOp *op, int host_reg) {
+    int64_t imm = (op->mode == HV_ADDR_OFFSET) ? op->imm : 0;
+    int64_t scale = 1ll << op->size;
+    if (op->kind == HV_MEM_PAIR) {
+        uint32_t opc = op->vec ? op->size - 2u : (op->sign ? 1u : op->size == 3 ? 2u : 0u);
+        return (opc << 30) | 0x29000000u | ((uint32_t)op->vec << 26) | ((uint32_t)op->load << 22) |
+               (((uint32_t)(imm / scale) & 0x7fu) << 15) |
+               ((uint32_t)op->rt2 << 10) | ((uint32_t)host_reg << 5) | (uint32_t)op->rt;
+    }
+    uint32_t size = op->vec ? (op->size == 4 ? 0u : (uint32_t)op->size) : (uint32_t)op->size;
+    uint32_t opc = op->vec ? ((op->size == 4 ? 2u : 0u) | (uint32_t)op->load)
+                           : (op->store ? 0u : op->sign == 64 ? 2u : op->sign == 32 ? 3u : 1u);
+    if (imm >= 0 && (imm % scale == 0) && (imm >> op->size) < 4096) {
+        return (size << 30) | 0x39000000u | ((uint32_t)op->vec << 26) | (opc << 22) |
+               ((uint32_t)(imm >> op->size) << 10) | ((uint32_t)host_reg << 5) | (uint32_t)op->rt;
+    }
+    return (size << 30) | 0x38000000u | ((uint32_t)op->vec << 26) | (opc << 22) |
+           (((uint32_t)imm & 0x1ffu) << 12) | ((uint32_t)host_reg << 5) | (uint32_t)op->rt;
+}
+
+static void aot_emit_mem_group(Compiler *c, uint32_t start_i, uint32_t run,
+                               const HvMemOp *ops, int64_t min_off, int64_t max_off_end, int any_store) {
+    AotPage *p = c->cur;
+    int base_rn = ops[0].rn;
+    int sp_base = (base_rn == 31);
+    uint32_t span = (uint32_t)(max_off_end - min_off);
+    uint32_t retry_w = cur_pos(c);
+    uint32_t cold_at[8], ret_w[8], fault_w[8], out_enc[8];
+    for (uint32_t k = 0; k < run; k++) {
+        cold_at[k] = emit_cold_slow_mem_stub(c, &ret_w[k]);
+        out_enc[k] = aot_encode_group_mem(&ops[k], HV_SCR0);
+    }
+
+    int chk_reg = base_rn;
+    if (sp_base) {
+        emit(c, ADD_SP_TO(HV_SCR0));
+        chk_reg = HV_SCR0;
+    }
+    if (c->win_bits == 8u) {
+        emit(c, UBFM_X(HV_SCR2, chk_reg, 32, 63));
+        emit(c, 0xd1000400u | (HV_SCR2 << 5) | HV_SCR2);
+        emit(c, UBFM_X(HV_SCR2, HV_SCR2, 1, 63));
+    } else {
+        emit(c, UBFM_X(HV_SCR2, chk_reg, c->win_bits, 63));
+    }
+    uint32_t br_miss = cur_pos(c);
+    emit(c, CBNZ_X(HV_SCR2));
+
+    if (c->pin_win != 1) {
+        emit(c, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
+        c->pin_win = 1;
+    }
+    emit(c, ADD_LSL(HV_SCR0, chk_reg, HV_SCR1, 0));
+    for (uint32_t k = 0; k < run; k++) {
+        fault_w[k] = cur_pos(c);
+        if (k > 0) {
+            p->hot_off[start_i + k] = fault_w[k];
+            p->insn_clean[start_i + k] = 0;
+        }
+        emit(c, out_enc[k]);
+    }
+    uint32_t join_w = cur_pos(c);
+
+    /* Cold single-TLB-lookup group fast path for out-of-window bases (e.g. Gigacage / high SP). */
+    int prev_c = c->in_cold;
+    c->in_cold = 1;
+    uint32_t swtlb_at = cur_pos(c);
+    add_fixup(c, br_miss, 0, FIX_LOCAL_COLD, 0, swtlb_at, 0);
+
+    emit_add_imm(c, HV_SCR0, base_rn, min_off);
+    int32_t tlb = emit_tlb_slot(c, HV_SCR1, HV_SCR2, HV_SCR0, 0);
+    emit(c, LDP_X_S(HV_SCR2, HV_SCR1, HV_SCR1, tlb)); /* x15=tag, x25=addend */
+    if (any_store) {
+        emit(c, 0x37000040u | HV_SCR2); /* tbnz w15, #0, .+8 */
+        uint32_t b_m0 = cur_pos(c);
+        emit(c, B_OP);
+        add_fixup(c, b_m0, 1, FIX_LOCAL_COLD, 0, cold_at[0], 0);
+    } else {
+        emit(c, ORR_X_IMM1(HV_SCR2, HV_SCR2));
+    }
+    emit(c, SUB_X(HV_SCR2, HV_SCR0, HV_SCR2));
+    if (span > HV_TLB_ADJ + 1u)
+        emit_add_imm(c, HV_SCR2, HV_SCR2, (int64_t)span - 1 - HV_TLB_ADJ);
+    emit(c, UBFM_X(HV_SCR2, HV_SCR2, HV_TLB_PAGE_BITS, 63));
+    uint32_t b_m1 = cur_pos(c);
+    emit(c, CBNZ_X(HV_SCR2));
+    add_fixup(c, b_m1, 1, FIX_LOCAL_COLD, 0, cold_at[0], 0);
+
+    if (sp_base) emit(c, ADD_EXT(HV_SCR0, 31, HV_SCR1, 3, 0));
+    else emit(c, ADD_LSL(HV_SCR0, base_rn, HV_SCR1, 0));
+    for (uint32_t k = 0; k < run; k++) emit(c, out_enc[k]);
+    emit(c, LDR_X(HV_SCR1, HV_HOST_CPU, HV_CPU_WIN_BASE));
+    uint32_t b_join = cur_pos(c);
+    emit(c, B_OP);
+    add_fixup(c, b_join, 1, FIX_LOCAL_HOT, 0, join_w, 0);
+    c->in_cold = prev_c;
+
+    for (uint32_t k = 0; k < run; k++) {
+        uint32_t rfl = HV_AOT_SLOW_RELOAD_WIN | HV_AOT_SLOW_WIN_CHECK;
+        if (k == 0) {
+            rfl |= HV_AOT_SLOW_HAS_ADJ_PROVED | HV_AOT_SLOW_CAN_REFILL | (1u << 9) |
+                   (any_store ? 1u : 0u) | ((span - 1u) << 3);
+        } else {
+            rfl |= HV_AOT_SLOW_PROVED;
+            if (k + 1u < run) rfl |= HV_AOT_SLOW_HAS_ADJ_PROVED;
+        }
+        add_slow_mem(c, ret_w[k], retry_w, join_w, fault_w[k], p->guest_va + 4ull * (start_i + k), p->guest[start_i + k], rfl);
+        if (ops[k].load && !ops[k].vec) {
+            if (ops[k].rt < 31) c->win_ok_mask &= ~(1u << ops[k].rt);
+            if (ops[k].kind == HV_MEM_PAIR && ops[k].rt2 < 31) c->win_ok_mask &= ~(1u << ops[k].rt2);
+        }
+    }
+}
+
 /* ---- Pass 2: Translate every page once in guest order ---- */
 
 static void pass2_translate_pages(Compiler *c) {
@@ -2380,6 +2524,7 @@ static void pass2_translate_pages(Compiler *c) {
             p->insn_clean[i] = (uint8_t)(el0_win1 ? (c->win_ok_mask == 0) : (c->pin_win == 0 && c->win_ok_mask == 0));
 
             /* Swing 3: verified leaf bulk-memory HLE hook (only if exact content hash matches). */
+            int hle_hit = 0;
             if (c->nhle_rules) {
                 int is_el1 = (p->flags & HV_BLOCK_EL1) != 0;
                 size_t avail_b = (size_t)(p->ninsns - i) * 4u;
@@ -2400,6 +2545,7 @@ static void pass2_translate_pages(Compiler *c) {
                             uint32_t h_at = emit_cold_helper_stub(c, join_w, c->cur_pc, p->guest[i], HV_AOT_OP_HLE, (uint32_t)hk);
                             add_fixup(c, bhs_at, 0, FIX_LOCAL_COLD, 0, h_at, 0);
                             c->hle_hooks++;
+                            hle_hit = 1;
                         } else if (hk == HV_HLE_BZERO || hk == HV_HLE_BZERO_PHYS || hk == HV_HLE_FILL_PAGE || hk == HV_HLE_MEMCMP_ZERO) {
                             uint32_t cmp_imm = rule_el1 ? 0xf104003fu : 0xf102003fu; /* cmp x1, #256 (EL1) or #128 (EL0) */
                             emit(c, cmp_imm);
@@ -2409,8 +2555,41 @@ static void pass2_translate_pages(Compiler *c) {
                             uint32_t h_at = emit_cold_helper_stub(c, join_w, c->cur_pc, p->guest[i], HV_AOT_OP_HLE, (uint32_t)hk);
                             add_fixup(c, bhs_at, 0, FIX_LOCAL_COLD, 0, h_at, 0);
                             c->hle_hooks++;
+                            hle_hit = 1;
                         }
                         break;
+                    }
+                }
+            }
+
+            if (!hle_hit && el0_win1) {
+                HvMemOp gops[8];
+                int64_t glo = 0, ghi = 0;
+                if (aot_can_group_mem(c, p->guest[i], &gops[0], &glo, &ghi)) {
+                    int base_rn = gops[0].rn;
+                    int any_store = gops[0].store;
+                    uint32_t run = 1u;
+                    while (run < 8u && i + run < p->ninsns) {
+                        if (p->is_target[i + run]) break;
+                        const HvMemOp *prev_op = &gops[run - 1u];
+                        if (prev_op->load && !prev_op->vec && base_rn < 31 &&
+                            (prev_op->rt == base_rn || (prev_op->kind == HV_MEM_PAIR && prev_op->rt2 == base_rn)))
+                            break;
+                        int64_t klo = 0, khi = 0;
+                        if (!aot_can_group_mem(c, p->guest[i + run], &gops[run], &klo, &khi)) break;
+                        if (gops[run].rn != base_rn) break;
+                        int64_t nmin = klo < glo ? klo : glo;
+                        int64_t nmax = khi > ghi ? khi : ghi;
+                        if (nmin < -4095 || nmin > 4095 || nmax > 16000 || (nmax - nmin) > 64) break;
+                        glo = nmin;
+                        ghi = nmax;
+                        any_store |= gops[run].store;
+                        run++;
+                    }
+                    if (run >= 2u) {
+                        aot_emit_mem_group(c, i, run, gops, glo, ghi, any_store);
+                        i += run - 1u;
+                        continue;
                     }
                 }
             }
