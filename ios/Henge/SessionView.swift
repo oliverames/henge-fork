@@ -270,6 +270,7 @@ struct SessionView: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
+            UIDevice.current.isBatteryMonitoringEnabled = true
             MacShortcuts.setMacOnScreen(true)
             HengeAudio.shared.activate()
             HardwareMouse.shared.start()
@@ -962,7 +963,28 @@ struct SessionView: View {
                 showWallpaperTip = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 10) { showWallpaperTip = false }
             }
-            if tick % 30 == 0 { HengeLog.logFootprint("session") } // how close to the limit, for a memory kill leaves no crash report
+            if tick % 30 == 0 {
+                HengeLog.logFootprint("session") // how close to the limit, for a memory kill leaves no crash report
+                let bState = UIDevice.current.batteryState
+                let bLevel = UIDevice.current.batteryLevel
+                if bLevel >= 0 {
+                    let bPct = Int((bLevel * 100).rounded())
+                    let bStr = bState == .charging ? "charging" : bState == .full ? "full" : bState == .unplugged ? "unplugged" : "unknown"
+                    HengeLog.log("power", "battery \(bPct)% (\(bStr))")
+                    if bState == .unplugged && bLevel <= 0.15 {
+                        HengeLog.log("power", "low battery (\(bPct)%, unplugged) -- suspending Mac to protect phone battery")
+                        UIApplication.shared.isIdleTimerDisabled = false
+                        if InstantResume.enabled && bootRAM > 0 {
+                            InstantResume.pause()
+                            InstantResume.suspend(mac, ramMB: bootRAM, cpus: cpus)
+                        } else {
+                            henge_vm_stop()
+                        }
+                        close()
+                        break
+                    }
+                }
+            }
             if tick == 90 { MacPreview.save(for: mac) }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }

@@ -357,6 +357,7 @@
 				6BF98BB2FB2279545B770E47 /* Embed Foundation Extensions */,
 				F75A985658AC27F1FD5D7DF2 /* Bundle the Mac helper */,
 				7F29BC259EDA1CAEBF9ED92A /* Embed StikJIT */,
+				827635D69FC111B666B3D28F /* Embed Signed AOT Frameworks */,
 			);
 			buildRules = (
 			);
@@ -481,6 +482,25 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "set -e\nSRC=\"$SRCROOT/deps/StikJIT.xcframework/ios-arm64/StikJIT.framework\"\nDST=\"$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH/StikJIT.framework\"\nrm -rf \"$DST\"\nmkdir -p \"$(dirname \"$DST\")\"\nditto \"$SRC\" \"$DST\"\nrm -rf \"$DST/Headers\" \"$DST/Modules\"\nPLIST=\"$DST/Info.plist\"\nif [ ! -f \"$PLIST\" ]; then\n  plutil -create xml1 \"$PLIST\"\n  plutil -insert CFBundleIdentifier -string \"$PRODUCT_BUNDLE_IDENTIFIER.StikJIT\" \"$PLIST\"\n  plutil -insert CFBundleExecutable -string StikJIT \"$PLIST\"\n  plutil -insert CFBundleName -string StikJIT \"$PLIST\"\n  plutil -insert CFBundlePackageType -string FMWK \"$PLIST\"\n  plutil -insert CFBundleInfoDictionaryVersion -string 6.0 \"$PLIST\"\n  plutil -insert CFBundleShortVersionString -string 1.9.0 \"$PLIST\"\n  plutil -insert CFBundleVersion -string 1.9.0 \"$PLIST\"\n  plutil -insert MinimumOSVersion -string 17.4 \"$PLIST\"\n  plutil -insert CFBundleSupportedPlatforms -array \"$PLIST\"\n  plutil -insert CFBundleSupportedPlatforms.0 -string iPhoneOS \"$PLIST\"\nfi\nif [ -n \"$EXPANDED_CODE_SIGN_IDENTITY\" ] && [ \"$CODE_SIGNING_ALLOWED\" != \"NO\" ]; then\n  codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" --timestamp=none \"$DST\"\nfi\n";
+		};
+		827635D69FC111B666B3D28F /* Embed Signed AOT Frameworks */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Embed Signed AOT Frameworks";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\nAOT_DIR=\"${HV_EMBED_AOT_DIR:-}\"\nif [ -n \"$AOT_DIR\" ] && [ -d \"$AOT_DIR\" ]; then\n  mkdir -p \"$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH\"\n  for fw in \"$AOT_DIR\"/HengeAOT*.framework; do\n    [ -d \"$fw\" ] || continue\n    name=\"$(basename \"$fw\")\"\n    dst=\"$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH/$name\"\n    rm -rf \"$dst\"\n    ditto \"$fw\" \"$dst\"\n    if [ -n \"$EXPANDED_CODE_SIGN_IDENTITY\" ] && [ \"$CODE_SIGNING_ALLOWED\" != \"NO\" ]; then\n      codesign --force --sign \"$EXPANDED_CODE_SIGN_IDENTITY\" --timestamp=none \"$dst\"\n    fi\n  done\nfi\n";
 		};
 		F75A985658AC27F1FD5D7DF2 /* Bundle the Mac helper */ = {
 			isa = PBXShellScriptBuildPhase;
