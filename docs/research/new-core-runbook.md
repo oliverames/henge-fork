@@ -84,18 +84,14 @@ AOT_LIST=$(ls ~/Claude/henge-mac-work/aot-win1-x28/*.dylib | paste -sd: -)
 5. **Close the Mac-to-phone gap using those measurements** (e.g., if `HV_EL0_WINDOW=8` still thrashes `5 x 8 GB` windows with high `s%`, test `HV_EL0_WINDOW=2` / `swin` or `HV_EL0_WINDOW=4` + AOT coverage gaps; test unplugged zero-debugger Tap-and-go icon launch).
 6. **Run the system-scale corruption soak test** (large file-tree SHA-256, C compile, Python test suite diffed between Reference JIT and Tap-and-go/Boost) before landing further fast paths (strict `n_unmapped == 0` L2 cross-page `B`/`BL`, EL1 kernel `kwin`/HLE).
 
-### Inventory of `~/Claude/henge-mac-work` (644 GB logical / APFS clones — nothing deleted)
+### Inventory of `~/Claude/henge-mac-work` (about 79 GB; trimmed 2026-12-31)
 - **KEEP (needed to continue):**
   - `golden.snap` (`2.8 GB`) + `vm-pvg-frozen/` (`64 GB` APFS clone): Mac golden snapshot + matching disk template.
   - `aot-win1-x28/` (`10 GB`): current best Mac Swing A1 dylib set (`7.66` Boost / `4.61` Tap-and-go).
-  - `captured_v3/` (`1.3 GB`), `captured_delta/` (`348 MB`), `aot-v5/` (`8.8 GB`, manifests `sc_v5_*.manifest`, `pic_v5_*.manifest`), `aot-v4/kern_v4.manifest`, `llint_11pg.manifest`, `hot_sample_pages.json`, `aot-build/hle_rules.txt`, `aot-build/hle_rules_kern.txt`: source binary captures, manifests, and HLE signatures needed by `make_chickadee_aot.py`.
+  - `captured_v3/` (`1.3 GB`), `captured_delta/` (`348 MB`), `aot-v5/` (manifests `sc_v5_*.manifest`, `pic_v5_*.manifest`), `aot-v4/kern_v4.manifest`, `llint_11pg.manifest`, `hot_sample_pages.json`, `aot-build/hle_rules.txt`, `aot-build/hle_rules_kern.txt`: source binary captures, manifests, and HLE signatures needed by `make_chickadee_aot.py`.
   - `make_chickadee_aot.py`: iOS signed AOT framework builder (updated for dedicated `HengeAOTLLInt` + multi-shard PIC).
   - `sp3_boost_x28b_sp3.json`, `sp3_tap_x28b_sp3.json`, `sp3_ref_jit_on.json`, `sp3_ref_jit_off.json`, `prof_boost_x25_real.sample.txt`: verified Mac benchmark JSONs & 1,000 Hz profile.
-- **CAN DELETE (stale/intermediate — safe to remove when reclaiming space):**
-  - `vm-run-zerojit_win1_v7_sp3/`, `vm-run-mac_v6_tap/`, `vm-run-mac_v6_boost/`, `vm-run/`, `vm-pvg-frozen2/`, `vm-hvf/`, `vm-golden-frozen/`, `vm-golden/` (stale APFS VM clones).
-  - `aot-win1-x26/` (`11 GB`), `aot-win1/` (`11 GB`), `aot-win1-v7/` (`9.6 GB`), `aot-v5/*.dylib` (old pre-Swing-A1 Mac dylibs — keep `aot-v5/*.manifest`!), `aot-build/*.dylib` (`~2 GB` old Mac dylibs — keep `hle_rules*.txt`!).
-  - `ios-aot-fw/` (`1.3 GB`), `ios-aot-fw-v4/` (`2.2 GB`), `ios-aot-fw-g4/` (`2.2 GB`), `ios-aot-fw-g5/` (`3.6 GB`, partial cancelled build), `ios-aot-manifests/`, `aot-v7-manifests/`, `captured/` (`1.1 GB`, superseded by `captured_v3/`).
-  - Older `sp3_*.json`, `*.log`, `cmd_*.txt`, `aot_llint_*.dylib`.
+- **Deleted 2026-12-31:** old VM clones, superseded Mac and iOS AOT builds, `captured/`, generated manifests, and old logs and scores. `make_chickadee_aot.py` rebuilds the iOS frameworks from the files above.
 
 ---
 
