@@ -77,11 +77,12 @@
     stp x6, x7, [x14, #48]
     stp x8, x9, [x14, #64]
     stp x10, x11, [x14, #80]
+    str x13, [x14, #104]
     stp x16, x17, [x14, #128]
     stp x19, x20, [x14, #152]
     stp x21, x22, [x14, #168]
     stp x23, x24, [x14, #184]
-    stp x25, x26, [x14, #200]
+    str x26, [x14, #208]
     stp x27, x28, [x14, #216]
     str x29, [x14, #232]
 .endm
@@ -144,11 +145,12 @@
     ldp x6, x7, [x14, #48]
     ldp x8, x9, [x14, #64]
     ldp x10, x11, [x14, #80]
+    ldr x13, [x14, #104]
     ldp x16, x17, [x14, #128]
     ldp x19, x20, [x14, #152]
     ldp x21, x22, [x14, #168]
     ldp x23, x24, [x14, #184]
-    ldp x25, x26, [x14, #200]
+    ldr x26, [x14, #208]
     ldp x27, x28, [x14, #216]
     ldp x29, x30, [x14, #232]
 .endm
@@ -167,6 +169,7 @@
 #else
     stp x8, x9, [x14, #64]
     stp x10, x11, [x14, #80]
+    str x13, [x14, #104]
 #endif
     stp x16, x17, [x14, #128]
     mrs x0, nzcv
@@ -199,6 +202,7 @@
 #else
     ldp x8, x9, [x14, #64]
     ldp x10, x11, [x14, #80]
+    ldr x13, [x14, #104]
 #endif
     ldp x16, x17, [x14, #128]
 .endm
@@ -211,11 +215,12 @@
 #if defined(__clang__) && defined(__aarch64__) && defined(__APPLE__)
     str x9, [x14, #72]
     stp x10, x11, [x14, #80]
+    str x13, [x14, #104]
 #endif
     stp x19, x20, [x14, #152]
     stp x21, x22, [x14, #168]
     stp x23, x24, [x14, #184]
-    stp x25, x26, [x14, #200]
+    str x26, [x14, #208]
     stp x27, x28, [x14, #216]
     str x29, [x14, #232]
 .endm
@@ -223,11 +228,12 @@
 #if defined(__clang__) && defined(__aarch64__) && defined(__APPLE__)
     ldr x9, [x14, #72]
     ldp x10, x11, [x14, #80]
+    ldr x13, [x14, #104]
 #endif
     ldp x19, x20, [x14, #152]
     ldp x21, x22, [x14, #168]
     ldp x23, x24, [x14, #184]
-    ldp x25, x26, [x14, #200]
+    ldr x26, [x14, #208]
     ldp x27, x28, [x14, #216]
     ldr x29, [x14, #232]
 .endm
@@ -262,7 +268,7 @@ _hv_enter:
     ldr x0, [x14, #CPU_SP]
     mov sp, x0
     ldr x0, [x14, #0]
-    ldr x13, [x14, #CPU_WIN_BASE]
+    ldr x25, [x14, #CPU_WIN_BASE]
     // Only run ISB when entering a block published by another CPU since our last ISB (bit 0 set by dispatcher).
     tbz x15, #0, 1f
     bic x15, x15, #1
@@ -314,7 +320,7 @@ Lcall_hv_helper:
     // Back into the block, or (after an SVC or ERET) to the start of the next
     // one; fast_resume sets bit 0 only when another CPU published new JIT code.
     ldr x15, [x14, #CPU_HELPER_RET]
-    ldr x13, [x14, #CPU_WIN_BASE]
+    ldr x25, [x14, #CPU_WIN_BASE]
     ldr x0, [x14]
     tbz x15, #0, 1f
     bic x15, x15, #1
@@ -331,14 +337,14 @@ Lcall_hv_helper:
 // the BLR pushed on the CPU's own stack of return addresses.
 _hv_helper_thunk:
     // A memory access whose op word names refill flags (bits 18..8): try the
-    // light TLB refill (hv_tlb_refill) with x13 = the address before the helper.
+    // light TLB refill (hv_tlb_refill) with x25 = the address before the helper.
     ldr w15, [x12, #12]
     ubfx w15, w15, #8, #11
     cbz w15, 3f
     str x30, [x14, #CPU_REFILL_RET]
-    stp x13, x12, [x14, #0x128]     // spill[2]=va, spill[3]=info: free in a slow path, its registers are back
+    stp x25, x12, [x14, #0x128]     // spill[2]=va, spill[3]=info: free in a slow path, its registers are back
     BEFORE_C_NO_X30
-    mov x1, x13
+    mov x1, x25
     ldr w2, [x12, #12]
     tbz w2, #7, Lht_sptlb_done
     orr w15, w15, #(1 << 11)
@@ -425,7 +431,7 @@ Lfast_el:
     str x12, [x14, #0x130]
     BEFORE_C_NO_X30
     mov x1, x12
-    mov x2, x13
+    mov x2, x25
     bl _hv_fast_el_helper
     cbz x0, Lfast_el_fallback
     lsr x1, x0, #2
@@ -455,34 +461,34 @@ Lfast_el_fallback:
 // chained beyond the stub's B (out of range), else leaves for the dispatcher,
 // naming the slot (last_stub) unless an exit was asked for.
 _hv_chain_thunk:
-    mov x13, x30
+    mov x25, x30
     ldr x30, [x14, #240]
     ldr w15, [x14, #CPU_EXIT_REQ]
     cbnz w15, 1f
-    ldr x12, [x13]
+    ldr x12, [x25]
     ldr x15, [x12]
     cbz x15, 2f
     ret x15
 2:  str x12, [x14, #CPU_LAST_STUB]
 1:  stp x0, x1, [x14]
-    ldr x0, [x13, #8]
+    ldr x0, [x25, #8]
     str x0, [x14, #CPU_PC]
     ldr x1, [x14, #CPU_EXIT]
     br x1
 
-// hv_ijc_thunk: an indirect-branch cache miss, before the dispatcher. x13 = the
+// hv_ijc_thunk: an indirect-branch cache miss, before the dispatcher. x25 = the
 // target VA, x30 = the site's flags word (guest x30 already saved). Jumps to
 // the target block if hv_ijc_resolve found it; else returns after the word,
-// with x13 still the VA. Saves only what C may clobber, as the refill does.
+// with x25 still the VA. Saves only what C may clobber, as the refill does.
 _hv_ijc_thunk:
     str x30, [x14, #CPU_REFILL_RET]
-    str x13, [x14, #0x130]  // spill[3]: free at a block's end, where these lookups are
+    str x25, [x14, #0x130]  // spill[3]: free at a block's end, where these lookups are
     BEFORE_C_NO_X30
-    mov x1, x13
+    mov x1, x25
     ldr w2, [x30]
     bl _hv_ijc_resolve_asm
     AFTER_C
-    ldr x13, [x14, #0x130]
+    ldr x25, [x14, #0x130]
     cbz x12, 1f
     tbz x12, #0, 2f
     bic x12, x12, #1
@@ -494,42 +500,42 @@ _hv_ijc_thunk:
 
 // hv_xjump_thunk: a direct branch to another page that is not chained, looked
 // up in the indirect-branch cache here instead of in the block (one copy of the
-// lookup for all of them). x13 = the site's data: .word flags (bit 31: check
+// lookup for all of them). x25 = the site's data: .word flags (bit 31: check
 // exit_req first), .word 0, .quad the target VA. x30 is still the guest's. A
 // cache miss tries hv_ijc_resolve, then leaves for the dispatcher.
 _hv_xjump_thunk:
-    ldr w15, [x13]
+    ldr w15, [x25]
     tbz w15, #31, 2f
     ldr w12, [x14, #CPU_EXIT_REQ]
     cbnz w12, 3f
-2:  str x13, [x14, #CPU_REFILL_RET]
-    ldr x13, [x13, #8]            // hoist target VA load in parallel with salt/tab lookups
+2:  str x25, [x14, #CPU_REFILL_RET]
+    ldr x25, [x25, #8]            // hoist target VA load in parallel with salt/tab lookups
     and x12, x15, #1
     add x12, x14, x12, lsl #3
     ldr x12, [x12, #CPU_IJC_SALT]
     and x15, x15, #15
     add x15, x14, x15, lsl #3
     ldr x15, [x15, #CPU_IJC_TAB]  // this flags value's table
-    eor x13, x13, x12             // the tag
-    eor x12, x13, x13, lsr #16
-    eor x12, x12, x13, lsr #46
+    eor x25, x25, x12             // the tag
+    eor x12, x25, x25, lsr #16
+    eor x12, x12, x25, lsr #46
     ubfx x12, x12, #2, #(IJC_BITS - 1)
     add x12, x15, x12, lsl #5     // the set: two entries
     ldr x15, [x12]
-    eor x15, x15, x13
+    eor x15, x15, x25
     cbnz x15, 6f
     ldr x12, [x12, #8]
     b Lbr_x12_aot_safe
 6:  ldp x15, x12, [x12, #16]
-    eor x15, x15, x13
+    eor x15, x15, x25
     cbnz x15, 7f
     b Lbr_x12_aot_safe
 7:  // EL0 shared-region IJC fallback before calling C (only when target VA is in [6 GB, 14 GB))
-    ldr x13, [x14, #CPU_REFILL_RET]
-    ldr w15, [x13]
+    ldr x25, [x14, #CPU_REFILL_RET]
+    ldr w15, [x25]
     tbnz w15, #0, 1f
-    ldr x13, [x13, #8]
-    lsr x12, x13, #31
+    ldr x25, [x25, #8]
+    lsr x12, x25, #31
     sub x12, x12, #3
     lsr x12, x12, #2
     cbnz x12, 1f
@@ -538,36 +544,36 @@ _hv_xjump_thunk:
     and x15, x15, #15
     add x15, x14, x15, lsl #3
     ldr x15, [x15, #CPU_IJC_TAB]
-    eor x13, x13, x12
-    eor x12, x13, x13, lsr #16
-    eor x12, x12, x13, lsr #46
+    eor x25, x25, x12
+    eor x12, x25, x25, lsr #16
+    eor x12, x12, x25, lsr #46
     ubfx x12, x12, #2, #(IJC_BITS - 1)
     add x12, x15, x12, lsl #5
     ldr x15, [x12]
-    eor x15, x15, x13
+    eor x15, x15, x25
     cbnz x15, 8f
     ldr x12, [x12, #8]
     b Lbr_x12_aot_safe
 8:  ldp x15, x12, [x12, #16]
-    eor x15, x15, x13
+    eor x15, x15, x25
     cbnz x15, 1f
     b Lbr_x12_aot_safe
 1:  // a miss: as hv_ijc_thunk, then leave if the block is not made yet
-    ldr x13, [x14, #CPU_REFILL_RET]
+    ldr x25, [x14, #CPU_REFILL_RET]
     BEFORE_C
-    ldr x1, [x13, #8]
-    ldr w2, [x13]
+    ldr x1, [x25, #8]
+    ldr w2, [x25]
     and w2, w2, #0x7fffffff
     bl _hv_ijc_resolve_asm
     AFTER_C
-    ldr x13, [x14, #CPU_REFILL_RET]
+    ldr x25, [x14, #CPU_REFILL_RET]
     cbz x12, 3f
     tbz x12, #0, 4f
     bic x12, x12, #1
     isb                           // as in hv_ijc_thunk
 4:  b Lbr_x12_aot_safe
 3:  stp x0, x1, [x14]             // leave with pc = the target (and the guest's x30: hv_exit saves it)
-    ldr x0, [x13, #8]
+    ldr x0, [x25, #8]
     str x0, [x14, #CPU_PC]
     str xzr, [x14, #CPU_MISS_SITE]
     ldr x1, [x14, #CPU_EXIT]
@@ -578,25 +584,25 @@ _hv_xjump_thunk:
 // hv_slow_thunk: a load or store whose TLB check failed. x12 = the address, x15 = what the site says
 // (slow_stub): .word insn, .word op, .quad pc >> 2 | distance << 46.
 _hv_slow_thunk:
-    ldr w13, [x15, #4]
+    ldr w25, [x15, #4]
     stp x0, x1, [x14]
-    tbz w13, #19, 3f
+    tbz w25, #19, 3f
     // The fast check refuses a page's last 15/16 bytes. Exactly: is the last byte in the page too?
     ubfx x0, x12, #14, #HV_TLB_BITS
     sub x0, x14, x0, lsl #4
-    ubfx w1, w13, #9, #2
+    ubfx w1, w25, #9, #2
     sub x0, x0, x1, lsl #(HV_TLB_BITS + 4)
     ldur x1, [x0, #-16]           // tag
-    tbz w13, #8, 1f
+    tbz w25, #8, 1f
     tbz x1, #0, 2f                // write: RO / code-protected / empty fails recheck
 1:  orr x1, x1, #1                // normalize RO tag (page_va - 16) -> page_va - 15 (no-op for RW)
     sub x1, x12, x1
-    ubfx x13, x13, #11, #6
-    add x1, x1, x13
+    ubfx x25, x25, #11, #6
+    add x1, x1, x25
     sub x1, x1, #15
     lsr x1, x1, #14
     cbnz x1, 2f
-    ldur x13, [x0, #-8]           // it is: put addend in x13 and go on after the check
+    ldur x25, [x0, #-8]           // it is: put addend in x25 and go on after the check
     ldr w0, [x15, #12]
     lsr w0, w0, #14
     sub x0, x15, x0, lsl #2
@@ -605,11 +611,11 @@ _hv_slow_thunk:
     sub x15, x0, x1, lsl #2
     ldp x0, x1, [x14]
     br x15
-2:  ldr w13, [x15, #4]
+2:  ldr w25, [x15, #4]
 3:  // Not there. What the helper needs, where it can keep it while the block's own place may go.
     ldr w0, [x15]
     str w0, [x14, #CPU_INFO + 8]
-    str w13, [x14, #CPU_INFO + 12]
+    str w25, [x14, #CPU_INFO + 12]
     ldur x0, [x15, #8]
     sbfiz x1, x0, #2, #46
     str x1, [x14, #CPU_INFO]
@@ -617,12 +623,12 @@ _hv_slow_thunk:
     sub x0, x15, x0, lsl #2
     str x0, [x14, #CPU_JOIN]
     ldp x0, x1, [x14]
-    tbz w13, #17, 4f
+    tbz w25, #17, 4f
     str x12, [x14, #0x118]        // spill[0]: free in slow_stub; keep addr live for cold_full retry
     BEFORE_C
     mov x1, x12
-    ubfx w2, w13, #8, #11
-    tbz w13, #7, Lslow_refill_call
+    ubfx w2, w25, #8, #11
+    tbz w25, #7, Lslow_refill_call
     orr w2, w2, #(1 << 11)
 Lslow_refill_call:
     bl _hv_tlb_refill
@@ -633,10 +639,10 @@ Lslow_refill_call:
 Lslow_refill_ok:
     AFTER_C
     ldr x12, [x14, #0x118]
-    ldr w13, [x14, #CPU_INFO + 12] // filled: the access again, from the start of its translation
+    ldr w25, [x14, #CPU_INFO + 12] // filled: the access again, from the start of its translation
     ldr x15, [x14, #CPU_JOIN]
-    lsr w13, w13, #25
-    sub x15, x15, x13, lsl #2
+    lsr w25, w25, #25
+    sub x15, x15, x25, lsl #2
     br x15
 Lslow_fast_mem:
     // Page-crossing, page-end, or non-SMC code-page GPR access: save remaining GPRs only (zero NEON save/restore).
@@ -702,28 +708,28 @@ _hv_exit_thunk:
     ldr x1, [x14, #CPU_EXIT]
     br x1
 
-// hv_chain_slot_thunk: exit x13 is not chained, or to a block out of a B's reach (as hv_chain_thunk).
+// hv_chain_slot_thunk: exit x25 is not chained, or to a block out of a B's reach (as hv_chain_thunk).
 _hv_chain_slot_thunk:
     ldr w15, [x14, #CPU_EXIT_REQ]
     ldr x12, [x14, #CPU_SLOTS]
-    add x12, x12, x13, lsl #3
+    add x12, x12, x25, lsl #3
     cbnz w15, 1f
     ldr x15, [x12]
     cbz x15, 2f
     br x15
 2:  str x12, [x14, #CPU_LAST_STUB]
 1:  ldr x15, [x14, #CPU_SLOT_INFO]
-    add x15, x15, x13, lsl #4
+    add x15, x15, x25, lsl #4
     ldr x15, [x15, #8]
     b _hv_exit_thunk
 
-// hv_xjump_slot_thunk: exit x13 missed its iTLB exec_tag check. Refill iTLB (and jump
+// hv_xjump_slot_thunk: exit x25 missed its iTLB exec_tag check. Refill iTLB (and jump
 // straight to the chained block if the page mapping still matches) so subsequent calls
 // take the direct B instead of looping through the IJC forever.
 _hv_xjump_slot_thunk:
-    str x13, [x14, #0x130]        // spill[3]: free at a block's end
+    str x25, [x14, #0x130]        // spill[3]: free at a block's end
     BEFORE_C
-    mov w1, w13
+    mov w1, w25
     bl _hv_xjump_refill
     AFTER_C
     cbz x12, 1f
@@ -731,21 +737,21 @@ _hv_xjump_slot_thunk:
     bic x12, x12, #1
     isb
 2:  b Lbr_x12_aot_safe
-1:  ldr x13, [x14, #0x130]
+1:  ldr x25, [x14, #0x130]
     ldr x15, [x14, #CPU_SLOT_INFO]
-    add x15, x15, x13, lsl #4
+    add x15, x15, x25, lsl #4
     ldr x15, [x15, #8]
     str xzr, [x14, #CPU_MISS_SITE]
     b _hv_exit_thunk
 
-// hv_ret_miss_thunk: to the guest VA in x15 through the branch cache of a block with flags x13.
+// hv_ret_miss_thunk: to the guest VA in x15 through the branch cache of a block with flags x25.
 // Probes EL0 shared-region IJC first when active (95%+ of user targets), then per-ASID IJC.
 _hv_ret_miss_thunk:
     ldr w12, [x14, #CPU_EXIT_REQ]
     cbnz w12, _hv_exit_thunk
-    str x13, [x14, #0x128]        // spill[2]: flags
+    str x25, [x14, #0x128]        // spill[2]: flags
     str x15, [x14, #0x130]        // spill[3]: target VA
-    tbnz x13, #0, Lret_priv
+    tbnz x25, #0, Lret_priv
     lsr x12, x15, #31             // shared IJC covers [6 GB, 14 GB) only; skip 4 MiB probe for JSC JIT (>= 64 GB)
     sub x12, x12, #3
     lsr x12, x12, #2
@@ -753,102 +759,102 @@ _hv_ret_miss_thunk:
     ldr x12, [x14, #CPU_IJC_SHARED_SALT]
     cbz x12, Lret_priv
     eor x15, x15, x12             // tag = VA ^ ijc_shared_salt
-    add x13, x14, x13, lsl #3
-    ldr x13, [x13, #CPU_IJC_TAB]
+    add x25, x14, x25, lsl #3
+    ldr x25, [x25, #CPU_IJC_TAB]
     eor x12, x15, x15, lsr #16
     eor x12, x12, x15, lsr #46
     ubfx x12, x12, #2, #(IJC_BITS - 1)
-    add x12, x13, x12, lsl #5
-    ldr x13, [x12]
-    eor x13, x13, x15
-    cbnz x13, Lret_sw1
+    add x12, x25, x12, lsl #5
+    ldr x25, [x12]
+    eor x25, x25, x15
+    cbnz x25, Lret_sw1
     ldr x12, [x12, #8]
     b Lbr_x12_aot_safe
 Lret_sw1:
-    ldp x13, x12, [x12, #16]
-    eor x13, x13, x15
-    cbnz x13, Lret_priv_reload
+    ldp x25, x12, [x12, #16]
+    eor x25, x25, x15
+    cbnz x25, Lret_priv_reload
     b Lbr_x12_aot_safe
 Lret_priv_reload:
-    ldr x13, [x14, #0x128]
+    ldr x25, [x14, #0x128]
     ldr x15, [x14, #0x130]
 Lret_priv:
-    and x12, x13, #1
+    and x12, x25, #1
     add x12, x14, x12, lsl #3
     ldr x12, [x12, #CPU_IJC_SALT]
     eor x15, x15, x12             // the tag
-    add x13, x14, x13, lsl #3
-    ldr x13, [x13, #CPU_IJC_TAB]
+    add x25, x14, x25, lsl #3
+    ldr x25, [x25, #CPU_IJC_TAB]
     eor x12, x15, x15, lsr #16
     eor x12, x12, x15, lsr #46
     ubfx x12, x12, #2, #(IJC_BITS - 1)
-    add x12, x13, x12, lsl #5     // the set: two entries
-    ldr x13, [x12]
-    eor x13, x13, x15
-    cbnz x13, Lret_pw1
+    add x12, x25, x12, lsl #5     // the set: two entries
+    ldr x25, [x12]
+    eor x25, x25, x15
+    cbnz x25, Lret_pw1
     ldr x12, [x12, #8]
     b Lbr_x12_aot_safe
 Lret_pw1:
-    ldp x13, x12, [x12, #16]
-    eor x13, x13, x15
-    cbnz x13, Lret_miss
+    ldp x25, x12, [x12, #16]
+    eor x25, x25, x15
+    cbnz x25, Lret_miss
     b Lbr_x12_aot_safe
 Lret_miss:
-    ldr x13, [x14, #0x128]        // flags (spill[3] already holds target VA)
+    ldr x25, [x14, #0x128]        // flags (spill[3] already holds target VA)
     b Lijc_call_c
 
-// hv_ijc_miss_thunk: tag x15 is not in the branch cache of a block with flags x13.
-// Bit 4 of x13 (16) means the caller probed CPU_IJC_SHARED_SALT first (dyld shared-cache EL0 block).
+// hv_ijc_miss_thunk: tag x15 is not in the branch cache of a block with flags x25.
+// Bit 4 of x25 (16) means the caller probed CPU_IJC_SHARED_SALT first (dyld shared-cache EL0 block).
 _hv_ijc_miss_thunk:
-    tbnz x13, #4, Lijc_from_shared
-    and x12, x13, #1
+    tbnz x25, #4, Lijc_from_shared
+    and x12, x25, #1
     add x12, x14, x12, lsl #3
     ldr x12, [x12, #CPU_IJC_SALT]
     eor x15, x15, x12             // the VA
     str x15, [x14, #0x130]        // spill[3] = target VA
-    tbnz x13, #0, Lijc_call_c
+    tbnz x25, #0, Lijc_call_c
     lsr x12, x15, #31             // skip shared IJC probe when target VA is outside [6 GB, 14 GB)
     sub x12, x12, #3
     lsr x12, x12, #2
     cbnz x12, Lijc_call_c
     ldr x12, [x14, #CPU_IJC_SHARED_SALT]
     cbz x12, Lijc_call_c
-    str x13, [x14, #0x128]        // spill[2] = flags
+    str x25, [x14, #0x128]        // spill[2] = flags
     eor x15, x15, x12             // tag = VA ^ ijc_shared_salt
-    add x13, x14, x13, lsl #3
-    ldr x13, [x13, #CPU_IJC_TAB]
+    add x25, x14, x25, lsl #3
+    ldr x25, [x25, #CPU_IJC_TAB]
     b Lijc_probe_alt
 Lijc_from_shared:
-    bic x13, x13, #16             // clear shared-first marker -> real EL0 flags (bit 0 == 0)
+    bic x25, x25, #16             // clear shared-first marker -> real EL0 flags (bit 0 == 0)
     ldr x12, [x14, #CPU_IJC_SHARED_SALT]
     eor x15, x15, x12             // recover exact VA (works even when ijc_shared_salt == 0)
     str x15, [x14, #0x130]        // spill[3] = target VA
-    str x13, [x14, #0x128]        // spill[2] = flags
+    str x25, [x14, #0x128]        // spill[2] = flags
     ldr x12, [x14, #CPU_IJC_SALT] // EL0 private ASID salt
     eor x15, x15, x12             // tag = VA ^ ijc_salt[0]
-    add x13, x14, x13, lsl #3
-    ldr x13, [x13, #CPU_IJC_TAB]
+    add x25, x14, x25, lsl #3
+    ldr x25, [x25, #CPU_IJC_TAB]
 Lijc_probe_alt:
     eor x12, x15, x15, lsr #16
     eor x12, x12, x15, lsr #46
     ubfx x12, x12, #2, #(IJC_BITS - 1)
-    add x12, x13, x12, lsl #5
-    ldr x13, [x12]
-    eor x13, x13, x15
-    cbnz x13, Lijc_sw1
+    add x12, x25, x12, lsl #5
+    ldr x25, [x12]
+    eor x25, x25, x15
+    cbnz x25, Lijc_sw1
     ldr x12, [x12, #8]
     b Lbr_x12_aot_safe
 Lijc_sw1:
-    ldp x13, x12, [x12, #16]
-    eor x13, x13, x15
-    cbnz x13, Lijc_smiss
+    ldp x25, x12, [x12, #16]
+    eor x25, x25, x15
+    cbnz x25, Lijc_smiss
     b Lbr_x12_aot_safe
 Lijc_smiss:
-    ldr x13, [x14, #0x128]
+    ldr x25, [x14, #0x128]
 Lijc_call_c:
     BEFORE_C
     ldr x1, [x14, #0x130]
-    mov w2, w13
+    mov w2, w25
     bl _hv_ijc_resolve_asm
     AFTER_C
     cbz x12, 1f
@@ -861,88 +867,88 @@ Lijc_call_c:
     b _hv_exit_thunk
 
 // hv_pic_miss_thunk: flagless compact PIC miss -> 2-way IJC lookup (EL0 shared salt first) -> PIC refill.
-// Entry: x12 = target guest VA, x13 = pic_off (16-byte aligned) | flags (bits 3:0), spill[0] = pic_tag.
+// Entry: x12 = target guest VA, x25 = pic_off (16-byte aligned) | flags (bits 3:0), spill[0] = pic_tag.
 _hv_pic_miss_thunk:
-    and x15, x13, #15             // flags (0..15), flagless
-    bic x13, x13, #15             // pic_off (0x1000..0x4ff0), flagless
-    str x13, [x14, #0x120]        // spill[1] = pic_off
+    and x15, x25, #15             // flags (0..15), flagless
+    bic x25, x25, #15             // pic_off (0x1000..0x4ff0), flagless
+    str x25, [x14, #0x120]        // spill[1] = pic_off
     str x15, [x14, #0x128]        // spill[2] = flags
     str x12, [x14, #0x130]        // spill[3] = target VA
     tbnz x15, #0, Lpic_priv
-    lsr x13, x12, #31             // shared IJC covers [6 GB, 14 GB) only; skip 4 MiB probe for JSC JIT (>= 64 GB)
-    sub x13, x13, #3
-    lsr x13, x13, #2
-    cbnz x13, Lpic_priv
-    ldr x13, [x14, #CPU_IJC_SHARED_SALT]
-    cbz x13, Lpic_priv
-    eor x15, x12, x13             // x15 = VA ^ ijc_shared_salt
-    ldr x13, [x14, #0x128]        // flags
-    add x13, x14, x13, lsl #3
-    ldr x13, [x13, #CPU_IJC_TAB]
+    lsr x25, x12, #31             // shared IJC covers [6 GB, 14 GB) only; skip 4 MiB probe for JSC JIT (>= 64 GB)
+    sub x25, x25, #3
+    lsr x25, x25, #2
+    cbnz x25, Lpic_priv
+    ldr x25, [x14, #CPU_IJC_SHARED_SALT]
+    cbz x25, Lpic_priv
+    eor x15, x12, x25             // x15 = VA ^ ijc_shared_salt
+    ldr x25, [x14, #0x128]        // flags
+    add x25, x14, x25, lsl #3
+    ldr x25, [x25, #CPU_IJC_TAB]
     eor x12, x15, x15, lsr #16
     eor x12, x12, x15, lsr #46
     ubfx x12, x12, #2, #(IJC_BITS - 1)
-    add x12, x13, x12, lsl #5     // &set[0]
-    ldr x13, [x12]
-    eor x13, x13, x15
-    cbnz x13, Lpic_sw1
+    add x12, x25, x12, lsl #5     // &set[0]
+    ldr x25, [x12]
+    eor x25, x25, x15
+    cbnz x25, Lpic_sw1
     ldr x12, [x12, #8]
     b Lpic_hit
 Lpic_sw1:
-    ldp x13, x12, [x12, #16]
-    eor x13, x13, x15
-    cbz x13, Lpic_hit
+    ldp x25, x12, [x12, #16]
+    eor x25, x25, x15
+    cbz x25, Lpic_hit
     ldr x12, [x14, #0x130]        // restore target VA
     ldr x15, [x14, #0x128]        // restore flags
 Lpic_priv:
-    and x13, x15, #1              // bank (0 user, 1 kernel)
-    add x13, x14, x13, lsl #3
-    ldr x13, [x13, #CPU_IJC_SALT]
-    eor x15, x12, x13             // x15 = ijc_tag = VA ^ ijc_salt[bank]
-    ldr x13, [x14, #0x128]        // flags
-    add x13, x14, x13, lsl #3
-    ldr x13, [x13, #CPU_IJC_TAB]
+    and x25, x15, #1              // bank (0 user, 1 kernel)
+    add x25, x14, x25, lsl #3
+    ldr x25, [x25, #CPU_IJC_SALT]
+    eor x15, x12, x25             // x15 = ijc_tag = VA ^ ijc_salt[bank]
+    ldr x25, [x14, #0x128]        // flags
+    add x25, x14, x25, lsl #3
+    ldr x25, [x25, #CPU_IJC_TAB]
     eor x12, x15, x15, lsr #16
     eor x12, x12, x15, lsr #46
     ubfx x12, x12, #2, #(IJC_BITS - 1)
-    add x12, x13, x12, lsl #5     // &set[0], kept intact across Way-0 miss
-    ldr x13, [x12]
-    eor x13, x13, x15
-    cbnz x13, Lpic_pw1
+    add x12, x25, x12, lsl #5     // &set[0], kept intact across Way-0 miss
+    ldr x25, [x12]
+    eor x25, x25, x15
+    cbnz x25, Lpic_pw1
     ldr x12, [x12, #8]
     b Lpic_hit
 Lpic_pw1:
-    ldp x13, x12, [x12, #16]
-    eor x13, x13, x15
-    cbnz x13, Lpic_miss
+    ldp x25, x12, [x12, #16]
+    eor x25, x25, x15
+    cbnz x25, Lpic_miss
 Lpic_hit:
     str x12, [x14, #0x130]        // spill[3] = new target
     ldr x15, [x14, #0x128]        // flags (bit 0 == 0 -> EL0 4-way 64B set, bit 0 == 1 -> EL1 2-way 32B set)
-    ldr x13, [x14, #0x120]        // spill[1] = pic_off
-    add x13, x14, x13             // &pic_tab[set][0]
+    ldr x25, [x14, #0x120]        // spill[1] = pic_off
+    add x25, x14, x25             // &pic_tab[set][0]
     tbnz x15, #0, Lpic_fill2
-    ldp x15, x12, [x13, #32]      // old Way 2 -> Way 3
-    stp x15, x12, [x13, #48]
-    ldp x15, x12, [x13, #16]      // old Way 1 -> Way 2
-    stp x15, x12, [x13, #32]
+    ldp x15, x12, [x25, #32]      // old Way 2 -> Way 3
+    stp x15, x12, [x25, #48]
+    ldp x15, x12, [x25, #16]      // old Way 1 -> Way 2
+    stp x15, x12, [x25, #32]
 Lpic_fill2:
-    ldp x15, x12, [x13]           // old Way 0 -> Way 1
-    stp x15, x12, [x13, #16]
+    ldp x15, x12, [x25]           // old Way 0 -> Way 1
+    stp x15, x12, [x25, #16]
     ldr x15, [x14, #0x118]        // spill[0] = new pic_tag (captured before IJC lookup)
     ldr x12, [x14, #0x130]        // restore new target
-    stp x15, x12, [x13]           // install new Way 0
+    stp x15, x12, [x25]           // install new Way 0
 Lbr_x12_aot_safe:
     asr x15, x12, #48
     lsl x15, x15, #14
     str x15, [x14, #CPU_AOT_SLIDE]
     ubfx x12, x12, #0, #48
-    ldr x13, [x14, #CPU_WIN_BASE]
+    ldr x25, [x14, #CPU_WIN_BASE]
     br x12
 Lpic_miss:
-    ldr x13, [x14, #0x128]        // flags (spill[3] already holds target VA)
+    ldr x25, [x14, #0x128]        // flags (spill[3] already holds target VA)
     BEFORE_C
     ldr x1, [x14, #0x130]
-    mov w2, w13
+    mov w2, w25
     bl _hv_ijc_resolve_asm
     AFTER_C
     cbz x12, 1f
@@ -955,13 +961,13 @@ Lpic_miss:
     b _hv_exit_thunk
 
 // hv_refill_thunk: light TLB refill for a group check miss.
-// x12 = guest address, x13 = pointer to {.word rflags; b retry_hot; b copy_at}.
+// x12 = guest address, x25 = pointer to {.word rflags; b retry_hot; b copy_at}.
 _hv_refill_thunk:
-    str x13, [x14, #CPU_REFILL_RET]
-    ldr w13, [x13]
+    str x25, [x14, #CPU_REFILL_RET]
+    ldr w25, [x25]
     BEFORE_C
     mov x1, x12
-    mov w2, w13
+    mov w2, w25
     bl _hv_tlb_refill
     AFTER_C
     ldr x15, [x14, #CPU_REFILL_RET]

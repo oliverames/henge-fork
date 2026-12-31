@@ -26,7 +26,7 @@
 
 #define HV_HOST_CPU 14u
 #define HV_SCR0     12u
-#define HV_SCR1     13u
+#define HV_SCR1     25u
 #define HV_SCR2     15u
 
 #define NOP_INSN                 0xd503201fu
@@ -84,8 +84,8 @@ static inline uint32_t slot_of(int r) {
 }
 
 static const uint8_t scr_candidates[] = {
-    HV_SCR0, HV_SCR1, HV_SCR2, 9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7, 8,
-    16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30
+    HV_SCR0, HV_SCR1, HV_SCR2, 9, 10, 11, 13, 0, 1, 2, 3, 4, 5, 6, 7, 8,
+    16, 17, 19, 20, 21, 22, 23, 24, 26, 27, 28, 29, 30
 };
 
 static int pick_reg(uint32_t *used) {
@@ -2521,22 +2521,22 @@ static void emit_island_asm(FILE *out, uint32_t idx) {
     /* +0: __aot_slow_mem (5 words) */
     fprintf(out,
         "    mov  x15, x30\n"
-        "    adrp x13, L_aot_imports@PAGE\n"
-        "    add  x13, x13, L_aot_imports@PAGEOFF\n"
-        "    ldr  x30, [x13, #0x20]\n"
+        "    adrp x25, L_aot_imports@PAGE\n"
+        "    add  x25, x25, L_aot_imports@PAGEOFF\n"
+        "    ldr  x30, [x25, #0x20]\n"
         "    br   x30\n");
     /* +5: __aot_helper (5 words) */
     fprintf(out,
         "    mov  x15, x30\n"
-        "    adrp x13, L_aot_imports@PAGE\n"
-        "    add  x13, x13, L_aot_imports@PAGEOFF\n"
-        "    ldr  x30, [x13, #0x28]\n"
+        "    adrp x25, L_aot_imports@PAGE\n"
+        "    add  x25, x25, L_aot_imports@PAGEOFF\n"
+        "    ldr  x30, [x25, #0x28]\n"
         "    br   x30\n");
     /* +10: __aot_dispatch (4 words) */
     fprintf(out,
-        "    adrp x13, L_aot_imports@PAGE\n"
-        "    add  x13, x13, L_aot_imports@PAGEOFF\n"
-        "    ldr  x12, [x13, #0x18]\n"
+        "    adrp x25, L_aot_imports@PAGE\n"
+        "    add  x25, x25, L_aot_imports@PAGEOFF\n"
+        "    ldr  x12, [x25, #0x18]\n"
         "    br   x12\n");
     /* +14: __aot_exit (6 words) */
     fprintf(out,

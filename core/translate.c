@@ -243,7 +243,7 @@ static inline int get_memop(Emit *e, uint32_t i, uint32_t insn, HvMemOp *out) {
 #define BFM_X(d, n, immr, imms) (0xb3400000u | (immr) << 16 | (imms) << 10 | (n) << 5 | (d))
 #define HV_HOST_CPU 14u /* host register holding &cpu->x[0] (frees guest x28 for JSC notCellMaskRegister) */
 #define HV_SCR0 12u     /* free host scratch 0 (guest x12 lives in HvCpu) */
-#define HV_SCR1 13u     /* free host scratch 1 (guest x13 lives in HvCpu; also pin_win / pin_grp2) */
+#define HV_SCR1 25u     /* free host scratch 1 (callee-saved; frees x13 = JSC LLInt bytecode PC!) */
 #define HV_SCR2 15u     /* free host scratch 2 (guest x15 lives in HvCpu; also pin_grp) */
 #define B_OP 0x14000000u
 #define MOV_X(d, m) (0xaa0003e0u | (m) << 16 | (d))
@@ -984,10 +984,10 @@ static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op) {
     put(e, 0x10000000u | HV_SCR0); /* adr x12, info */
     put(e, BLR_X(HV_SCR2));
     /* Zero-NEON MRS in hv_fast_el_helper writes cpu->x[rt]; reload callee-saved/non-AFTER_C dest regs
-       (skipping x0..x8, x16, x17, x30 reloaded by AFTER_C and stolen x12..x15, x18). */
+       (skipping x0..x8, x16, x17, x30 reloaded by AFTER_C and stolen x12, x14, x15, x18, x25). */
     if (op == HV_OP_MRS) {
         int rt = insn & 0x1f;
-        if (rt < 31 && !((0xc007f1ffu >> rt) & 1u)) put(e, LDR_X(rt, HV_HOST_CPU, HV_CPU_X(rt)));
+        if (rt < 31 && !((0xc207d1ffu >> rt) & 1u)) put(e, LDR_X(rt, HV_HOST_CPU, HV_CPU_X(rt)));
     }
 }
 
@@ -1013,8 +1013,8 @@ static void put_add_imm(Emit *e, int d, int n, int64_t imm) {
 /* Host x12, x13 and x15 hold no guest register (guest x12, x13, x14, x15 and x18 live in the
    HvCpu: the 4 lowest-priority caller-saved temporaries plus platform x18), so they
    are free scratch: picked first and never spilled. */
-static const uint8_t candidates[] = {HV_SCR0, HV_SCR1, HV_SCR2, 9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7, 8,
-                                     16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30};
+static const uint8_t candidates[] = {HV_SCR0, HV_SCR1, HV_SCR2, 9, 10, 11, 13, 0, 1, 2, 3, 4, 5, 6, 7, 8,
+                                     16, 17, 19, 20, 21, 22, 23, 24, 26, 27, 28, 29, 30};
 
 static int is_free(int reg) {
     return reg == (int)HV_SCR0 || reg == (int)HV_SCR1 || reg == (int)HV_SCR2;
@@ -1103,7 +1103,7 @@ static void rc_flush_slot(Emit *e, int i, int drop) {
 
 static void rc_flush(Emit *e, uint8_t mask, int drop) {
     uint8_t d = e->rc_dirty & mask;
-    if ((d & 3u) == 3u && e->rc_guest[0] == (int)HV_SCR0 && e->rc_guest[1] == (int)HV_SCR1) {
+    if (HV_SCR1 == HV_SCR0 + 1u && (d & 3u) == 3u && e->rc_guest[0] == (int)HV_SCR0 && e->rc_guest[1] == (int)HV_SCR1) {
         put(e, STP_X(HV_SCR0, HV_SCR1, HV_HOST_CPU, HV_CPU_X(HV_SCR0)));
         e->rc_dirty &= (uint8_t)~3u;
         if (drop) e->rc_guest[0] = e->rc_guest[1] = -1;
@@ -2571,7 +2571,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     int casp_rs_st = casp && (is_stolen(op.rs) || is_stolen(op.rs + 1));
     int casp_rt_st = casp && (is_stolen(op.rt) || is_stolen((op.rt + 1) & 31));
     int casp_st = casp_rs_st || casp_rt_st;
-    if (casp_st && (hv_knob[HV_K_TEST3] || (casp_rs_st && casp_rt_st && op.rs != op.rt))) casp = -1;
+    if (casp_st && (HV_SCR1 != HV_SCR0 + 1u || hv_knob[HV_K_TEST3] || (casp_rs_st && casp_rt_st && op.rs != op.rt))) casp = -1;
     if (e->slow_mem || op.kind == HV_MEM_EXCL || casp < 0) {
         rc_flush_all(e);
         put_helper(e, pc, insn, HV_OP_MEM);
