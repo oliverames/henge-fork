@@ -52,6 +52,7 @@
     .p2align 2
     .globl _hv_enter
     .globl _hv_exit
+.globl _hv_exit_saved
     .globl _hv_helper_entry
     .globl _hv_helper_thunk
     .globl _hv_chain_thunk
@@ -284,6 +285,7 @@ _hv_exit:
     SAVE_X2_X29
     str x30, [x14, #240]
     SAVE_FLAGS_FP
+_hv_exit_saved:
 Lrestore_host:
     ldp d14, d15, [sp, #144]
     ldp d12, d13, [sp, #128]

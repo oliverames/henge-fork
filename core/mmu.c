@@ -2749,6 +2749,10 @@ static inline void *fast_ijc_lookup_el1(HvCpu *cpu, uint64_t vec, uint32_t tflag
     uint64_t tag = vec ^ cpu->ijc_salt[1];
     uint64_t *ent = tab + (size_t)hv_ijc_index(tag) * 2;
     void *code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
+    if (!code && m->aot) {
+        void *ac = hv_aot_ijc_resolve_fast(cpu, vec, tflags);
+        if (ac) code = (void *)(uintptr_t)((uint64_t)(uintptr_t)ac & 0x00000fffffffffffull);
+    }
     if (!code) {
         HvBlock *b = ijc_resolve_block(cpu, vec, tflags);
         if (b) code = (void *)b->code;
@@ -3400,6 +3404,9 @@ HV_PRESERVE_MOST uint64_t hv_fast_el_helper(HvCpu *cpu, const void *info_ptr, ui
         uint64_t tag = va ^ cpu->ijc_salt[kernel];
         uint64_t *ent = tab + (size_t)hv_ijc_index(tag) * 2;
         code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
+    }
+    if (!code && m->aot) {
+        code = hv_aot_ijc_resolve_fast(cpu, va, flags);
     }
     if (code && m->aot) {
         uint64_t v = (uint64_t)(uintptr_t)code;

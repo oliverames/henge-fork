@@ -14,7 +14,8 @@
 
 static HvHleSig g_sigs[HLE_MAX_SIGS];
 static int g_nsigs;
-static HvHleStats g_stats;
+HvHleStats hv_hle_g_stats;
+#define g_stats hv_hle_g_stats
 
 uint64_t hv_hle_hash64(const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;

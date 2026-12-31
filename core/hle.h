@@ -62,5 +62,6 @@ typedef struct HvHleStats {
 } HvHleStats;
 
 void hv_hle_get_stats(HvHleStats *out);
+extern HvHleStats hv_hle_g_stats;
 
 #endif
