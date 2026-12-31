@@ -2164,6 +2164,44 @@ void hv_window_drop_all(HvCpu *cpu) {
     pool_unlock(pool);
 }
 
+void hv_window_drop_cpu(HvCpu *cpu) {
+    HvMachine *m = cpu ? cpu->m : NULL;
+    HvWindowPool *pool = m ? m->win_pool : NULL;
+    if (!pool) return;
+    HvWindow *cur = (cpu && cpu->pc_state) ? __atomic_load_n(&cpu->pc_state->win, __ATOMIC_ACQUIRE) : NULL;
+    int asid = ((cpu->tcr_el1 >> 22) & 1) ? -1 : (int)(cpu->ttbr0_el1 >> 48);
+    uint64_t cur_ttbr0 = cpu->ttbr0_el1;
+    pool_lock(pool);
+    for (int i = 0; i < pool->nwin; i++) {
+        HvWindow *w = pool->win[i];
+        int match = (w == cur);
+        if (!match && cur_ttbr0 && asid >= 0 && w->ttbr0 && (int)(w->ttbr0 >> 48) == asid) match = 1;
+        if (!match) continue;
+        int idle = (w->refcount == 0);
+        win_lock(w);
+        drop_all_locked(w);
+        w->swin_ok_gen = 0;
+        w->swin_eligible = 0;
+        if (idle) {
+            reset_win_meta_locked(w);
+            __atomic_store_n(&w->ttbr0, 0, __ATOMIC_RELEASE);
+        }
+        win_unlock(w);
+        if (idle) {
+            detach_win2_slabs_pool_locked(w);
+        } else {
+            for (int k = 0; k < 2; k++) {
+                HvWin2Slab *s = w->win2[k];
+                if (!s) continue;
+                slab_lock(s);
+                slab_drop_all_locked(s);
+                slab_unlock(s);
+            }
+        }
+    }
+    pool_unlock(pool);
+}
+
 void hv_window_drop_asid(HvCpu *cpu, int asid) {
     HvWindowPool *pool = (cpu && cpu->m) ? cpu->m->win_pool : NULL;
     if (!pool) return;

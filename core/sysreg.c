@@ -455,7 +455,7 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
         if (crm == 7 && cpu->m->stats_interval) {
             uint64_t dt = since_switch;
             cpu->m->stats.flush_after_switch[dt < 48 ? 0 : dt < 480 ? 1 : dt < 4800 ? 2 : 3]++;
-            for (int i = 0; i < 8 && dt < 480; i++) { /* where the ones right after a switch come from */
+            for (int i = 0; i < 8; i++) { /* record all local TLBI VMALLE1 PCs that run */
                 uint64_t *slot_pc = &cpu->m->stats.flush_pc[i].pc;
                 if (*slot_pc == pc) { __atomic_add_fetch(&cpu->m->stats.flush_pc[i].n, 1, __ATOMIC_RELAXED); break; }
                 uint64_t zero = 0;
@@ -465,7 +465,8 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
                 }
             }
         }
-        hv_tlb_flush(cpu);
+        if (crm == 7) hv_tlb_flush_local(cpu);
+        else hv_tlb_flush(cpu);
     }
 }
 

@@ -37,6 +37,7 @@ const uint64_t *hv_mmu_el0_l3_table(HvCpu *cpu, uint64_t va, int *ap_table_out, 
 const uint64_t *hv_mmu_el1_l3_table(HvCpu *cpu, uint64_t va, int *ap_table_out);
 
 void hv_tlb_flush(HvCpu *cpu);
+void hv_tlb_flush_local(HvCpu *cpu); /* CPU-local TLBI VMALLE1: preserves other processes' pool windows */
 void hv_tlb_flush_va(HvCpu *cpu, uint64_t va);
 void hv_tlb_flush_user(HvCpu *cpu);
 void hv_tlb_flush_user_all(HvCpu *cpu);

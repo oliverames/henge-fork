@@ -481,9 +481,10 @@ static inline void note_kernel_fill(HvCpu *cpu, uint16_t code) {
     if (cpu->nkernel_fills <= HV_KERNEL_FILLS) cpu->nkernel_fills++;
 }
 
-void hv_tlb_flush(HvCpu *cpu) {
+static void tlb_flush_impl(HvCpu *cpu, int local_only) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
-    hv_window_drop_all(cpu);
+    if (local_only) hv_window_drop_cpu(cpu);
+    else hv_window_drop_all(cpu);
     hv_kwindow_drop_all(cpu);
     if (cpu->pc_state) {
         uint32_t g0 = __atomic_add_fetch(&cpu->pc_state->wc_gen[0], 1, __ATOMIC_SEQ_CST);
@@ -525,6 +526,9 @@ void hv_tlb_flush(HvCpu *cpu) {
             __atomic_store_n(&cpu->pc_state->write_bloom[i], 0, __ATOMIC_RELAXED);
     }
 }
+
+void hv_tlb_flush(HvCpu *cpu) { tlb_flush_impl(cpu, 0); }
+void hv_tlb_flush_local(HvCpu *cpu) { tlb_flush_impl(cpu, 1); }
 
 /* Clear the tables of one half (user tables are the even flags values, kernel ones odd). */
 static uint32_t hint_slot(uint64_t key) {
