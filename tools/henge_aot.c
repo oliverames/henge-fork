@@ -2596,8 +2596,8 @@ static void pass4_emit_asm(const Compiler *c, const IslandInfo *isl, uint32_t ni
                     "    extr x15, x12, x12, #2\n"
                     "    lsr  x15, x15, #%u\n"
                     "    cbnz x15, 2f\n"
-                    "    adrp x15, L_aot_llint_tab@PAGE\n"
-                    "    add  x15, x15, L_aot_llint_tab@PAGEOFF\n"
+                    "    adrp x15, _henge_aot_llint_tab@PAGE\n"
+                    "    add  x15, x15, _henge_aot_llint_tab@PAGEOFF\n"
                     "    ldr  w12, [x15, x12]\n"
                     "    cbz  w12, 2f\n"
                     "    adrp x15, L_aot_text_base@PAGE\n"
@@ -2630,6 +2630,36 @@ static void pass4_emit_asm(const Compiler *c, const IslandInfo *isl, uint32_t ni
 
     /* __DATA_CONST,__const: immutable metadata tables */
     fprintf(out, "    .section __DATA_CONST,__const\n");
+    if (c->has_llint_table) {
+        uint32_t nent = 1u << (c->llint_shift - 2u);
+        uint32_t *tab = calloc(nent, sizeof *tab);
+        if (!tab) { perror("calloc"); exit(1); }
+        for (uint32_t pi = 0; pi < c->npages; pi++) {
+            const AotPage *p = &c->pages[pi];
+            if ((p->flags & HV_BLOCK_EL1) || p->is_multi_hash) continue;
+            if (p->guest_va < c->llint_lo || p->guest_va >= c->llint_hi) continue;
+            uint32_t base_idx = (uint32_t)((p->guest_va - c->llint_lo) >> 2);
+            for (uint32_t j = 0; j < p->ninsns && base_idx + j < nent; j++) {
+                if (!p->insn_clean[j]) continue;
+                tab[base_idx + j] = (p->global_hot_word + p->hot_off[j]) * 4u;
+            }
+        }
+        fprintf(out, "    .p2align 4\n");
+        fprintf(out, "    .private_extern _henge_aot_llint_tab\n");
+        fprintf(out, "_henge_aot_llint_tab:\n");
+        for (uint32_t i = 0; i < nent; ) {
+            uint32_t chunk = nent - i;
+            if (chunk > 8u) chunk = 8u;
+            fputs("    .long ", out);
+            for (uint32_t k = 0; k < chunk; k++) {
+                if (k) fputs(", ", out);
+                fprintf(out, "0x%x", tab[i + k]);
+            }
+            fputc('\n', out);
+            i += chunk;
+        }
+        free(tab);
+    }
     fprintf(out, "    .p2align 3\n");
     fprintf(out, "L_aot_pages:\n");
     uint32_t map_cursor = 0;
@@ -2664,36 +2694,6 @@ static void pass4_emit_asm(const Compiler *c, const IslandInfo *isl, uint32_t ni
             fputc('\n', out);
             i += chunk;
         }
-    }
-
-    if (c->has_llint_table) {
-        uint32_t nent = 1u << (c->llint_shift - 2u);
-        uint32_t *tab = calloc(nent, sizeof *tab);
-        if (!tab) { perror("calloc"); exit(1); }
-        for (uint32_t pi = 0; pi < c->npages; pi++) {
-            const AotPage *p = &c->pages[pi];
-            if ((p->flags & HV_BLOCK_EL1) || p->is_multi_hash) continue;
-            if (p->guest_va < c->llint_lo || p->guest_va >= c->llint_hi) continue;
-            uint32_t base_idx = (uint32_t)((p->guest_va - c->llint_lo) >> 2);
-            for (uint32_t j = 0; j < p->ninsns && base_idx + j < nent; j++) {
-                if (!p->insn_clean[j]) continue;
-                tab[base_idx + j] = (p->global_hot_word + p->hot_off[j]) * 4u;
-            }
-        }
-        fprintf(out, "\n    .p2align 2\n");
-        fprintf(out, "L_aot_llint_tab:\n");
-        for (uint32_t i = 0; i < nent; ) {
-            uint32_t chunk = nent - i;
-            if (chunk > 8u) chunk = 8u;
-            fputs("    .long ", out);
-            for (uint32_t k = 0; k < chunk; k++) {
-                if (k) fputs(", ", out);
-                fprintf(out, "0x%x", tab[i + k]);
-            }
-            fputc('\n', out);
-            i += chunk;
-        }
-        free(tab);
     }
 
     fprintf(out, "\n    .p2align 3\n");
