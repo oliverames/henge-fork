@@ -209,7 +209,7 @@ enum Autopilot {
             if let mac = all.max(by: { ($0.lastUsed ?? $0.added) < ($1.lastUsed ?? $1.added) }) {
                 let cpus = max(1, UserDefaults.standard.integer(forKey: "henge.cpus"))
                 let path = InstantResume.file(for: mac).path
-                let ident = InstantResume.ident(for: mac, ramMB: mac.ramMB, cpus: cpus)
+                let ident = InstantResume.ident(for: mac, ramMB: UInt64(mac.ramMB), cpus: cpus)
                 let t0 = Date()
                 var buf = [CChar](repeating: 0, count: 256)
                 let rc = henge_vm_suspend(path, ident, &buf, buf.count)
