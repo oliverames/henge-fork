@@ -84,14 +84,15 @@ AOT_LIST=$(ls ~/Claude/henge-mac-work/aot-win1-x28/*.dylib | paste -sd: -)
 5. **Close the Mac-to-phone gap using those measurements** (e.g., if `HV_EL0_WINDOW=8` still thrashes `5 x 8 GB` windows with high `s%`, test `HV_EL0_WINDOW=2` / `swin` or `HV_EL0_WINDOW=4` + AOT coverage gaps; test unplugged zero-debugger Tap-and-go icon launch).
 6. **Run the system-scale corruption soak test** (large file-tree SHA-256, C compile, Python test suite diffed between Reference JIT and Tap-and-go/Boost) before landing further fast paths (strict `n_unmapped == 0` L2 cross-page `B`/`BL`, EL1 kernel `kwin`/HLE).
 
-### Inventory of `~/Claude/henge-mac-work` (about 79 GB; trimmed 2026-12-31)
-- **KEEP (needed to continue):**
-  - `golden.snap` (`2.8 GB`) + `vm-pvg-frozen/` (`64 GB` APFS clone): Mac golden snapshot + matching disk template.
-  - `aot-win1-x28/` (`10 GB`): current best Mac Swing A1 dylib set (`7.66` Boost / `4.61` Tap-and-go).
-  - `captured_v3/` (`1.3 GB`), `captured_delta/` (`348 MB`), `aot-v5/` (manifests `sc_v5_*.manifest`, `pic_v5_*.manifest`), `aot-v4/kern_v4.manifest`, `llint_11pg.manifest`, `hot_sample_pages.json`, `aot-build/hle_rules.txt`, `aot-build/hle_rules_kern.txt`: source binary captures, manifests, and HLE signatures needed by `make_chickadee_aot.py`.
-  - `make_chickadee_aot.py`: iOS signed AOT framework builder (updated for dedicated `HengeAOTLLInt` + multi-shard PIC).
-  - `sp3_boost_x28b_sp3.json`, `sp3_tap_x28b_sp3.json`, `sp3_ref_jit_on.json`, `sp3_ref_jit_off.json`, `prof_boost_x25_real.sample.txt`: verified Mac benchmark JSONs & 1,000 Hz profile.
-- **Deleted 2026-12-31:** old VM clones, superseded Mac and iOS AOT builds, `captured/`, generated manifests, and old logs and scores. `make_chickadee_aot.py` rebuilds the iOS frameworks from the files above.
+### Work Folder Cleared 2026-12-31
+
+`~/Claude/henge-mac-work` is gone. **The commands above need its files re-created first:**
+
+1. Clone the macOS VM, harden and settle it, and save a new golden snapshot (`docs/new-engine-setup.md`, steps 2 and 3).
+2. Capture the hot code pages again (step 4), then rebuild the Mac bundles and iOS frameworks (step 5). The new snapshot has its own kernel and shared-cache slides, so work out `SC_SHIFT` and `KERN_SHIFT` again instead of reusing the numbers above.
+3. Until then, Chickadee's `golden5` snapshot still resumes, but no signed frameworks can be built for it.
+
+The small files that nothing can regenerate are in `engine-records-2026-12-31/`, beside this repository and outside git: `make_chickadee_aot.py`, the page manifests (addresses only), HLE rules, hot-page ranking, benchmark scores and profiles. Their paths still name the old folder.
 
 ---
 
