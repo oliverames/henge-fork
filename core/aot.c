@@ -1040,10 +1040,11 @@ HV_PRESERVE_MOST void *hv_aot_ijc_resolve_fast(HvCpu *cpu, uint64_t target_va, u
     HvMachine *m = cpu->m;
     HvAotRuntime *rt = m ? m->aot : NULL;
     if (!rt || (target_va & 3u) || target_va == m->stop_pc || target_va == m->stop_pc2) return NULL;
-    uint64_t pa = 0;
-    uint32_t avail = 0;
-    const uint32_t *code = hv_mmu_fetch(cpu, target_va, &pa, &avail);
-    if (!code) return NULL;
+    /* Side-effect-free walk only (NEVER raise a guest instruction abort inside hv_ijc_resolve_asm!). */
+    HvWalk w;
+    hv_mmu_walk(cpu, target_va, HV_ACC_EXEC, (flags & HV_BLOCK_EL1) ? 1 : 0, &w);
+    if (w.fsc) return NULL;
+    uint64_t pa = w.pa;
     HvRam *ram = hv_ram_lookup(m, pa);
     if (!ram) return NULL;
     uint64_t pg = (pa - ram->pa) >> HV_AOT_PAGE_SHIFT;
