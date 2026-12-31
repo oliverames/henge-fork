@@ -864,8 +864,9 @@ static void *fast_resume(HvCpu *cpu) {
         uint32_t favail = 0;
         const uint32_t *fcode = hv_mmu_fetch(cpu, va, &fpa, &favail);
         if (fcode) {
-            code = hv_aot_lookup_for_cpu(m->aot, cpu, va, fpa, flags);
-            if (code) {
+            int is_pic = 0;
+            code = hv_aot_lookup_for_cpu_ex(m->aot, cpu, va, fpa, flags, &is_pic);
+            if (code && !is_pic) {
                 HvRam *ram = hv_ram_lookup(m, fpa);
                 if (ram) {
                     uint64_t pg = (fpa - ram->pa) >> HV_AOT_PAGE_SHIFT;
